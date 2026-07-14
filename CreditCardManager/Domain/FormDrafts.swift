@@ -64,7 +64,7 @@ struct BillDraft {
     var billingMonth: Date
     var note: String
 
-    func validated(card: CreditCard) throws -> (
+    func validated(card: CreditCard?) throws -> (
         billingMonth: Date,
         amount: Decimal,
         paidAmount: Decimal,
@@ -87,12 +87,14 @@ struct BillDraft {
             billingMonth,
             amount,
             paidAmount,
-            dueDate ?? BillRules.defaultDueDate(
-                billingMonth: billingMonth,
-                statementDay: card.statementDay,
-                dueDay: card.dueDay,
-                calendar: calendar
-            ),
+            dueDate ?? card.map {
+                BillRules.defaultDueDate(
+                    billingMonth: billingMonth,
+                    statementDay: $0.statementDay,
+                    dueDay: $0.dueDay,
+                    calendar: calendar
+                )
+            } ?? billingMonth,
             note.trimmed.nilIfEmpty
         )
     }

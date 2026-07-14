@@ -55,56 +55,41 @@ final class CreditCardManagerUITests: XCTestCase {
     }
 
     @MainActor
-    func testCanAddBillAndRecordPartialThenFullRepayment() {
+    func testCanAddPlanAndRecordPartialThenFullRepayment() {
         executionTimeAllowance = 120
-        let app = XCUIApplication()
-        app.launchArguments = ["-ui-testing"]
-        app.launch()
+        let app = launchCompletedApp(arguments: ["-ui-testing"])
 
-        let skipFaceID = app.buttons["onboarding.faceID.skip"]
-        XCTAssertTrue(skipFaceID.waitForExistence(timeout: 5))
-        skipFaceID.tap()
-
-        let cardsTab = app.tabBars.buttons["卡片"]
-        XCTAssertTrue(cardsTab.waitForExistence(timeout: 5))
-        cardsTab.tap()
-        XCTAssertTrue(app.buttons["card.add"].waitForExistence(timeout: 5))
-        app.buttons["card.add"].tap()
-        type("招商银行", into: app.textFields["card.form.bankName"])
-        type("日常卡", into: app.textFields["card.form.nickname"])
-        type("10", into: app.textFields["card.form.statementDay"])
-        type("20", into: app.textFields["card.form.dueDay"])
-        app.buttons["card.form.save"].tap()
-
-        app.buttons["账单"].tap()
+        app.tabBars.buttons["账单"].tap()
         XCTAssertTrue(app.staticTexts["bill.empty"].waitForExistence(timeout: 5))
         app.buttons["bill.add"].tap()
-        XCTAssertTrue(app.buttons["bill.form.billingYear"].waitForExistence(timeout: 2))
-        XCTAssertTrue(app.buttons["bill.form.billingMonth"].exists)
-        XCTAssertTrue(app.buttons["bill.form.cancel"].isEnabled)
-        type("1000", into: app.textFields["bill.form.amount"])
-        app.buttons["bill.form.save"].tap()
+        app.buttons["bill.type.life"].tap()
+        app.buttons["bill.category.rent"].tap()
+        type("办公室房租", into: app.textFields["plan.form.title"])
+        app.buttons["plan.form.amountMode.fixed"].tap()
+        type("1000", into: app.textFields["plan.form.amount"])
+        app.buttons["plan.form.recurrence.none"].tap()
+        app.buttons["plan.form.save"].tap()
 
         XCTAssertTrue(app.descendants(matching: .any)["bill.row"].waitForExistence(timeout: 5))
-        app.buttons["bill.repayment.open"].tap()
+        app.buttons["bill.repayment.open"].firstMatch.tap()
         XCTAssertTrue(app.buttons["bill.repayment.cancel"].isEnabled)
         type("400", into: app.textFields["bill.repayment.amount"])
         app.buttons["bill.repayment.save"].tap()
 
-        let status = app.staticTexts["bill.status"]
-        let remaining = app.staticTexts["bill.remaining"]
+        let status = app.staticTexts["bill.status"].firstMatch
+        let remaining = app.staticTexts["bill.remaining"].firstMatch
         XCTAssertTrue(status.waitForExistence(timeout: 5))
         XCTAssertEqual(status.label, "账单状态，部分已还")
         XCTAssertTrue(remaining.label.contains("剩余金额，人民币 600 元"))
 
-        app.buttons["bill.repayment.open"].tap()
+        app.buttons["bill.repayment.open"].firstMatch.tap()
         type("700", into: app.textFields["bill.repayment.amount"])
         app.buttons["bill.repayment.save"].tap()
         XCTAssertTrue(app.staticTexts["bill.repayment.error"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts["bill.repayment.error"].label.contains("不能超过"))
         app.buttons["取消"].tap()
 
-        app.buttons["bill.repayment.open"].tap()
+        app.buttons["bill.repayment.open"].firstMatch.tap()
         type("600", into: app.textFields["bill.repayment.amount"])
         app.buttons["bill.repayment.save"].tap()
 
@@ -114,20 +99,35 @@ final class CreditCardManagerUITests: XCTestCase {
     }
 
     @MainActor
-    func testBillFormShowsChineseDate() {
-        let app = XCUIApplication()
-        app.launchArguments = ["-ui-testing", "-ui-seed-dashboard"]
-        app.launch()
-        completeOnboarding(in: app)
+    func testCanAddMonthlyFixedRentPlan() {
+        let app = launchCompletedApp(arguments: ["-ui-testing"])
 
         app.tabBars.buttons["账单"].tap()
         app.buttons["bill.add"].tap()
-        let dueDate = app.datePickers["bill.form.dueDate"]
-        XCTAssertTrue(dueDate.waitForExistence(timeout: 5))
-        let description = dueDate.debugDescription
-        XCTAssertTrue(description.contains("年"), description)
-        XCTAssertTrue(description.contains("月"), description)
-        XCTAssertTrue(description.contains("日"), description)
+        app.buttons["bill.type.life"].tap()
+        app.buttons["bill.category.rent"].tap()
+        type("办公室房租", into: app.textFields["plan.form.title"])
+        app.buttons["plan.form.amountMode.fixed"].tap()
+        type("6500", into: app.textFields["plan.form.amount"])
+        app.buttons["plan.form.recurrence.month"].tap()
+        app.buttons["plan.form.save"].tap()
+
+        XCTAssertTrue(app.staticTexts["办公室房租"].waitForExistence(timeout: 5))
+    }
+
+    @MainActor
+    func testCreditCardPerOccurrencePlanShowsPendingAmount() {
+        let app = launchCompletedApp(arguments: ["-ui-testing"])
+
+        app.tabBars.buttons["账单"].tap()
+        app.buttons["bill.add"].tap()
+        app.buttons["bill.type.creditCard"].tap()
+        type("招行信用卡", into: app.textFields["plan.form.title"])
+        app.buttons["plan.form.recurrence.month"].tap()
+        app.buttons["plan.form.save"].tap()
+
+        XCTAssertTrue(app.staticTexts["招行信用卡"].waitForExistence(timeout: 5))
+        XCTAssertEqual(app.staticTexts["bill.status"].firstMatch.label, "账单状态，待补金额")
     }
 
     @MainActor
@@ -272,6 +272,15 @@ final class CreditCardManagerUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["card.empty"].waitForExistence(timeout: 5))
         app.tabBars.buttons["账单"].tap()
         XCTAssertTrue(app.staticTexts["bill.empty"].waitForExistence(timeout: 5))
+    }
+
+    @MainActor
+    private func launchCompletedApp(arguments: [String]) -> XCUIApplication {
+        let app = XCUIApplication()
+        app.launchArguments = arguments
+        app.launch()
+        completeOnboarding(in: app)
+        return app
     }
 
     @MainActor
