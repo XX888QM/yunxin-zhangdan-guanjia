@@ -41,6 +41,98 @@ enum BillCategory: String, CaseIterable, Sendable {
     }
 }
 
+@Model final class BillPlan {
+    @Attribute(.unique) var id: UUID
+    var title: String
+    var kindRaw: String
+    var categoryRaw: String
+    var amountModeRaw: String
+    var fixedAmount: Decimal?
+    var startDate: Date
+    var recurrenceUnitRaw: String
+    var recurrenceInterval: Int
+    var reminderOffsetsRaw: String
+    var reminderHour: Int
+    var reminderMinute: Int
+    var isActive: Bool
+    var note: String?
+    var card: CreditCard?
+    @Relationship(deleteRule: .nullify, inverse: \Bill.plan) var bills: [Bill] = []
+
+    init(
+        id: UUID = UUID(),
+        title: String,
+        kind: BillKind,
+        category: BillCategory,
+        amountMode: AmountMode,
+        fixedAmount: Decimal?,
+        startDate: Date,
+        recurrenceUnit: RecurrenceUnit,
+        recurrenceInterval: Int,
+        reminderOffsets: [Int] = [7, 3, 1, 0],
+        reminderHour: Int = 9,
+        reminderMinute: Int = 0,
+        isActive: Bool = true,
+        note: String? = nil,
+        card: CreditCard? = nil
+    ) {
+        self.id = id
+        self.title = title
+        kindRaw = kind.rawValue
+        categoryRaw = category.rawValue
+        amountModeRaw = amountMode.rawValue
+        self.fixedAmount = fixedAmount
+        self.startDate = startDate
+        recurrenceUnitRaw = recurrenceUnit.rawValue
+        self.recurrenceInterval = recurrenceInterval
+        reminderOffsetsRaw = reminderOffsets.sorted(by: >).map(String.init).joined(separator: ",")
+        self.reminderHour = reminderHour
+        self.reminderMinute = reminderMinute
+        self.isActive = isActive
+        self.note = note
+        self.card = card
+    }
+}
+
+extension BillPlan {
+    var kind: BillKind {
+        get { BillKind(rawValue: kindRaw) ?? .life }
+        set { kindRaw = newValue.rawValue }
+    }
+
+    var category: BillCategory {
+        get { BillCategory(rawValue: categoryRaw) ?? .custom }
+        set { categoryRaw = newValue.rawValue }
+    }
+
+    var amountMode: AmountMode {
+        get { AmountMode(rawValue: amountModeRaw) ?? .perOccurrence }
+        set { amountModeRaw = newValue.rawValue }
+    }
+
+    var recurrenceUnit: RecurrenceUnit {
+        get { RecurrenceUnit(rawValue: recurrenceUnitRaw) ?? .none }
+        set { recurrenceUnitRaw = newValue.rawValue }
+    }
+
+    var reminderOffsets: [Int] {
+        let allowed = Set([7, 3, 1, 0])
+        return reminderOffsetsRaw
+            .split(separator: ",")
+            .compactMap { Int($0) }
+            .filter(allowed.contains)
+            .sorted(by: >)
+    }
+
+    var recurrenceRule: RecurrenceRule {
+        RecurrenceRule(
+            startDate: startDate,
+            unit: recurrenceUnit,
+            interval: max(1, recurrenceInterval)
+        )
+    }
+}
+
 @Model final class Bill {
     @Attribute(.unique) var id: UUID
     var billingMonth: Date
@@ -48,6 +140,12 @@ enum BillCategory: String, CaseIterable, Sendable {
     var paidAmount: Decimal
     var dueDate: Date
     var note: String?
+    var title: String?
+    var categoryRaw: String = BillCategory.creditCard.rawValue
+    var amountPending: Bool = false
+    var isEdited: Bool = false
+    var isSkipped: Bool = false
+    var plan: BillPlan?
     var card: CreditCard?
 
     init(
@@ -57,6 +155,12 @@ enum BillCategory: String, CaseIterable, Sendable {
         paidAmount: Decimal = 0,
         dueDate: Date,
         note: String? = nil,
+        title: String? = nil,
+        category: BillCategory = .creditCard,
+        amountPending: Bool = false,
+        isEdited: Bool = false,
+        isSkipped: Bool = false,
+        plan: BillPlan? = nil,
         card: CreditCard?
     ) {
         self.id = id
@@ -65,6 +169,29 @@ enum BillCategory: String, CaseIterable, Sendable {
         self.paidAmount = paidAmount
         self.dueDate = dueDate
         self.note = note
+        self.title = title
+        categoryRaw = category.rawValue
+        self.amountPending = amountPending
+        self.isEdited = isEdited
+        self.isSkipped = isSkipped
+        self.plan = plan
         self.card = card
+    }
+
+    var displayName: String {
+        [title, plan?.title, card?.nickname, card?.bankName]
+            .compactMap { value in
+                let value = value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                return value.isEmpty ? nil : value
+            }
+            .first ?? "账单"
+    }
+
+    var kind: BillKind {
+        plan?.kind ?? (card == nil ? .life : .creditCard)
+    }
+
+    var category: BillCategory {
+        BillCategory(rawValue: categoryRaw) ?? (card == nil ? .custom : .creditCard)
     }
 }

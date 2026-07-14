@@ -205,6 +205,7 @@ final class PersistenceTests: XCTestCase {
         let container = try ModelContainer(
             for: CreditCard.self,
             Bill.self,
+            BillPlan.self,
             configurations: configuration
         )
         let context = container.mainContext
@@ -244,6 +245,52 @@ final class PersistenceTests: XCTestCase {
     }
 
     @MainActor
+    func testBillPlanPersistsInstancesAndLegacyBillRemainsReadable() throws {
+        let container = try ModelContainer(
+            for: CreditCard.self,
+            Bill.self,
+            BillPlan.self,
+            configurations: ModelConfiguration(isStoredInMemoryOnly: true)
+        )
+        let context = container.mainContext
+        let plan = BillPlan(
+            title: "房租",
+            kind: .life,
+            category: .rent,
+            amountMode: .fixed,
+            fixedAmount: 6500,
+            startDate: Date(timeIntervalSince1970: 1_800_000_000),
+            recurrenceUnit: .month,
+            recurrenceInterval: 1
+        )
+        let generated = Bill(
+            billingMonth: plan.startDate,
+            amount: 6500,
+            dueDate: plan.startDate,
+            title: plan.title,
+            category: .rent,
+            plan: plan,
+            card: nil
+        )
+        let legacy = Bill(
+            billingMonth: Date(),
+            amount: 100,
+            dueDate: Date(),
+            card: sampleCard
+        )
+        context.insert(plan)
+        context.insert(generated)
+        context.insert(legacy)
+        try context.save()
+
+        XCTAssertEqual(try context.fetch(FetchDescriptor<BillPlan>()).first?.title, "房租")
+        XCTAssertEqual(generated.plan?.id, plan.id)
+        XCTAssertEqual(generated.displayName, "房租")
+        XCTAssertEqual(legacy.kind, .creditCard)
+        XCTAssertFalse(legacy.amountPending)
+    }
+
+    @MainActor
     func testDiskContainerPersistsAfterReopening() throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -253,12 +300,16 @@ final class PersistenceTests: XCTestCase {
         )
         defer { try? FileManager.default.removeItem(at: directory) }
         let storeURL = directory.appendingPathComponent("CreditCardManager.store")
+        let planID = UUID()
+        let generatedBillID = UUID()
+        let legacyBillID = UUID()
 
         do {
             let configuration = ModelConfiguration(url: storeURL)
             let container = try ModelContainer(
                 for: CreditCard.self,
                 Bill.self,
+                BillPlan.self,
                 configurations: configuration
             )
             let card = CreditCard(
@@ -267,9 +318,34 @@ final class PersistenceTests: XCTestCase {
                 statementDay: 20,
                 dueDay: 8
             )
+            let plan = BillPlan(
+                id: planID,
+                title: "持久房租",
+                kind: .life,
+                category: .rent,
+                amountMode: .fixed,
+                fixedAmount: 6500,
+                startDate: Date(timeIntervalSince1970: 1_800_000_000),
+                recurrenceUnit: .month,
+                recurrenceInterval: 1
+            )
             container.mainContext.insert(card)
+            container.mainContext.insert(plan)
             container.mainContext.insert(
                 Bill(
+                    id: generatedBillID,
+                    billingMonth: plan.startDate,
+                    amount: 6500,
+                    dueDate: plan.startDate,
+                    title: plan.title,
+                    category: .rent,
+                    plan: plan,
+                    card: nil
+                )
+            )
+            container.mainContext.insert(
+                Bill(
+                    id: legacyBillID,
                     billingMonth: Date(),
                     amount: 88,
                     dueDate: Date(),
@@ -283,17 +359,32 @@ final class PersistenceTests: XCTestCase {
         let reopened = try ModelContainer(
             for: CreditCard.self,
             Bill.self,
+            BillPlan.self,
             configurations: configuration
         )
         let storedCard = try XCTUnwrap(
             reopened.mainContext.fetch(FetchDescriptor<CreditCard>()).first
         )
-        let storedBill = try XCTUnwrap(
-            reopened.mainContext.fetch(FetchDescriptor<Bill>()).first
+        let storedPlan = try XCTUnwrap(
+            reopened.mainContext.fetch(FetchDescriptor<BillPlan>()).first {
+                $0.id == planID
+            }
+        )
+        let storedBills = try reopened.mainContext.fetch(FetchDescriptor<Bill>())
+        let generatedBill = try XCTUnwrap(
+            storedBills.first { $0.id == generatedBillID }
+        )
+        let legacyBill = try XCTUnwrap(
+            storedBills.first { $0.id == legacyBillID }
         )
         XCTAssertEqual(storedCard.nickname, "持久卡")
-        XCTAssertEqual(storedBill.amount, 88)
-        XCTAssertEqual(storedBill.card?.id, storedCard.id)
+        XCTAssertEqual(storedPlan.title, "持久房租")
+        XCTAssertEqual(generatedBill.plan?.id, storedPlan.id)
+        XCTAssertEqual(generatedBill.displayName, "持久房租")
+        XCTAssertEqual(legacyBill.amount, 88)
+        XCTAssertEqual(legacyBill.card?.id, storedCard.id)
+        XCTAssertEqual(legacyBill.kind, .creditCard)
+        XCTAssertFalse(legacyBill.amountPending)
     }
 
     @MainActor
@@ -341,6 +432,7 @@ final class PersistenceTests: XCTestCase {
             let container = try ModelContainer(
                 for: CreditCard.self,
                 Bill.self,
+                BillPlan.self,
                 configurations: configuration
             )
             let context = container.mainContext
@@ -381,6 +473,7 @@ final class PersistenceTests: XCTestCase {
         let reopened = try ModelContainer(
             for: CreditCard.self,
             Bill.self,
+            BillPlan.self,
             configurations: ModelConfiguration(url: storeURL)
         )
         XCTAssertEqual(try reopened.mainContext.fetchCount(FetchDescriptor<CreditCard>()), 0)
@@ -404,6 +497,7 @@ final class PersistenceTests: XCTestCase {
         let container = try ModelContainer(
             for: CreditCard.self,
             Bill.self,
+            BillPlan.self,
             configurations: ModelConfiguration(isStoredInMemoryOnly: true)
         )
         let context = container.mainContext
@@ -465,6 +559,7 @@ final class PersistenceTests: XCTestCase {
         let container = try ModelContainer(
             for: CreditCard.self,
             Bill.self,
+            BillPlan.self,
             configurations: ModelConfiguration(isStoredInMemoryOnly: true)
         )
         let context = container.mainContext

@@ -53,6 +53,7 @@ struct CreditCardManagerApp: App {
             return try ModelContainer(
                 for: CreditCard.self,
                 Bill.self,
+                BillPlan.self,
                 configurations: configuration
             )
         }
