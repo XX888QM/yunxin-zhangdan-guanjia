@@ -214,4 +214,28 @@ final class BillRulesTests: XCTestCase {
             [start]
         )
     }
+
+    func testMonthlyTotalsSumsDuePaidOutstandingAndCountsPending() {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "GMT")!
+        func day(_ value: Int) -> Date {
+            calendar.date(from: DateComponents(year: 2026, month: 7, day: value))!
+        }
+        let totals = BillRules.monthlyTotals(
+            snapshots: [
+                BillStatisticsSnapshot(amount: 1000, paid: 400, dueDate: day(18), amountPending: false, skipped: false),
+                BillStatisticsSnapshot(amount: 6500, paid: 6500, dueDate: day(22), amountPending: false, skipped: false),
+                BillStatisticsSnapshot(amount: 0, paid: 0, dueDate: day(25), amountPending: true, skipped: false),
+                BillStatisticsSnapshot(amount: 999, paid: 0, dueDate: day(19), amountPending: false, skipped: true)
+            ],
+            monthContaining: day(1),
+            now: day(20),
+            calendar: calendar
+        )
+        XCTAssertEqual(totals.due, 7500)
+        XCTAssertEqual(totals.paid, 6900)
+        XCTAssertEqual(totals.outstanding, 600)
+        XCTAssertEqual(totals.overdue, 600)
+        XCTAssertEqual(totals.pendingAmountCount, 1)
+    }
 }

@@ -1,3 +1,4 @@
+import Charts
 import SwiftData
 import SwiftUI
 import UIKit
@@ -383,19 +384,88 @@ private struct CompletedBillsDisclosure: View {
 struct StatisticsView: View {
     @Query(sort: \Bill.dueDate) private var bills: [Bill]
 
+    private var snapshots: [BillStatisticsSnapshot] {
+        bills.map {
+            BillStatisticsSnapshot(
+                amount: $0.amount,
+                paid: $0.paidAmount,
+                dueDate: $0.dueDate,
+                amountPending: $0.amountPending,
+                skipped: $0.isSkipped
+            )
+        }
+    }
+
+    private var currentTotals: MonthlyBillTotals {
+        BillRules.monthlyTotals(
+            snapshots: snapshots,
+            monthContaining: Date(),
+            now: Date(),
+            calendar: .current
+        )
+    }
+
+    private var recentMonths: [MonthlyBillTotals] {
+        let calendar = Calendar.current
+        return (0..<6).reversed().compactMap { offset in
+            calendar.date(byAdding: .month, value: -offset, to: Date()).map { month in
+                BillRules.monthlyTotals(
+                    snapshots: snapshots,
+                    monthContaining: month,
+                    now: Date(),
+                    calendar: calendar
+                )
+            }
+        }
+    }
+
     var body: some View {
         NavigationStack {
             List {
-                LabeledContent("全部账单", value: "\(bills.filter { !$0.isSkipped }.count) 笔")
-                    .accessibilityIdentifier("statistics.total")
-                LabeledContent(
-                    "待补金额",
-                    value: "\(bills.filter { !$0.isSkipped && $0.amountPending }.count) 笔"
-                )
-                .accessibilityIdentifier("statistics.pending")
+                Section("本月") {
+                    summaryRow("应还", currentTotals.due, "statistics.due")
+                    summaryRow("已还", currentTotals.paid, "statistics.paid")
+                    summaryRow("待还", currentTotals.outstanding, "statistics.outstanding")
+                    LabeledContent("待补金额", value: "\(currentTotals.pendingAmountCount) 笔")
+                        .accessibilityIdentifier("statistics.pending")
+                }
+                Section("最近六个月应还与已还") {
+                    Chart {
+                        ForEach(recentMonths) { totals in
+                            BarMark(
+                                x: .value("月份", monthLabel(totals.month)),
+                                y: .value("金额", amountDouble(totals.due))
+                            )
+                            .position(by: .value("类型", "应还"))
+                            .foregroundStyle(by: .value("类型", "应还"))
+                            BarMark(
+                                x: .value("月份", monthLabel(totals.month)),
+                                y: .value("金额", amountDouble(totals.paid))
+                            )
+                            .position(by: .value("类型", "已还"))
+                            .foregroundStyle(by: .value("类型", "已还"))
+                        }
+                    }
+                    .frame(height: 220)
+                    .accessibilityIdentifier("statistics.chart")
+                }
             }
             .navigationTitle("统计")
         }
+    }
+
+    private func summaryRow(_ title: String, _ amount: Decimal, _ identifier: String) -> some View {
+        LabeledContent(title, value: currency(amount))
+            .accessibilityLabel("\(title)，\(spokenCurrency(amount))")
+            .accessibilityIdentifier(identifier)
+    }
+
+    private func monthLabel(_ date: Date) -> String {
+        "\(Calendar.current.component(.month, from: date))月"
+    }
+
+    private func amountDouble(_ amount: Decimal) -> Double {
+        (amount as NSDecimalNumber).doubleValue
     }
 }
 

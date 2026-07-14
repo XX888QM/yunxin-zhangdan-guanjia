@@ -575,6 +575,7 @@ final class PersistenceTests: XCTestCase {
 
             try await LocalDataDeletion.deleteAll(
                 bills: bills,
+                plans: [],
                 cards: [card],
                 modelContext: context,
                 notificationScheduler: scheduler

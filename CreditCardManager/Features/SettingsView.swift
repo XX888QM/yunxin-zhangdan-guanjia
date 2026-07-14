@@ -9,6 +9,7 @@ struct SettingsView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Query private var bills: [Bill]
     @Query private var cards: [CreditCard]
+    @Query private var plans: [BillPlan]
 
     @ObservedObject var session: AppSession
     let notificationScheduler: NotificationScheduler
@@ -23,6 +24,7 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
+                billManagementSection
                 notificationSection
                 securitySection
                 privacySection
@@ -36,7 +38,7 @@ struct SettingsView: View {
                     }
                 }
             }
-            .navigationTitle("设置")
+            .navigationTitle("我的")
             .onAppear { refreshNotificationStatus() }
             .onChange(of: scenePhase) { _, phase in
                 if phase == .active { refreshNotificationStatus() }
@@ -45,8 +47,26 @@ struct SettingsView: View {
                 Button("清空全部数据", role: .destructive) { clearAllData() }
                 Button("取消", role: .cancel) {}
             } message: {
-                Text("将永久删除所有信用卡和账单，此操作无法撤销。")
+                Text("将永久删除所有信用卡、账单计划和历史账单，此操作无法撤销。")
             }
+        }
+    }
+
+    private var billManagementSection: some View {
+        Section("账单管理") {
+            NavigationLink {
+                BillPlanListView(notificationScheduler: notificationScheduler)
+            } label: {
+                Label("账单计划", systemImage: "list.bullet.rectangle")
+            }
+            .accessibilityIdentifier("settings.plans")
+
+            NavigationLink {
+                CardListView(notificationScheduler: notificationScheduler)
+            } label: {
+                Label("信用卡管理", systemImage: "creditcard")
+            }
+            .accessibilityIdentifier("settings.cards")
         }
     }
 
@@ -154,6 +174,7 @@ struct SettingsView: View {
             do {
                 try await LocalDataDeletion.deleteAll(
                     bills: bills,
+                    plans: plans,
                     cards: cards,
                     modelContext: modelContext,
                     notificationScheduler: notificationScheduler
@@ -173,7 +194,7 @@ struct PrivacyPolicyView: View {
                 Text("不需要注册账号")
                 Text("不连接服务器，也不会上传、分享或销售数据")
                 Text("仅保存您主动输入的卡号后四位，不保存完整卡号、CVV 或密码")
-                Text("所有卡片和账单仅保存在本机，您可以随时在设置中清空全部数据")
+                Text("所有信用卡和生活账单仅保存在本机，您可以随时在设置中清空全部数据")
             }
 
             Section("本地通知") {
@@ -189,6 +210,7 @@ struct PrivacyPolicyView: View {
 enum LocalDataDeletion {
     static func deleteAll(
         bills: [Bill],
+        plans: [BillPlan],
         cards: [CreditCard],
         modelContext: ModelContext,
         notificationScheduler: NotificationScheduler
@@ -197,6 +219,7 @@ enum LocalDataDeletion {
             billIDs: bills.map(\.id),
             delete: {
                 bills.forEach(modelContext.delete)
+                plans.forEach(modelContext.delete)
                 cards.forEach(modelContext.delete)
             },
             save: { try modelContext.save() },

@@ -128,4 +128,69 @@ enum BillRules {
         components.day = min(dueDay, lastDay)
         return calendar.date(from: components)!
     }
+
+    static func monthlyTotals(
+        snapshots: [BillStatisticsSnapshot],
+        monthContaining monthDate: Date,
+        now: Date,
+        calendar: Calendar
+    ) -> MonthlyBillTotals {
+        let month = calendar.date(
+            from: calendar.dateComponents([.year, .month], from: monthDate)
+        ) ?? monthDate
+        let today = calendar.startOfDay(for: now)
+        var due: Decimal = 0
+        var paid: Decimal = 0
+        var outstanding: Decimal = 0
+        var overdue: Decimal = 0
+        var pendingCount = 0
+        for snapshot in snapshots where !snapshot.skipped
+            && calendar.isDate(snapshot.dueDate, equalTo: monthDate, toGranularity: .month) {
+            if snapshot.amountPending {
+                pendingCount += 1
+                continue
+            }
+            due += snapshot.amount
+            paid += snapshot.paid
+            let rem = remaining(amount: snapshot.amount, paid: snapshot.paid)
+            outstanding += rem
+            if rem > 0, calendar.startOfDay(for: snapshot.dueDate) < today {
+                overdue += rem
+            }
+        }
+        return MonthlyBillTotals(
+            month: month,
+            due: due,
+            paid: paid,
+            outstanding: outstanding,
+            overdue: overdue,
+            pendingAmountCount: pendingCount
+        )
+    }
+}
+
+struct BillStatisticsSnapshot: Sendable {
+    let amount: Decimal
+    let paid: Decimal
+    let dueDate: Date
+    let amountPending: Bool
+    let skipped: Bool
+
+    init(amount: Decimal, paid: Decimal, dueDate: Date, amountPending: Bool, skipped: Bool) {
+        self.amount = amount
+        self.paid = paid
+        self.dueDate = dueDate
+        self.amountPending = amountPending
+        self.skipped = skipped
+    }
+}
+
+struct MonthlyBillTotals: Equatable, Identifiable {
+    let month: Date
+    let due: Decimal
+    let paid: Decimal
+    let outstanding: Decimal
+    let overdue: Decimal
+    let pendingAmountCount: Int
+    var id: Date { month }
 }
