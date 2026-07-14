@@ -150,6 +150,28 @@ final class BillRulesTests: XCTestCase {
         ])
     }
 
+    func testYearlyRecurrenceUsesNativeHebrewLeapMonthTransition() {
+        var calendar = Calendar(identifier: .hebrew)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        let start = calendar.date(from: DateComponents(year: 5784, month: 6, day: 15))!
+        let expected = calendar.date(byAdding: .year, value: 1, to: start)!
+
+        XCTAssertEqual(
+            calendar.dateComponents([.year, .month, .day], from: expected),
+            DateComponents(year: 5785, month: 7, day: 15)
+        )
+        XCTAssertEqual(
+            RecurrenceCalculator.occurrences(
+                rule: RecurrenceRule(startDate: start, unit: .year, interval: 1),
+                onOrAfter: start,
+                through: expected,
+                limit: 2,
+                calendar: calendar
+            ),
+            [start, expected]
+        )
+    }
+
     func testNextOccurrenceSkipsDatesBeforeLowerBound() {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = TimeZone(secondsFromGMT: 0)!
