@@ -11,6 +11,117 @@ final class PersistenceTests: XCTestCase {
         dueDay: 8
     )
 
+    func testPlanDraftRequiresNamePositiveIntervalAndFixedAmount() {
+        XCTAssertThrowsError(try BillPlanDraft(
+            title: " ", kind: .life, category: .rent, amountMode: .fixed,
+            amountText: "6500", startDate: Date(), recurrenceUnit: .month,
+            intervalText: "1", reminderOffsets: [3], reminderHour: 9, reminderMinute: 30,
+            cardID: nil, note: ""
+        ).validated())
+
+        XCTAssertThrowsError(try BillPlanDraft(
+            title: "房租", kind: .life, category: .rent, amountMode: .fixed,
+            amountText: "", startDate: Date(), recurrenceUnit: .month,
+            intervalText: "0", reminderOffsets: [3], reminderHour: 9, reminderMinute: 30,
+            cardID: nil, note: ""
+        ).validated())
+    }
+
+    @MainActor
+    func testPlanCoordinatorGeneratesFixedAndPendingBillsWithoutDuplicates() throws {
+        let container = try ModelContainer(
+            for: CreditCard.self,
+            Bill.self,
+            BillPlan.self,
+            configurations: ModelConfiguration(isStoredInMemoryOnly: true)
+        )
+        let context = container.mainContext
+        let today = Date(timeIntervalSince1970: 1_783_996_800)
+        let fixed = BillPlan(
+            title: "房租", kind: .life, category: .rent, amountMode: .fixed,
+            fixedAmount: 6500, startDate: today, recurrenceUnit: .month,
+            recurrenceInterval: 1
+        )
+        let variable = BillPlan(
+            title: "招商信用卡", kind: .creditCard, category: .creditCard,
+            amountMode: .perOccurrence, fixedAmount: nil, startDate: today,
+            recurrenceUnit: .month, recurrenceInterval: 1
+        )
+        context.insert(fixed)
+        context.insert(variable)
+        try context.save()
+
+        let coordinator = BillPlanCoordinator(modelContext: context, calendar: .current, now: { today })
+        try coordinator.reconcile()
+        try coordinator.reconcile()
+
+        let bills = try context.fetch(FetchDescriptor<Bill>())
+        XCTAssertEqual(Set(bills.map { "\($0.plan!.id)-\($0.dueDate.timeIntervalSince1970)" }).count, bills.count)
+        XCTAssertTrue(bills.contains { $0.plan?.id == fixed.id && $0.amount == 6500 && !$0.amountPending })
+        XCTAssertTrue(bills.contains { $0.plan?.id == variable.id && $0.amount == 0 && $0.amountPending })
+    }
+
+    @MainActor
+    func testReplaceFutureInstancesKeepsPaidEditedAndHistoryDeletesOrdinary() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "GMT")!
+
+        let container = try ModelContainer(
+            for: CreditCard.self,
+            Bill.self,
+            BillPlan.self,
+            configurations: ModelConfiguration(isStoredInMemoryOnly: true)
+        )
+        let context = container.mainContext
+
+        let today = Date(timeIntervalSince1970: 1_767_225_600) // 2026-01-01
+        let effectiveDate = Date(timeIntervalSince1970: 1_772_323_200) // 2026-03-01
+        let historyDueDate = Date(timeIntervalSince1970: 1_769_904_000) // 2026-02-01
+        let paidDueDate = effectiveDate // 2026-03-01
+        let editedDueDate = Date(timeIntervalSince1970: 1_775_001_600) // 2026-04-01
+        let ordinaryDueDate = Date(timeIntervalSince1970: 1_777_593_600) // 2026-05-01
+
+        let plan = BillPlan(
+            title: "房租", kind: .life, category: .rent, amountMode: .fixed,
+            fixedAmount: 6500, startDate: today, recurrenceUnit: .month,
+            recurrenceInterval: 1
+        )
+        context.insert(plan)
+
+        let paidBill = Bill(
+            billingMonth: paidDueDate, amount: 6500, paidAmount: 6500,
+            dueDate: paidDueDate, plan: plan, card: nil
+        )
+        let editedBill = Bill(
+            billingMonth: editedDueDate, amount: 7000, dueDate: editedDueDate,
+            isEdited: true, plan: plan, card: nil
+        )
+        let historyBill = Bill(
+            billingMonth: historyDueDate, amount: 6500, dueDate: historyDueDate,
+            plan: plan, card: nil
+        )
+        let ordinaryBill = Bill(
+            billingMonth: ordinaryDueDate, amount: 6500, dueDate: ordinaryDueDate,
+            plan: plan, card: nil
+        )
+        [paidBill, editedBill, historyBill, ordinaryBill].forEach(context.insert)
+        try context.save()
+
+        let paidID = paidBill.id
+        let editedID = editedBill.id
+        let historyID = historyBill.id
+        let ordinaryID = ordinaryBill.id
+
+        let coordinator = BillPlanCoordinator(modelContext: context, calendar: calendar, now: { today })
+        try coordinator.replaceFutureInstances(for: plan, from: effectiveDate)
+
+        let survivingIDs = Set(try context.fetch(FetchDescriptor<Bill>()).map(\.id))
+        XCTAssertTrue(survivingIDs.contains(paidID), "已支付账单应保留")
+        XCTAssertTrue(survivingIDs.contains(editedID), "已手动编辑账单应保留")
+        XCTAssertTrue(survivingIDs.contains(historyID), "历史账单（早于生效日）应保留")
+        XCTAssertFalse(survivingIDs.contains(ordinaryID), "未支付未编辑的未来账单应被删除并由 reconcile 重建")
+    }
+
     func testCardDraftRejectsBlankBankName() {
         let draft = CardDraft(
             bankName: "   ",

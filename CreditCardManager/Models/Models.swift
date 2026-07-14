@@ -195,3 +195,26 @@ extension BillPlan {
         BillCategory(rawValue: categoryRaw) ?? (card == nil ? .custom : .creditCard)
     }
 }
+
+extension Bill {
+    static func makeOccurrence(plan: BillPlan, dueDate: Date, calendar: Calendar) -> Bill {
+        let month = calendar.date(
+            from: calendar.dateComponents([.year, .month], from: dueDate)
+        )!
+        let pending = plan.amountMode == .perOccurrence
+        return Bill(
+            billingMonth: month,
+            amount: pending ? 0 : (plan.fixedAmount ?? 0),
+            paidAmount: 0,
+            dueDate: dueDate,
+            note: plan.note,
+            title: plan.title,
+            category: plan.category,
+            amountPending: pending,
+            isEdited: false,
+            isSkipped: false,
+            plan: plan,
+            card: plan.card
+        )
+    }
+}
