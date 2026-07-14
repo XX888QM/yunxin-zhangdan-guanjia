@@ -7,12 +7,113 @@ enum AppIdentity {
 
 @main
 struct CreditCardManagerApp: App {
+    @StateObject private var session: AppSession
+
+    private let container: ModelContainer
+    private let notificationScheduler: NotificationScheduler
+    private let requestsSystemPermission: Bool
+
     init() {
         NotificationScheduler.installForegroundPresentation()
+
+        let arguments = ProcessInfo.processInfo.arguments
+#if DEBUG
+        let isUITesting = arguments.contains("-ui-testing")
+#else
+        let isUITesting = false
+#endif
+        let configuration = ModelConfiguration(isStoredInMemoryOnly: isUITesting)
+        container = try! ModelContainer(
+            for: CreditCard.self,
+            Bill.self,
+            configurations: configuration
+        )
+        notificationScheduler = NotificationScheduler()
+        requestsSystemPermission = !isUITesting
+
+        let defaults: UserDefaults
+        let authentication: any AuthenticationClient
+#if DEBUG
+        if isUITesting {
+            let suiteName = "com.yunxin.creditcardmanager.ui-testing"
+            defaults = UserDefaults(suiteName: suiteName)!
+            defaults.removePersistentDomain(forName: suiteName)
+            authentication = UITestAuthenticationClient()
+        } else {
+            defaults = .standard
+            authentication = SystemAuthenticationClient()
+        }
+#else
+        defaults = .standard
+        authentication = SystemAuthenticationClient()
+#endif
+        _session = StateObject(wrappedValue: AppSession(
+            defaults: defaults,
+            appLock: AppLockService(authentication: authentication)
+        ))
+
+#if DEBUG
+        if isUITesting && arguments.contains("-ui-seed-dashboard") {
+            Self.seedDashboard(in: container)
+        }
+#endif
     }
 
     var body: some Scene {
-        WindowGroup { AppRootView() }
-            .modelContainer(for: [CreditCard.self, Bill.self])
+        WindowGroup {
+            AppRootView(
+                session: session,
+                notificationScheduler: notificationScheduler,
+                requestsSystemPermission: requestsSystemPermission
+            )
+        }
+        .modelContainer(container)
     }
+
+#if DEBUG
+    private static func seedDashboard(in container: ModelContainer) {
+        let context = ModelContext(container)
+        let card = CreditCard(
+            id: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!,
+            bankName: "测试银行",
+            nickname: "日常卡",
+            lastFour: "1234",
+            creditLimit: 20_000,
+            statementDay: 10,
+            dueDay: 20
+        )
+        let calendar = Calendar.current
+        let today = calendar.startOfDay(for: Date())
+        let billingMonth = calendar.date(
+            from: calendar.dateComponents([.year, .month], from: today)
+        )!
+        let bills = [
+            Bill(
+                id: UUID(uuidString: "00000000-0000-0000-0000-000000000101")!,
+                billingMonth: billingMonth,
+                amount: 1_000,
+                dueDate: calendar.date(byAdding: .day, value: 5, to: today)!,
+                card: card
+            ),
+            Bill(
+                id: UUID(uuidString: "00000000-0000-0000-0000-000000000102")!,
+                billingMonth: billingMonth,
+                amount: 200,
+                paidAmount: 200,
+                dueDate: calendar.date(byAdding: .day, value: 10, to: today)!,
+                card: card
+            ),
+            Bill(
+                id: UUID(uuidString: "00000000-0000-0000-0000-000000000103")!,
+                billingMonth: billingMonth,
+                amount: 300,
+                dueDate: calendar.date(byAdding: .day, value: -5, to: today)!,
+                card: card
+            )
+        ]
+        context.insert(card)
+        bills.forEach(context.insert)
+        try! context.save()
+    }
+#endif
 }
