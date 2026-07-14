@@ -9,5 +9,6 @@ enum AppIdentity {
 struct CreditCardManagerApp: App {
     var body: some Scene {
         WindowGroup { AppRootView() }
+            .modelContainer(for: [CreditCard.self, Bill.self])
     }
 }
