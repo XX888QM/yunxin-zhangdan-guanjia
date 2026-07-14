@@ -30,7 +30,7 @@ struct AppRootView: View {
                     requestsSystemPermission: requestsSystemPermission
                 )
             } else if session.canShowProtectedContent {
-                Text(AppIdentity.displayName)
+                CardListView(notificationScheduler: notificationScheduler)
             } else {
                 lockView
             }
