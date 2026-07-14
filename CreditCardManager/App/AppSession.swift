@@ -46,7 +46,7 @@ final class AppSession: ObservableObject {
     }
 
     func sceneDidBecomeInactive() {
-        if faceIDEnabled { appLock.lock() }
+        appLock.lock()
     }
 
     func unlockIfNeeded() async -> Bool {

@@ -79,6 +79,23 @@ final class AppSessionTests: XCTestCase {
         XCTAssertFalse(session.canShowProtectedContent)
     }
 
+    func testEnableStartedBeforeBackgroundCannotPersistFaceID() async {
+        let defaults = makeDefaults()
+        let authentication = ControlledAuthenticationClient()
+        let session = makeSession(defaults: defaults, authentication: authentication)
+        let enableTask = Task { await session.enableFaceID() }
+        await authentication.waitForCallCount(1)
+
+        session.sceneDidBecomeInactive()
+        authentication.resolveAll(with: true)
+
+        let enabled = await enableTask.value
+        XCTAssertFalse(enabled)
+        XCTAssertFalse(session.faceIDEnabled)
+        XCTAssertFalse(defaults.bool(forKey: AppSession.faceIDEnabledKey))
+        XCTAssertTrue(session.canShowProtectedContent)
+    }
+
     func testRepeatedUnlockDoesNotStartConcurrentAuthentication() async {
         let defaults = makeDefaults()
         defaults.set(true, forKey: AppSession.faceIDEnabledKey)
