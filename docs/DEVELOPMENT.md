@@ -127,7 +127,7 @@ sips -g pixelWidth -g pixelHeight -g format -g hasAlpha -g space \
   CreditCardManager/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png
 ```
 
-图标必须是 `1024×1024`、PNG、RGB/RGBA 且完全不透明；`hasAlpha` 应为 `no`。
+图标必须是 `1024×1024` 的 8-bit RGB PNG；`hasAlpha` 应为 `no`。
 
 ## 6. 真机签名与运行
 
