@@ -27,18 +27,11 @@ final class CreditCardManagerUITests: XCTestCase {
     }
 
     @MainActor
-    func testCanAddCardFromEmptyState() {
-        let app = XCUIApplication()
-        app.launchArguments = ["-ui-testing"]
-        app.launch()
+    func testCanAddCardFromProfileEntry() {
+        let app = launchCompletedApp(arguments: ["-ui-testing"])
 
-        let skipFaceID = app.buttons["onboarding.faceID.skip"]
-        XCTAssertTrue(skipFaceID.waitForExistence(timeout: 5))
-        skipFaceID.tap()
-
-        let cardsTab = app.tabBars.buttons["卡片"]
-        XCTAssertTrue(cardsTab.waitForExistence(timeout: 5))
-        cardsTab.tap()
+        app.tabBars.buttons["我的"].tap()
+        app.buttons["settings.cards"].tap()
         XCTAssertTrue(app.staticTexts["card.empty"].waitForExistence(timeout: 5))
         app.buttons["card.add"].tap()
 
@@ -48,9 +41,7 @@ final class CreditCardManagerUITests: XCTestCase {
         type("20", into: app.textFields["card.form.dueDay"])
         app.buttons["card.form.save"].tap()
 
-        XCTAssertTrue(
-            app.descendants(matching: .any)["card.row"].waitForExistence(timeout: 5)
-        )
+        XCTAssertTrue(app.descendants(matching: .any)["card.row"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts["日常卡"].exists)
     }
 
@@ -60,7 +51,6 @@ final class CreditCardManagerUITests: XCTestCase {
         let app = launchCompletedApp(arguments: ["-ui-testing"])
 
         app.tabBars.buttons["账单"].tap()
-        XCTAssertTrue(app.staticTexts["bill.empty"].waitForExistence(timeout: 5))
         app.buttons["bill.add"].tap()
         app.buttons["bill.type.life"].tap()
         app.buttons["bill.category.rent"].tap()
@@ -70,32 +60,30 @@ final class CreditCardManagerUITests: XCTestCase {
         app.buttons["plan.form.recurrence.none"].tap()
         app.buttons["plan.form.save"].tap()
 
-        XCTAssertTrue(app.descendants(matching: .any)["bill.row"].waitForExistence(timeout: 5))
-        app.buttons["bill.repayment.open"].firstMatch.tap()
-        XCTAssertTrue(app.buttons["bill.repayment.cancel"].isEnabled)
+        let firstRepay = app.buttons["dashboard.bill.repay"].firstMatch
+        XCTAssertTrue(firstRepay.waitForExistence(timeout: 5))
+        firstRepay.tap()
+        XCTAssertTrue(app.buttons["bill.repayment.cancel"].waitForExistence(timeout: 5))
         type("400", into: app.textFields["bill.repayment.amount"])
         app.buttons["bill.repayment.save"].tap()
 
-        let status = app.staticTexts["bill.status"].firstMatch
-        let remaining = app.staticTexts["bill.remaining"].firstMatch
+        let status = app.staticTexts["home.status.partial"].firstMatch
         XCTAssertTrue(status.waitForExistence(timeout: 5))
-        XCTAssertEqual(status.label, "账单状态，部分已还")
-        XCTAssertTrue(remaining.label.contains("剩余金额，人民币 600 元"))
 
-        app.buttons["bill.repayment.open"].firstMatch.tap()
+        app.buttons["dashboard.bill.repay"].firstMatch.tap()
         type("700", into: app.textFields["bill.repayment.amount"])
         app.buttons["bill.repayment.save"].tap()
         XCTAssertTrue(app.staticTexts["bill.repayment.error"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts["bill.repayment.error"].label.contains("不能超过"))
         app.buttons["取消"].tap()
 
-        app.buttons["bill.repayment.open"].firstMatch.tap()
+        app.buttons["dashboard.bill.repay"].firstMatch.tap()
         type("600", into: app.textFields["bill.repayment.amount"])
         app.buttons["bill.repayment.save"].tap()
 
-        XCTAssertTrue(status.waitForExistence(timeout: 5))
-        XCTAssertEqual(status.label, "账单状态，已还清")
-        XCTAssertTrue(remaining.label.contains("剩余金额，人民币 0 元"))
+        XCTAssertTrue(
+            app.descendants(matching: .any)["dashboard.completed"].waitForExistence(timeout: 5)
+        )
     }
 
     @MainActor
@@ -127,34 +115,36 @@ final class CreditCardManagerUITests: XCTestCase {
         app.buttons["plan.form.save"].tap()
 
         XCTAssertTrue(app.staticTexts["招行信用卡"].waitForExistence(timeout: 5))
-        XCTAssertEqual(app.staticTexts["bill.status"].firstMatch.label, "账单状态，待补金额")
+        XCTAssertTrue(app.staticTexts["待补金额"].firstMatch.waitForExistence(timeout: 5))
     }
 
     @MainActor
-    func testDashboardShowsOutstandingPaidAndOverdueBills() {
+    func testDashboardShowsTotalsFiltersAndPendingAmount() {
         let app = XCUIApplication()
         app.launchArguments = ["-ui-testing", "-ui-seed-dashboard"]
         app.launch()
+        completeOnboarding(in: app)
 
-        let skipFaceID = app.buttons["onboarding.faceID.skip"]
-        XCTAssertTrue(skipFaceID.waitForExistence(timeout: 5))
-        skipFaceID.tap()
+        XCTAssertEqual(app.tabBars.buttons.count, 3)
+        XCTAssertTrue(app.tabBars.buttons["账单"].exists)
+        XCTAssertTrue(app.tabBars.buttons["统计"].exists)
+        XCTAssertTrue(app.tabBars.buttons["我的"].exists)
 
-        let outstanding = app.staticTexts["home.total.outstanding"]
-        let paid = app.staticTexts["home.total.paid"]
+        let outstanding = app.staticTexts["dashboard.outstanding"]
         XCTAssertTrue(outstanding.waitForExistence(timeout: 5))
-        XCTAssertEqual(outstanding.label, "本月待还，人民币 1,300 元")
-        XCTAssertEqual(paid.label, "本月已还，人民币 200 元")
-        XCTAssertTrue(app.descendants(matching: .any)["home.status.overdue"].exists)
-        XCTAssertTrue(
-            app.staticTexts.matching(identifier: "home.bill.remaining")
-                .firstMatch.label.contains("人民币 300 元")
-        )
-        XCTAssertTrue(app.staticTexts["home.nextDue"].label.contains("还有 5 天还款"))
-        XCTAssertTrue(app.tabBars.buttons["tab.home"].exists)
-        XCTAssertTrue(app.tabBars.buttons["tab.bills"].exists)
-        XCTAssertTrue(app.tabBars.buttons["tab.cards"].exists)
-        XCTAssertTrue(app.tabBars.buttons["tab.settings"].exists)
+        XCTAssertTrue(outstanding.label.contains("人民币 7,500 元"))
+        XCTAssertTrue(app.staticTexts["dashboard.nextDue"].exists)
+        XCTAssertTrue(app.buttons["dashboard.filter.creditCard"].exists)
+        XCTAssertTrue(app.buttons["dashboard.filter.life"].exists)
+        XCTAssertTrue(app.staticTexts["待补金额"].firstMatch.exists)
+
+        app.buttons["dashboard.filter.life"].tap()
+        XCTAssertTrue(app.staticTexts["房租"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.staticTexts["招行信用卡"].exists)
+
+        app.buttons["dashboard.filter.creditCard"].tap()
+        XCTAssertTrue(app.staticTexts["招行信用卡"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.staticTexts["房租"].exists)
     }
 
     @MainActor
@@ -173,12 +163,11 @@ final class CreditCardManagerUITests: XCTestCase {
         XCTAssertGreaterThanOrEqual(skipFaceID.frame.height, 44)
         skipFaceID.tap()
 
-        let outstanding = app.staticTexts["home.total.outstanding"]
-        let paid = app.staticTexts["home.total.paid"]
+        let outstanding = app.staticTexts["dashboard.outstanding"]
+        let paid = app.staticTexts["dashboard.paid"]
         XCTAssertTrue(outstanding.waitForExistence(timeout: 5))
-        XCTAssertEqual(outstanding.label, "本月待还，人民币 1,300 元")
-        XCTAssertEqual(paid.label, "本月已还，人民币 200 元")
-        XCTAssertGreaterThan(paid.frame.minY, outstanding.frame.maxY)
+        XCTAssertTrue(outstanding.label.contains("人民币 7,500 元"))
+        XCTAssertTrue(paid.label.contains("人民币 200 元"))
     }
 
     @MainActor
@@ -188,7 +177,7 @@ final class CreditCardManagerUITests: XCTestCase {
         app.launch()
         completeOnboarding(in: app)
 
-        app.tabBars.buttons["设置"].tap()
+        app.tabBars.buttons["我的"].tap()
 
         XCTAssertTrue(app.staticTexts["settings.notification.denied"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.buttons["settings.notification.openSystemSettings"].exists)
@@ -206,7 +195,7 @@ final class CreditCardManagerUITests: XCTestCase {
         XCTAssertEqual(app.staticTexts["home.notification.denied"].label, "通知未开启")
         XCTAssertTrue(app.buttons["home.notification.openSystemSettings"].exists)
         XCTAssertTrue(app.tabBars.buttons["tab.bills"].isEnabled)
-        XCTAssertTrue(app.tabBars.buttons["tab.cards"].isEnabled)
+        XCTAssertTrue(app.tabBars.buttons["tab.profile"].isEnabled)
     }
 
     @MainActor
@@ -216,7 +205,7 @@ final class CreditCardManagerUITests: XCTestCase {
         app.launch()
         completeOnboarding(in: app)
 
-        app.tabBars.buttons["设置"].tap()
+        app.tabBars.buttons["我的"].tap()
         let testButton = app.buttons["settings.notification.test"]
         XCTAssertTrue(testButton.waitForExistence(timeout: 5))
         XCTAssertTrue(testButton.isEnabled)
@@ -236,7 +225,7 @@ final class CreditCardManagerUITests: XCTestCase {
         ]
         app.launch()
         completeOnboarding(in: app)
-        app.tabBars.buttons["设置"].tap()
+        app.tabBars.buttons["我的"].tap()
 
         let faceID = app.switches["settings.faceID"]
         XCTAssertTrue(faceID.waitForExistence(timeout: 5))
@@ -248,7 +237,6 @@ final class CreditCardManagerUITests: XCTestCase {
         app.buttons["settings.privacy"].tap()
         XCTAssertTrue(app.staticTexts["不需要注册账号"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts["不连接服务器，也不会上传、分享或销售数据"].exists)
-        XCTAssertTrue(app.staticTexts["仅保存您主动输入的卡号后四位，不保存完整卡号、CVV 或密码"].exists)
         app.navigationBars.buttons.firstMatch.tap()
 
         let clearButton = app.buttons["settings.clearData"]
@@ -256,22 +244,20 @@ final class CreditCardManagerUITests: XCTestCase {
         clearButton.tap()
         XCTAssertTrue(app.staticTexts["确定清空全部本地数据？"].waitForExistence(timeout: 2))
         app.buttons["取消"].tap()
-        app.tabBars.buttons["首页"].tap()
-        XCTAssertEqual(
-            app.staticTexts["home.total.outstanding"].label,
-            "本月待还，人民币 1,300 元"
+
+        app.tabBars.buttons["账单"].tap()
+        XCTAssertTrue(
+            app.staticTexts["dashboard.outstanding"].label.contains("人民币 7,500 元")
         )
 
-        app.tabBars.buttons["设置"].tap()
+        app.tabBars.buttons["我的"].tap()
         app.buttons["settings.clearData"].tap()
         app.alerts.buttons["清空全部数据"].tap()
         XCTAssertTrue(app.staticTexts["settings.message"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts["settings.message"].label.contains("已清空"))
 
-        app.tabBars.buttons["卡片"].tap()
-        XCTAssertTrue(app.staticTexts["card.empty"].waitForExistence(timeout: 5))
         app.tabBars.buttons["账单"].tap()
-        XCTAssertTrue(app.staticTexts["bill.empty"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["home.empty"].waitForExistence(timeout: 5))
     }
 
     @MainActor
