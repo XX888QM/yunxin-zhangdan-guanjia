@@ -248,6 +248,48 @@ final class NotificationSchedulerTests: XCTestCase {
         XCTAssertTrue(center.pending.isEmpty)
     }
 
+    func testCancelImmediatelyRemovesExistingBillWhilePreviousAddIsBlocked() async {
+        let billID = UUID(uuidString: "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE")!
+        let billPrefix = "ccm.bill.\(billID.uuidString)."
+        let center = DelayedAddNotificationCenterClient()
+        center.pending = [UNNotificationRequest(
+            identifier: "\(billPrefix)day.7",
+            content: UNMutableNotificationContent(),
+            trigger: nil
+        )]
+        let scheduler = NotificationScheduler(center: center)
+        let schedule = Task { try? await scheduler.scheduleTestNotification() }
+        await center.waitUntilFirstAddStarts()
+
+        let cancellation = scheduler.cancel(billIDs: [billID])
+        XCTAssertTrue(center.pending.filter { $0.identifier.hasPrefix(billPrefix) }.isEmpty)
+
+        center.resumeFirstAdd()
+        _ = await schedule.value
+        await cancellation.value
+        XCTAssertTrue(center.pending.filter { $0.identifier.hasPrefix(billPrefix) }.isEmpty)
+    }
+
+    func testCancelAllImmediatelyRemovesExistingRequestsWhilePreviousAddIsBlocked() async {
+        let center = DelayedAddNotificationCenterClient()
+        center.pending = [UNNotificationRequest(
+            identifier: "ccm.bill.existing.day.7",
+            content: UNMutableNotificationContent(),
+            trigger: nil
+        )]
+        let scheduler = NotificationScheduler(center: center)
+        let schedule = Task { try? await scheduler.scheduleTestNotification() }
+        await center.waitUntilFirstAddStarts()
+
+        let cancellation = scheduler.cancelAll()
+        XCTAssertTrue(center.pending.isEmpty)
+
+        center.resumeFirstAdd()
+        _ = await schedule.value
+        await cancellation.value
+        XCTAssertTrue(center.pending.isEmpty)
+    }
+
     func testCancelAllRemovesTestNotificationThatFinishesAddingLate() async {
         let center = DelayedAddNotificationCenterClient()
         let scheduler = NotificationScheduler(center: center)
@@ -299,8 +341,8 @@ final class NotificationSchedulerTests: XCTestCase {
         let expected = [7, 3, 1, 0].map {
             "ccm.bill.\(billID.uuidString).day.\($0)"
         }
-        XCTAssertEqual(center.removedPendingIDs, expected)
-        XCTAssertEqual(center.removedDeliveredIDs, expected)
+        XCTAssertEqual(center.removedPendingIDs, expected + expected)
+        XCTAssertEqual(center.removedDeliveredIDs, expected + expected)
     }
 
     func testCancelAllRemovesPendingAndDeliveredNotifications() async {

@@ -197,6 +197,8 @@ final class NotificationScheduler {
         let ids = billIDs.flatMap { billID in
             Self.reminderOffsets.map { Self.identifier(for: billID, offset: $0) }
         }
+        center.removePending(ids: ids)
+        center.removeDelivered(ids: ids)
         return enqueueMutation { [center] in
             center.removePending(ids: ids)
             center.removeDelivered(ids: ids)
@@ -205,7 +207,9 @@ final class NotificationScheduler {
 
     @discardableResult
     func cancelAll() -> Task<Void, Never> {
-        enqueueMutation { [center] in
+        center.removeAllPending()
+        center.removeAllDelivered()
+        return enqueueMutation { [center] in
             center.removeAllPending()
             center.removeAllDelivered()
         }
