@@ -147,16 +147,27 @@ struct CreditCardManagerApp: App {
             Bill(
                 id: UUID(uuidString: "00000000-0000-0000-0000-000000000102")!,
                 billingMonth: billingMonth,
-                amount: 200,
-                paidAmount: 200,
-                dueDate: calendar.date(byAdding: .day, value: 10, to: today)!,
-                card: card
+                amount: 6_500,
+                dueDate: calendar.date(byAdding: .day, value: 8, to: today)!,
+                title: "房租",
+                category: .rent,
+                card: nil
             ),
             Bill(
                 id: UUID(uuidString: "00000000-0000-0000-0000-000000000103")!,
                 billingMonth: billingMonth,
-                amount: 300,
-                dueDate: calendar.date(byAdding: .day, value: -5, to: today)!,
+                amount: 0,
+                dueDate: calendar.date(byAdding: .day, value: 3, to: today)!,
+                title: "招行信用卡",
+                amountPending: true,
+                card: card
+            ),
+            Bill(
+                id: UUID(uuidString: "00000000-0000-0000-0000-000000000104")!,
+                billingMonth: billingMonth,
+                amount: 200,
+                paidAmount: 200,
+                dueDate: calendar.date(byAdding: .day, value: 10, to: today)!,
                 card: card
             )
         ]

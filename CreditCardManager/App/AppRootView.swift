@@ -109,20 +109,14 @@ struct RootTabView: View {
         TabView {
             HomeView(notificationScheduler: notificationScheduler)
                 .tabItem {
-                    Label("首页", systemImage: "house")
-                        .accessibilityIdentifier("tab.home")
-                }
-
-            BillListView(notificationScheduler: notificationScheduler)
-                .tabItem {
-                    Label("账单", systemImage: "doc.text")
+                    Label("账单", systemImage: "list.bullet.rectangle")
                         .accessibilityIdentifier("tab.bills")
                 }
 
-            CardListView(notificationScheduler: notificationScheduler)
+            StatisticsView()
                 .tabItem {
-                    Label("卡片", systemImage: "creditcard")
-                        .accessibilityIdentifier("tab.cards")
+                    Label("统计", systemImage: "chart.bar")
+                        .accessibilityIdentifier("tab.statistics")
                 }
 
             SettingsView(
@@ -130,8 +124,8 @@ struct RootTabView: View {
                 notificationScheduler: notificationScheduler
             )
                 .tabItem {
-                    Label("设置", systemImage: "gearshape")
-                        .accessibilityIdentifier("tab.settings")
+                    Label("我的", systemImage: "person.crop.circle")
+                        .accessibilityIdentifier("tab.profile")
                 }
         }
     }
