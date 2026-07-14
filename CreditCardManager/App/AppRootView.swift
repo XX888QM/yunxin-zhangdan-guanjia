@@ -30,17 +30,7 @@ struct AppRootView: View {
                     requestsSystemPermission: requestsSystemPermission
                 )
             } else if session.canShowProtectedContent {
-                TabView {
-                    CardListView(notificationScheduler: notificationScheduler)
-                        .tabItem {
-                            Label("卡片", systemImage: "creditcard")
-                        }
-
-                    BillListView(notificationScheduler: notificationScheduler)
-                        .tabItem {
-                            Label("账单", systemImage: "doc.text")
-                        }
-                }
+                RootTabView(notificationScheduler: notificationScheduler)
             } else {
                 lockView
             }
@@ -90,5 +80,51 @@ struct AppRootView: View {
         unlockTask?.cancel()
         unlockTask = nil
         unlockRequestID = nil
+    }
+}
+
+struct RootTabView: View {
+    let notificationScheduler: NotificationScheduler
+
+    var body: some View {
+        TabView {
+            HomeView()
+                .tabItem {
+                    Label("首页", systemImage: "house")
+                        .accessibilityIdentifier("tab.home")
+                }
+
+            BillListView(notificationScheduler: notificationScheduler)
+                .tabItem {
+                    Label("账单", systemImage: "doc.text")
+                        .accessibilityIdentifier("tab.bills")
+                }
+
+            CardListView(notificationScheduler: notificationScheduler)
+                .tabItem {
+                    Label("卡片", systemImage: "creditcard")
+                        .accessibilityIdentifier("tab.cards")
+                }
+
+            SettingsPlaceholderView()
+                .tabItem {
+                    Label("设置", systemImage: "gearshape")
+                        .accessibilityIdentifier("tab.settings")
+                }
+        }
+    }
+}
+
+private struct SettingsPlaceholderView: View {
+    var body: some View {
+        NavigationStack {
+            ContentUnavailableView {
+                Label("设置", systemImage: "gearshape")
+            } description: {
+                Text("通知、Face ID 与隐私设置将在这里提供")
+            }
+            .navigationTitle("设置")
+            .accessibilityIdentifier("settings.placeholder")
+        }
     }
 }
