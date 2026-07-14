@@ -125,6 +125,96 @@ final class CreditCardManagerUITests: XCTestCase {
     }
 
     @MainActor
+    func testDeniedNotificationsShowSettingsRecoveryAndDisableTestNotification() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-ui-testing", "-ui-notifications-denied"]
+        app.launch()
+        completeOnboarding(in: app)
+
+        app.tabBars.buttons["设置"].tap()
+
+        XCTAssertTrue(app.staticTexts["settings.notification.denied"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["settings.notification.openSystemSettings"].exists)
+        XCTAssertFalse(app.buttons["settings.notification.test"].isEnabled)
+    }
+
+    @MainActor
+    func testAuthorizedNotificationsCanScheduleTestNotification() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-ui-testing", "-ui-notifications-authorized"]
+        app.launch()
+        completeOnboarding(in: app)
+
+        app.tabBars.buttons["设置"].tap()
+        let testButton = app.buttons["settings.notification.test"]
+        XCTAssertTrue(testButton.waitForExistence(timeout: 5))
+        XCTAssertTrue(testButton.isEnabled)
+        testButton.tap()
+
+        XCTAssertTrue(app.staticTexts["settings.message"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["settings.message"].label.contains("5 秒后"))
+    }
+
+    @MainActor
+    func testPrivacyFaceIDAndConfirmedDeleteAllData() {
+        let app = XCUIApplication()
+        app.launchArguments = [
+            "-ui-testing",
+            "-ui-notifications-authorized",
+            "-ui-seed-dashboard"
+        ]
+        app.launch()
+        completeOnboarding(in: app)
+        app.tabBars.buttons["设置"].tap()
+
+        let faceID = app.switches["settings.faceID"]
+        XCTAssertTrue(faceID.waitForExistence(timeout: 5))
+        faceID.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5)).tap()
+        wait(for: faceID, value: "1")
+        faceID.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5)).tap()
+        wait(for: faceID, value: "0")
+
+        app.buttons["settings.privacy"].tap()
+        XCTAssertTrue(app.staticTexts["不需要注册账号"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["不连接服务器，也不会上传、分享或销售数据"].exists)
+        XCTAssertTrue(app.staticTexts["仅保存您主动输入的卡号后四位，不保存完整卡号、CVV 或密码"].exists)
+        app.navigationBars.buttons.firstMatch.tap()
+
+        let clearButton = app.buttons["settings.clearData"]
+        XCTAssertTrue(clearButton.waitForExistence(timeout: 5))
+        clearButton.tap()
+        XCTAssertTrue(app.staticTexts["确定清空全部本地数据？"].waitForExistence(timeout: 2))
+        app.buttons["取消"].tap()
+        app.tabBars.buttons["首页"].tap()
+        XCTAssertEqual(app.staticTexts["home.total.outstanding"].label, "¥1,300")
+
+        app.tabBars.buttons["设置"].tap()
+        app.buttons["settings.clearData"].tap()
+        app.alerts.buttons["清空全部数据"].tap()
+        XCTAssertTrue(app.staticTexts["settings.message"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["settings.message"].label.contains("已清空"))
+
+        app.tabBars.buttons["卡片"].tap()
+        XCTAssertTrue(app.staticTexts["card.empty"].waitForExistence(timeout: 5))
+        app.tabBars.buttons["账单"].tap()
+        XCTAssertTrue(app.staticTexts["bill.empty"].waitForExistence(timeout: 5))
+    }
+
+    @MainActor
+    private func completeOnboarding(in app: XCUIApplication) {
+        let skipFaceID = app.buttons["onboarding.faceID.skip"]
+        XCTAssertTrue(skipFaceID.waitForExistence(timeout: 5))
+        skipFaceID.tap()
+    }
+
+    @MainActor
+    private func wait(for element: XCUIElement, value: String) {
+        let predicate = NSPredicate(format: "value == %@", value)
+        let expectation = XCTNSPredicateExpectation(predicate: predicate, object: element)
+        XCTAssertEqual(XCTWaiter.wait(for: [expectation], timeout: 5), .completed)
+    }
+
+    @MainActor
     private func type(_ text: String, into field: XCUIElement) {
         XCTAssertTrue(field.waitForExistence(timeout: 2))
         field.tap()

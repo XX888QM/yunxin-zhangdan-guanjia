@@ -1,5 +1,6 @@
 import SwiftUI
 import SwiftData
+import UserNotifications
 
 enum AppIdentity {
     static let displayName = "信用卡管家"
@@ -28,7 +29,20 @@ struct CreditCardManagerApp: App {
             Bill.self,
             configurations: configuration
         )
+#if DEBUG
+        if isUITesting {
+            let status: UNAuthorizationStatus = arguments.contains(
+                "-ui-notifications-authorized"
+            ) ? .authorized : .denied
+            notificationScheduler = NotificationScheduler(
+                center: UITestNotificationCenterClient(status: status)
+            )
+        } else {
+            notificationScheduler = NotificationScheduler()
+        }
+#else
         notificationScheduler = NotificationScheduler()
+#endif
         requestsSystemPermission = !isUITesting
 
         let defaults: UserDefaults

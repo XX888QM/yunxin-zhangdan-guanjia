@@ -33,6 +33,22 @@ final class AppSessionTests: XCTestCase {
         XCTAssertFalse(defaults.bool(forKey: AppSession.faceIDEnabledKey))
     }
 
+    func testDisablingFaceIDPersistsImmediately() async {
+        let defaults = makeDefaults()
+        let session = makeSession(
+            defaults: defaults,
+            authentication: FakeAuthenticationClient(results: [.success(true)])
+        )
+        let enabled = await session.enableFaceID()
+        XCTAssertTrue(enabled)
+
+        session.disableFaceID()
+
+        XCTAssertFalse(session.faceIDEnabled)
+        XCTAssertFalse(defaults.bool(forKey: AppSession.faceIDEnabledKey))
+        XCTAssertTrue(session.canShowProtectedContent)
+    }
+
     func testUnsupportedBiometricsDoesNotPromptOrEnableFaceID() async {
         let defaults = makeDefaults()
         let authentication = FakeAuthenticationClient(canAuthenticate: false)

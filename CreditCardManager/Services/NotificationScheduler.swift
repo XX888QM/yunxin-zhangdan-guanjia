@@ -138,6 +138,10 @@ final class NotificationScheduler {
         }
     }
 
+    func authorizationStatus() async -> UNAuthorizationStatus {
+        await center.authorizationStatus()
+    }
+
     func plans(for snapshot: BillReminderSnapshot) -> [ReminderPlan] {
         guard snapshot.remainingAmount > 0 else { return [] }
         let dueDate = calendar.date(
@@ -271,3 +275,25 @@ final class NotificationScheduler {
         "\(identifierPrefix)\(billID.uuidString).day.\(offset)"
     }
 }
+
+#if DEBUG
+@MainActor
+final class UITestNotificationCenterClient: NotificationCenterClient {
+    private let status: UNAuthorizationStatus
+
+    init(status: UNAuthorizationStatus) {
+        self.status = status
+    }
+
+    func authorizationStatus() async -> UNAuthorizationStatus { status }
+    func requestAuthorization(options: UNAuthorizationOptions) async throws -> Bool {
+        status == .authorized
+    }
+    func add(_ request: UNNotificationRequest) async throws {}
+    func pendingRequests() async -> [UNNotificationRequest] { [] }
+    func removePending(ids: [String]) {}
+    func removeDelivered(ids: [String]) {}
+    func removeAllPending() {}
+    func removeAllDelivered() {}
+}
+#endif

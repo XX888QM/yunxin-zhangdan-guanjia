@@ -1,4 +1,5 @@
 import SwiftData
+import UserNotifications
 import XCTest
 @testable import CreditCardManager
 
@@ -294,4 +295,128 @@ final class PersistenceTests: XCTestCase {
         XCTAssertEqual(storedBill.amount, 88)
         XCTAssertEqual(storedBill.card?.id, storedCard.id)
     }
+
+    @MainActor
+    func testDeleteAllRollsBackAndDoesNotCancelNotificationsWhenSaveFails() async {
+        let billID = UUID()
+        var didDelete = false
+        var didRollback = false
+        var cancelledBillIDs: [UUID] = []
+
+        do {
+            try await LocalDataDeletion.perform(
+                billIDs: [billID],
+                delete: { didDelete = true },
+                save: { throw PersistenceTestError.saveFailed },
+                rollback: { didRollback = true },
+                cancelNotifications: { cancelledBillIDs = $0 }
+            )
+            XCTFail("保存失败时应该抛出错误")
+        } catch {
+            XCTAssertEqual(error as? PersistenceTestError, .saveFailed)
+        }
+
+        XCTAssertTrue(didDelete)
+        XCTAssertTrue(didRollback)
+        XCTAssertTrue(cancelledBillIDs.isEmpty)
+    }
+
+    @MainActor
+    func testDeleteAllPersistsAfterReopeningAndCancelsOnlyDeletedBillIDs() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: directory,
+            withIntermediateDirectories: true
+        )
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let storeURL = directory.appendingPathComponent("CreditCardManager.store")
+        let center = PersistenceNotificationCenter()
+        let scheduler = NotificationScheduler(center: center)
+        let firstBillID = UUID()
+        let secondBillID = UUID()
+
+        do {
+            let configuration = ModelConfiguration(url: storeURL)
+            let container = try ModelContainer(
+                for: CreditCard.self,
+                Bill.self,
+                configurations: configuration
+            )
+            let context = container.mainContext
+            let card = CreditCard(
+                bankName: "云鑫银行",
+                nickname: "待清空卡片",
+                statementDay: 20,
+                dueDay: 8
+            )
+            let bills = [
+                Bill(
+                    id: firstBillID,
+                    billingMonth: Date(),
+                    amount: 100,
+                    dueDate: Date(),
+                    card: card
+                ),
+                Bill(
+                    id: secondBillID,
+                    billingMonth: Date(),
+                    amount: 200,
+                    dueDate: Date(),
+                    card: card
+                )
+            ]
+            context.insert(card)
+            bills.forEach(context.insert)
+            try context.save()
+
+            try await LocalDataDeletion.deleteAll(
+                bills: bills,
+                cards: [card],
+                modelContext: context,
+                notificationScheduler: scheduler
+            )
+        }
+
+        let reopened = try ModelContainer(
+            for: CreditCard.self,
+            Bill.self,
+            configurations: ModelConfiguration(url: storeURL)
+        )
+        XCTAssertEqual(try reopened.mainContext.fetchCount(FetchDescriptor<CreditCard>()), 0)
+        XCTAssertEqual(try reopened.mainContext.fetchCount(FetchDescriptor<Bill>()), 0)
+
+        let cancelledPendingIdentifiers = Set(center.removedPendingIDs)
+        let cancelledDeliveredIdentifiers = Set(center.removedDeliveredIDs)
+        for billID in [firstBillID, secondBillID] {
+            for offset in [7, 3, 1, 0] {
+                let identifier = "ccm.bill.\(billID.uuidString).day.\(offset)"
+                XCTAssertTrue(cancelledPendingIdentifiers.contains(identifier))
+                XCTAssertTrue(cancelledDeliveredIdentifiers.contains(identifier))
+            }
+        }
+        XCTAssertFalse(center.didRemoveAllPending)
+        XCTAssertFalse(center.didRemoveAllDelivered)
+    }
+}
+
+private enum PersistenceTestError: Error {
+    case saveFailed
+}
+
+@MainActor
+private final class PersistenceNotificationCenter: NotificationCenterClient {
+    var removedPendingIDs: [String] = []
+    var removedDeliveredIDs: [String] = []
+    var didRemoveAllPending = false
+    var didRemoveAllDelivered = false
+
+    func authorizationStatus() async -> UNAuthorizationStatus { .authorized }
+    func requestAuthorization(options: UNAuthorizationOptions) async throws -> Bool { true }
+    func add(_ request: UNNotificationRequest) async throws {}
+    func pendingRequests() async -> [UNNotificationRequest] { [] }
+    func removePending(ids: [String]) { removedPendingIDs.append(contentsOf: ids) }
+    func removeDelivered(ids: [String]) { removedDeliveredIDs.append(contentsOf: ids) }
+    func removeAllPending() { didRemoveAllPending = true }
+    func removeAllDelivered() { didRemoveAllDelivered = true }
 }

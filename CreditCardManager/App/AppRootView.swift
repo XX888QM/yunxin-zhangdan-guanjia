@@ -30,7 +30,10 @@ struct AppRootView: View {
                     requestsSystemPermission: requestsSystemPermission
                 )
             } else if session.canShowProtectedContent {
-                RootTabView(notificationScheduler: notificationScheduler)
+                RootTabView(
+                    session: session,
+                    notificationScheduler: notificationScheduler
+                )
             } else {
                 lockView
             }
@@ -84,6 +87,7 @@ struct AppRootView: View {
 }
 
 struct RootTabView: View {
+    @ObservedObject var session: AppSession
     let notificationScheduler: NotificationScheduler
 
     var body: some View {
@@ -106,25 +110,14 @@ struct RootTabView: View {
                         .accessibilityIdentifier("tab.cards")
                 }
 
-            SettingsPlaceholderView()
+            SettingsView(
+                session: session,
+                notificationScheduler: notificationScheduler
+            )
                 .tabItem {
                     Label("设置", systemImage: "gearshape")
                         .accessibilityIdentifier("tab.settings")
                 }
-        }
-    }
-}
-
-private struct SettingsPlaceholderView: View {
-    var body: some View {
-        NavigationStack {
-            ContentUnavailableView {
-                Label("设置", systemImage: "gearshape")
-            } description: {
-                Text("通知、Face ID 与隐私设置将在这里提供")
-            }
-            .navigationTitle("设置")
-            .accessibilityIdentifier("settings.placeholder")
         }
     }
 }
