@@ -27,25 +27,6 @@ final class CreditCardManagerUITests: XCTestCase {
     }
 
     @MainActor
-    func testCanAddCardFromProfileEntry() {
-        let app = launchCompletedApp(arguments: ["-ui-testing"])
-
-        app.tabBars.buttons["我的"].tap()
-        app.buttons["settings.cards"].tap()
-        XCTAssertTrue(app.staticTexts["card.empty"].waitForExistence(timeout: 5))
-        app.buttons["card.add"].tap()
-
-        type("招商银行", into: app.textFields["card.form.bankName"])
-        type("日常卡", into: app.textFields["card.form.nickname"])
-        type("10", into: app.textFields["card.form.statementDay"])
-        type("20", into: app.textFields["card.form.dueDay"])
-        app.buttons["card.form.save"].tap()
-
-        XCTAssertTrue(app.descendants(matching: .any)["card.row"].waitForExistence(timeout: 5))
-        XCTAssertTrue(app.staticTexts["日常卡"].exists)
-    }
-
-    @MainActor
     func testCanAddPlanAndRecordPartialThenFullRepayment() {
         executionTimeAllowance = 120
         let app = launchCompletedApp(arguments: ["-ui-testing"])

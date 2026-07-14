@@ -693,7 +693,6 @@ struct BillPlanFormView: View {
     var body: some View {
         Form {
             nameSection
-            cardSection
             amountSection
             recurrenceSection
             reminderSection
@@ -729,18 +728,6 @@ struct BillPlanFormView: View {
         Section("名称") {
             TextField("例如：办公室房租、招行信用卡", text: $title)
                 .accessibilityIdentifier("plan.form.title")
-        }
-    }
-
-    private var cardSection: some View {
-        Section("关联信用卡（可选）") {
-            Picker("信用卡", selection: $selectedCardID) {
-                Text("不关联").tag(UUID?.none)
-                ForEach(cards) { card in
-                    Text(card.nickname.nilIfEmpty ?? card.bankName).tag(Optional(card.id))
-                }
-            }
-            .accessibilityIdentifier("plan.form.card")
         }
     }
 

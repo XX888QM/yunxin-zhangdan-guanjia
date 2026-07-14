@@ -30,6 +30,16 @@ struct SettingsView: View {
                 privacySection
                 dataSection
 
+                Section {
+                } footer: {
+                    Text("V\(Bundle.main.marketingVersion)")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity)
+                        .multilineTextAlignment(.center)
+                        .accessibilityIdentifier("settings.version")
+                }
+
                 if let message {
                     Section {
                         Text(message)
@@ -60,13 +70,6 @@ struct SettingsView: View {
                 Label("账单计划", systemImage: "list.bullet.rectangle")
             }
             .accessibilityIdentifier("settings.plans")
-
-            NavigationLink {
-                CardListView(notificationScheduler: notificationScheduler)
-            } label: {
-                Label("信用卡管理", systemImage: "creditcard")
-            }
-            .accessibilityIdentifier("settings.cards")
         }
     }
 
@@ -113,8 +116,6 @@ struct SettingsView: View {
                 Label("隐私政策", systemImage: "hand.raised")
             }
             .accessibilityIdentifier("settings.privacy")
-
-            LabeledContent("版本", value: Bundle.main.marketingVersion)
         }
     }
 
