@@ -118,7 +118,7 @@ final class NotificationPresentationDelegate: NSObject, UNUserNotificationCenter
 
 @MainActor
 final class NotificationScheduler {
-    private static let reminderOffsets = [7, 3, 1, 0]
+    private static let reminderOffsets = Array(0...10)
     private static let identifierPrefix = "ccm.bill."
     private static let presentationDelegate = NotificationPresentationDelegate()
 

@@ -4,18 +4,6 @@ import SwiftUI
 import UIKit
 import UserNotifications
 
-enum BillDashboardFilter: String, CaseIterable {
-    case all, creditCard, life
-
-    var title: String {
-        switch self {
-        case .all: "全部"
-        case .creditCard: "信用卡"
-        case .life: "生活"
-        }
-    }
-}
-
 struct HomeView: View {
     @Environment(\.openURL) private var openURL
     @Environment(\.scenePhase) private var scenePhase
@@ -24,7 +12,6 @@ struct HomeView: View {
     let notificationScheduler: NotificationScheduler
 
     @State private var notificationStatus: UNAuthorizationStatus = .notDetermined
-    @State private var filter: BillDashboardFilter = .all
     @State private var showsAddBill = false
     @State private var repaymentBill: Bill?
 
@@ -35,15 +22,18 @@ struct HomeView: View {
         }
     }
 
-    private var outstandingTotal: Decimal {
+    private var currentOutstanding: Decimal {
         currentMonthBills.reduce(Decimal.zero) { total, bill in
             guard !bill.amountPending else { return total }
             return total + BillRules.remaining(amount: bill.amount, paid: bill.paidAmount)
         }
     }
 
-    private var paidTotal: Decimal {
-        currentMonthBills.reduce(Decimal.zero) { $0 + $1.paidAmount }
+    private var allOutstanding: Decimal {
+        bills.reduce(Decimal.zero) { total, bill in
+            guard !bill.isSkipped, !bill.amountPending else { return total }
+            return total + BillRules.remaining(amount: bill.amount, paid: bill.paidAmount)
+        }
     }
 
     private var nextBill: Bill? {
@@ -57,24 +47,16 @@ struct HomeView: View {
 
     private var filteredOpenBills: [Bill] {
         bills
-            .filter { !$0.isSkipped && isOpen($0) && matchesFilter($0) }
+            .filter { !$0.isSkipped && isOpen($0) }
             .sorted(by: openSort)
     }
 
     private var completedBills: [Bill] {
-        bills.filter { !$0.isSkipped && !isOpen($0) && matchesFilter($0) }
+        bills.filter { !$0.isSkipped && !isOpen($0) }
     }
 
     private func isOpen(_ bill: Bill) -> Bool {
         bill.amountPending || BillRules.remaining(amount: bill.amount, paid: bill.paidAmount) > 0
-    }
-
-    private func matchesFilter(_ bill: Bill) -> Bool {
-        switch filter {
-        case .all: true
-        case .creditCard: bill.kind == .creditCard
-        case .life: bill.kind == .life
-        }
     }
 
     private func openSort(_ lhs: Bill, _ rhs: Bill) -> Bool {
@@ -90,14 +72,13 @@ struct HomeView: View {
             ScrollView {
                 LazyVStack(spacing: 14) {
                     DashboardSummaryHeader(
-                        outstanding: outstandingTotal,
-                        paid: paidTotal,
+                        allOutstanding: allOutstanding,
+                        currentOutstanding: currentOutstanding,
                         nextBill: nextBill
                     )
                     if notificationStatus == .denied {
                         notificationWarning
                     }
-                    BillFilterBar(selection: $filter)
                     if filteredOpenBills.isEmpty && completedBills.isEmpty {
                         emptyState
                     } else {
@@ -118,11 +99,20 @@ struct HomeView: View {
             .navigationTitle("账单")
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("添加账单", systemImage: "plus") { showsAddBill = true }
-                        .accessibilityIdentifier("bill.add")
+                    Button {
+                        showsAddBill = true
+                    } label: {
+                        Label("账单", systemImage: "plus")
+                            .labelStyle(.titleAndIcon)
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .buttonBorderShape(.capsule)
+                    .controlSize(.small)
+                    .accessibilityIdentifier("bill.add")
                 }
             }
-            .sheet(isPresented: $showsAddBill) {
+            .fullScreenCover(isPresented: $showsAddBill) {
                 NavigationStack {
                     AddBillFlowView(notificationScheduler: notificationScheduler)
                 }
@@ -179,8 +169,8 @@ struct HomeView: View {
 }
 
 private struct DashboardSummaryHeader: View {
-    let outstanding: Decimal
-    let paid: Decimal
+    let allOutstanding: Decimal
+    let currentOutstanding: Decimal
     let nextBill: Bill?
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
@@ -215,8 +205,8 @@ private struct DashboardSummaryHeader: View {
 
     @ViewBuilder
     private var amounts: some View {
-        amountBlock("本期待还", outstanding, "dashboard.outstanding")
-        amountBlock("已还", paid, "dashboard.paid")
+        amountBlock("全部待还", allOutstanding, "dashboard.outstanding")
+        amountBlock("本期待还", currentOutstanding, "dashboard.current")
     }
 
     private func amountBlock(_ title: String, _ amount: Decimal, _ identifier: String) -> some View {
@@ -243,30 +233,6 @@ private struct DashboardSummaryHeader: View {
         ).day ?? 0
         let countdown = days <= 0 ? "今天还款" : "还有 \(days) 天还款"
         return "下一笔 · \(bill.displayName) \(countdown)"
-    }
-}
-
-private struct BillFilterBar: View {
-    @Binding var selection: BillDashboardFilter
-
-    var body: some View {
-        HStack(spacing: 8) {
-            ForEach(BillDashboardFilter.allCases, id: \.self) { option in
-                Button {
-                    selection = option
-                } label: {
-                    Text(option.title)
-                        .font(.subheadline.weight(.medium))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 8)
-                }
-                .buttonStyle(.plain)
-                .background(selection == option ? Color.accentColor : Color(.secondarySystemBackground))
-                .foregroundStyle(selection == option ? Color.white : Color.primary)
-                .clipShape(Capsule())
-                .accessibilityIdentifier("dashboard.filter.\(option.rawValue)")
-            }
-        }
     }
 }
 

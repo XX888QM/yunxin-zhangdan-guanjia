@@ -7,7 +7,7 @@ final class CreditCardManagerUITests: XCTestCase {
         app.launchArguments = ["-ui-testing"]
         app.launch()
 
-        XCTAssertTrue(app.staticTexts["信用卡管家"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["云鑫账单管家"].waitForExistence(timeout: 5))
     }
 
     @MainActor

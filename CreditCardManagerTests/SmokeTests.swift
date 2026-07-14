@@ -4,7 +4,7 @@ import SwiftData
 
 final class SmokeTests: XCTestCase {
     func testAppIdentity() {
-        XCTAssertEqual(AppIdentity.displayName, "信用卡管家")
+        XCTAssertEqual(AppIdentity.displayName, "云鑫账单管家")
     }
 
     @MainActor

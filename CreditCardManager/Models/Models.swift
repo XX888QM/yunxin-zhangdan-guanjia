@@ -56,6 +56,8 @@ enum BillCategory: String, CaseIterable, Sendable {
     var reminderMinute: Int
     var isActive: Bool
     var note: String?
+    var bankCardNumber: String?
+    var payeeName: String?
     var card: CreditCard?
     @Relationship(deleteRule: .nullify, inverse: \Bill.plan) var bills: [Bill] = []
 
@@ -74,6 +76,8 @@ enum BillCategory: String, CaseIterable, Sendable {
         reminderMinute: Int = 0,
         isActive: Bool = true,
         note: String? = nil,
+        bankCardNumber: String? = nil,
+        payeeName: String? = nil,
         card: CreditCard? = nil
     ) {
         self.id = id
@@ -90,6 +94,8 @@ enum BillCategory: String, CaseIterable, Sendable {
         self.reminderMinute = reminderMinute
         self.isActive = isActive
         self.note = note
+        self.bankCardNumber = bankCardNumber
+        self.payeeName = payeeName
         self.card = card
     }
 }
@@ -116,11 +122,10 @@ extension BillPlan {
     }
 
     var reminderOffsets: [Int] {
-        let allowed = Set([7, 3, 1, 0])
-        return reminderOffsetsRaw
+        reminderOffsetsRaw
             .split(separator: ",")
             .compactMap { Int($0) }
-            .filter(allowed.contains)
+            .filter { (0...10).contains($0) }
             .sorted(by: >)
     }
 

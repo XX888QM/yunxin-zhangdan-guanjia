@@ -392,33 +392,23 @@ private extension String {
     }
 }
 
-// MARK: - 添加账单流程（类型 → 分类 → 计划表单）
+// MARK: - 添加账单流程（分段选择 → 图标网格 → 计划表单）
 
 struct AddBillFlowView: View {
     @Environment(\.dismiss) private var dismiss
     let notificationScheduler: NotificationScheduler
 
-    enum Step { case type, category, form }
-    @State private var step: Step = .type
-    @State private var kind: BillKind = .creditCard
-    @State private var category: BillCategory = .creditCard
+    @State private var destination: BillEntry?
+
+    private let columns = Array(repeating: GridItem(.flexible(), spacing: 12), count: 4)
 
     var body: some View {
-        Group {
-            switch step {
-            case .type:
-                typeStep
-            case .category:
-                categoryStep
-            case .form:
-                BillPlanFormView(
-                    kind: kind,
-                    category: category,
-                    notificationScheduler: notificationScheduler
-                )
-            }
+        VStack(spacing: 0) {
+            grid
+            Divider()
+            customBillButton
         }
-        .navigationTitle(step == .form ? "填写账单" : "添加账单")
+        .navigationTitle("添加账单")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .cancellationAction) {
@@ -426,46 +416,102 @@ struct AddBillFlowView: View {
                     .accessibilityIdentifier("bill.add.cancel")
             }
         }
-    }
-
-    private var typeStep: some View {
-        List {
-            Section("这笔账单属于哪种？") {
-                Button {
-                    kind = .creditCard
-                    category = .creditCard
-                    step = .form
-                } label: {
-                    Label("信用卡账单", systemImage: "creditcard")
-                }
-                .accessibilityIdentifier("bill.type.creditCard")
-
-                Button {
-                    kind = .life
-                    step = .category
-                } label: {
-                    Label("生活账单", systemImage: "house")
-                }
-                .accessibilityIdentifier("bill.type.life")
-            }
+        .navigationDestination(item: $destination) { entry in
+            BillPlanFormView(
+                kind: entry.kind,
+                category: entry.category,
+                notificationScheduler: notificationScheduler
+            )
         }
     }
 
-    private var categoryStep: some View {
-        List {
-            Section("选择生活账单类型") {
-                ForEach(BillCategory.lifeCategories, id: \.rawValue) { cat in
-                    Button {
-                        category = cat
-                        step = .form
-                    } label: {
-                        Text(cat.title)
+    private var grid: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                Text("选择账单类型")
+                    .font(.title3.bold())
+                    .padding(.horizontal)
+                    .padding(.top, 24)
+
+                LazyVGrid(columns: columns, spacing: 24) {
+                    ForEach(entries) { entry in
+                        Button {
+                            destination = entry
+                        } label: {
+                            entryCell(entry)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("bill.category.\(entry.category.rawValue)")
                     }
-                    .accessibilityIdentifier("bill.category.\(cat.rawValue)")
                 }
+                .padding(.horizontal)
+
+                Spacer(minLength: 0)
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     }
+
+    private func entryCell(_ entry: BillEntry) -> some View {
+        VStack(spacing: 8) {
+            Circle()
+                .fill(entry.color.gradient)
+                .frame(width: 56, height: 56)
+                .overlay {
+                    Image(systemName: entry.systemImage)
+                        .font(.system(size: 24, weight: .medium))
+                        .foregroundStyle(.white)
+                }
+            Text(entry.title)
+                .font(.footnote)
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+        }
+    }
+
+    private var customBillButton: some View {
+        Button {
+            destination = BillEntry(
+                title: "自定义账单",
+                systemImage: "plus",
+                color: .gray,
+                kind: .life,
+                category: .custom
+            )
+        } label: {
+            Label("自定义账单", systemImage: "plus")
+                .font(.headline)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 16)
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("bill.category.custom")
+    }
+
+    private var entries: [BillEntry] {
+        [
+            BillEntry(title: "信用卡账单", systemImage: "creditcard.fill", color: .blue, kind: .creditCard, category: .creditCard),
+            BillEntry(title: "手机话费", systemImage: "iphone", color: .green, kind: .life, category: .phone),
+            BillEntry(title: "宽带费", systemImage: "wifi", color: .orange, kind: .life, category: .broadband),
+            BillEntry(title: "房租", systemImage: "house.fill", color: .purple, kind: .life, category: .rent),
+            BillEntry(title: "物业费", systemImage: "building.2.fill", color: .teal, kind: .life, category: .property),
+            BillEntry(title: "保险费", systemImage: "umbrella.fill", color: .pink, kind: .life, category: .insurance)
+        ]
+    }
+}
+
+struct BillEntry: Identifiable, Hashable {
+    let title: String
+    let systemImage: String
+    let color: Color
+    let kind: BillKind
+    let category: BillCategory
+
+    var id: String { "\(kind.rawValue).\(category.rawValue)" }
+
+    static func == (lhs: BillEntry, rhs: BillEntry) -> Bool { lhs.id == rhs.id }
+    func hash(into hasher: inout Hasher) { hasher.combine(id) }
 }
 
 // MARK: - 账单计划表单（新建 / 编辑）
@@ -477,18 +523,20 @@ struct BillPlanFormView: View {
 
     private let plan: BillPlan?
     private let kind: BillKind
+    private let category: BillCategory
     private let notificationScheduler: NotificationScheduler
 
     @State private var title: String
-    @State private var category: BillCategory
     @State private var selectedCardID: UUID?
-    @State private var amountMode: AmountMode
     @State private var amountText: String
     @State private var startDate: Date
+    @State private var showDatePicker = false
     @State private var recurrenceUnit: RecurrenceUnit
-    @State private var intervalText: String
-    @State private var reminderOffsets: Set<Int>
+    @State private var recurrenceInterval: Int
+    @State private var reminderOffset: Int
     @State private var reminderTime: Date
+    @State private var bankCardNumber: String
+    @State private var payeeName: String
     @State private var note: String
     @State private var errorMessage: String?
     @State private var isSaving = false
@@ -500,32 +548,31 @@ struct BillPlanFormView: View {
         notificationScheduler: NotificationScheduler
     ) {
         self.plan = plan
-        let resolvedKind = plan?.kind ?? kind
-        self.kind = resolvedKind
+        self.kind = plan?.kind ?? kind
+        let resolvedCategory = plan?.category ?? category
+        self.category = resolvedCategory
         self.notificationScheduler = notificationScheduler
-        _title = State(initialValue: plan?.title ?? "")
-        _category = State(initialValue: plan?.category ?? category)
+        let config = resolvedCategory.formConfig
+        _title = State(initialValue: plan?.title ?? config.defaultName)
         _selectedCardID = State(initialValue: plan?.card?.id)
-        _amountMode = State(initialValue: plan?.amountMode ?? (resolvedKind == .creditCard ? .perOccurrence : .fixed))
         _amountText = State(initialValue: plan?.fixedAmount.map { String(describing: $0) } ?? "")
         _startDate = State(initialValue: plan?.startDate ?? Date())
-        _recurrenceUnit = State(initialValue: plan?.recurrenceUnit ?? .month)
-        _intervalText = State(initialValue: plan.map { String($0.recurrenceInterval) } ?? "1")
-        _reminderOffsets = State(initialValue: Set(plan?.reminderOffsets ?? [7, 3, 1, 0]))
+        _recurrenceUnit = State(initialValue: plan?.recurrenceUnit ?? config.recurrence)
+        _recurrenceInterval = State(initialValue: plan.map { max(1, $0.recurrenceInterval) } ?? 1)
+        _reminderOffset = State(initialValue: plan?.reminderOffsets.first ?? 3)
         let calendar = Calendar.current
         _reminderTime = State(initialValue: calendar.date(
             from: DateComponents(hour: plan?.reminderHour ?? 9, minute: plan?.reminderMinute ?? 0)
         ) ?? Date())
+        _bankCardNumber = State(initialValue: plan?.bankCardNumber ?? "")
+        _payeeName = State(initialValue: plan?.payeeName ?? "")
         _note = State(initialValue: plan?.note ?? "")
     }
 
     var body: some View {
         Form {
-            nameSection
-            amountSection
-            recurrenceSection
-            reminderSection
-            noteSection
+            mainSection
+            advancedSection
             if let errorMessage {
                 Section {
                     Text(errorMessage)
@@ -534,102 +581,173 @@ struct BillPlanFormView: View {
                         .accessibilityIdentifier("plan.form.error")
                 }
             }
-            if isSaving {
-                Section {
-                    ProgressView("正在保存并安排提醒…")
-                        .accessibilityIdentifier("plan.form.saving")
-                }
-            }
         }
-        .navigationTitle(plan == nil ? "填写账单" : "编辑计划")
+        .navigationTitle(navigationTitle)
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .confirmationAction) {
-                Button("保存") { save() }
-                    .disabled(isSaving)
-                    .accessibilityIdentifier("plan.form.save")
-            }
-        }
+        .safeAreaInset(edge: .bottom) { saveButton }
         .interactiveDismissDisabled(isSaving)
     }
 
-    private var nameSection: some View {
-        Section("名称") {
-            TextField("例如：办公室房租、招行信用卡", text: $title)
-                .accessibilityIdentifier("plan.form.title")
-        }
+    private var navigationTitle: String {
+        if plan != nil { return "编辑账单" }
+        return category == .custom ? "自定义账单" : category.title
     }
 
-    private var amountSection: some View {
-        Section("金额") {
-            SegmentedChoice(
-                options: AmountMode.allCases,
-                selection: $amountMode,
-                title: { $0.title },
-                identifier: { "plan.form.amountMode.\($0.rawValue)" }
-            )
-            if amountMode == .fixed {
-                TextField("固定金额", text: $amountText)
+    private var mainSection: some View {
+        Section {
+            fieldRow("账单名称") {
+                TextField("请输入账单名称", text: $title)
+                    .multilineTextAlignment(.trailing)
+                    .accessibilityIdentifier("plan.form.title")
+            }
+            fieldRow("每期金额") {
+                TextField("请输入金额", text: $amountText)
                     .keyboardType(.decimalPad)
-                    .accessibilityIdentifier("plan.form.amount")
-            } else {
-                TextField("本期金额（可留空稍后填）", text: $amountText)
-                    .keyboardType(.decimalPad)
+                    .multilineTextAlignment(.trailing)
                     .accessibilityIdentifier("plan.form.amount")
             }
-        }
-    }
-
-    private var recurrenceSection: some View {
-        Section("周期") {
-            DatePicker("首次到期", selection: $startDate, displayedComponents: .date)
-                .accessibilityIdentifier("plan.form.startDate")
-            SegmentedChoice(
-                options: RecurrenceUnit.allCases,
-                selection: $recurrenceUnit,
-                title: { $0.title },
-                identifier: { "plan.form.recurrence.\($0.rawValue)" }
-            )
-            if recurrenceUnit != .none {
+            Button {
+                withAnimation { showDatePicker.toggle() }
+            } label: {
                 HStack {
-                    Text("每")
-                    TextField("1", text: $intervalText)
-                        .keyboardType(.numberPad)
-                        .frame(width: 60)
-                        .accessibilityIdentifier("plan.form.interval")
-                    Text(recurrenceUnit.unitName)
+                    Text("还款日期").foregroundStyle(.primary)
                     Spacer()
+                    Text(dateText(startDate)).foregroundStyle(.secondary)
+                    Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)
                 }
             }
-        }
-    }
-
-    private var reminderSection: some View {
-        Section("提醒") {
-            ForEach([7, 3, 1, 0], id: \.self) { offset in
-                Toggle(reminderOffsetLabel(offset), isOn: Binding(
-                    get: { reminderOffsets.contains(offset) },
-                    set: { on in
-                        if on { reminderOffsets.insert(offset) } else { reminderOffsets.remove(offset) }
-                    }
-                ))
-                .accessibilityIdentifier("plan.form.reminder.\(offset)")
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("plan.form.startDate")
+            if showDatePicker {
+                DatePicker("", selection: $startDate, displayedComponents: .date)
+                    .datePickerStyle(.wheel)
+                    .labelsHidden()
+                    .environment(\.locale, Locale(identifier: "zh-Hans-CN"))
             }
-            DatePicker("提醒时间", selection: $reminderTime, displayedComponents: .hourAndMinute)
-                .accessibilityIdentifier("plan.form.reminderTime")
+            recurrenceRow
         }
     }
 
-    private var noteSection: some View {
-        Section("备注（可选）") {
-            TextField("备注", text: $note, axis: .vertical)
-                .accessibilityIdentifier("plan.form.note")
+    private func dateText(_ date: Date) -> String {
+        date.formatted(
+            .dateTime.year().month(.twoDigits).day(.twoDigits)
+                .locale(Locale(identifier: "zh-Hans-CN"))
+        )
+    }
+
+    private var recurrenceOptions: [(label: String, unit: RecurrenceUnit, interval: Int)] {
+        var options: [(String, RecurrenceUnit, Int)] = [("仅一次", .none, 1)]
+        for n in 1...11 {
+            options.append((n == 1 ? "每月" : "每\(n)月", .month, n))
         }
+        options.append(("每年", .year, 1))
+        return options
+    }
+
+    private var currentRecurrenceLabel: String {
+        switch recurrenceUnit {
+        case .none: "仅一次"
+        case .month: recurrenceInterval == 1 ? "每月" : "每\(recurrenceInterval)月"
+        case .year: "每年"
+        default: recurrenceInterval == 1 ? "每\(recurrenceUnit.unitName)" : "每\(recurrenceInterval)\(recurrenceUnit.unitName)"
+        }
+    }
+
+    private var recurrenceRow: some View {
+        HStack {
+            Text("还款周期")
+            Spacer()
+            Menu {
+                ForEach(recurrenceOptions.indices, id: \.self) { index in
+                    let option = recurrenceOptions[index]
+                    Button(option.label) {
+                        recurrenceUnit = option.unit
+                        recurrenceInterval = option.interval
+                    }
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Text(currentRecurrenceLabel)
+                    Image(systemName: "chevron.right").font(.caption2)
+                }
+            }
+            .accessibilityIdentifier("plan.form.recurrence")
+        }
+    }
+
+    private var advancedSection: some View {
+        Section {
+            HStack {
+                Text("提醒时间")
+                Spacer()
+                Menu {
+                    ForEach(0...10, id: \.self) { offset in
+                        Button(reminderOffsetLabel(offset)) { reminderOffset = offset }
+                    }
+                } label: {
+                    Text(reminderOffsetLabel(reminderOffset))
+                }
+                .accessibilityIdentifier("plan.form.reminderOffset")
+                DatePicker("", selection: $reminderTime, displayedComponents: .hourAndMinute)
+                    .labelsHidden()
+                    .accessibilityIdentifier("plan.form.reminderTime")
+            }
+
+            if let field1 = category.formConfig.field1 {
+                fieldRow(field1.label) {
+                    TextField(field1.placeholder, text: $bankCardNumber)
+                        .keyboardType(field1.numeric ? .numberPad : .default)
+                        .multilineTextAlignment(.trailing)
+                        .accessibilityIdentifier("plan.form.bankCard")
+                }
+            }
+            if let field2 = category.formConfig.field2 {
+                fieldRow(field2.label) {
+                    TextField(field2.placeholder, text: $payeeName)
+                        .multilineTextAlignment(.trailing)
+                        .accessibilityIdentifier("plan.form.payee")
+                }
+            }
+            fieldRow("备注信息") {
+                TextField("备注不超过20个字", text: $note)
+                    .multilineTextAlignment(.trailing)
+                    .accessibilityIdentifier("plan.form.note")
+                    .onChange(of: note) { _, newValue in
+                        if newValue.count > 20 { note = String(newValue.prefix(20)) }
+                    }
+            }
+        }
+    }
+
+    private func fieldRow<Content: View>(_ label: String, @ViewBuilder content: () -> Content) -> some View {
+        HStack {
+            Text(label)
+            Spacer()
+            content()
+        }
+    }
+
+    private var saveButton: some View {
+        Button(action: save) {
+            Text(isSaving ? "正在保存…" : "保存")
+                .font(.headline)
+                .foregroundStyle(.white)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 16)
+                .background(Color.yellow, in: RoundedRectangle(cornerRadius: 12))
+        }
+        .buttonStyle(.plain)
+        .disabled(isSaving)
+        .padding(.horizontal)
+        .padding(.bottom, 8)
+        .accessibilityIdentifier("plan.form.save")
     }
 
     private func save() {
         errorMessage = nil
         let components = Calendar.current.dateComponents([.hour, .minute], from: reminderTime)
+        let amountMode: AmountMode = amountText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? .perOccurrence : .fixed
         do {
             let values = try BillPlanDraft(
                 title: title,
@@ -639,8 +757,8 @@ struct BillPlanFormView: View {
                 amountText: amountText,
                 startDate: startDate,
                 recurrenceUnit: recurrenceUnit,
-                intervalText: intervalText,
-                reminderOffsets: reminderOffsets,
+                intervalText: String(recurrenceInterval),
+                reminderOffsets: [reminderOffset],
                 reminderHour: components.hour ?? 9,
                 reminderMinute: components.minute ?? 0,
                 cardID: selectedCardID,
@@ -648,6 +766,8 @@ struct BillPlanFormView: View {
             ).validated()
 
             let card = values.cardID.flatMap { id in cards.first { $0.id == id } }
+            let cleanCard = bankCardNumber.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+            let cleanPayee = payeeName.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
             if let plan {
                 plan.title = values.title
                 plan.kind = values.kind
@@ -661,6 +781,8 @@ struct BillPlanFormView: View {
                 plan.reminderHour = values.reminderHour
                 plan.reminderMinute = values.reminderMinute
                 plan.note = values.note
+                plan.bankCardNumber = cleanCard
+                plan.payeeName = cleanPayee
                 plan.card = card
             } else {
                 modelContext.insert(BillPlan(
@@ -676,6 +798,8 @@ struct BillPlanFormView: View {
                     reminderHour: values.reminderHour,
                     reminderMinute: values.reminderMinute,
                     note: values.note,
+                    bankCardNumber: cleanCard,
+                    payeeName: cleanPayee,
                     card: card
                 ))
             }
@@ -705,41 +829,54 @@ struct BillPlanFormView: View {
     }
 
     private func reminderOffsetLabel(_ offset: Int) -> String {
-        offset == 0 ? "当天提醒" : "提前 \(offset) 天"
+        offset == 0 ? "当天" : "提前\(offset)天"
     }
 }
 
-/// 一行分段按钮，保证每个选项都有稳定的可点击 accessibilityIdentifier。
-private struct SegmentedChoice<Option: Hashable>: View {
-    let options: [Option]
-    @Binding var selection: Option
-    let title: (Option) -> String
-    let identifier: (Option) -> String
-
-    var body: some View {
-        HStack(spacing: 8) {
-            ForEach(options, id: \.self) { option in
-                Button {
-                    selection = option
-                } label: {
-                    Text(title(option))
-                        .font(.subheadline)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 7)
-                }
-                .buttonStyle(.plain)
-                .background(selection == option ? Color.accentColor : Color(.secondarySystemBackground))
-                .foregroundStyle(selection == option ? Color.white : Color.primary)
-                .clipShape(RoundedRectangle(cornerRadius: 8))
-                .accessibilityIdentifier(identifier(option))
-            }
-        }
-        .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
-    }
+struct CategoryFormConfig {
+    struct FieldSpec { let label: String; let placeholder: String; let numeric: Bool }
+    let defaultName: String
+    let recurrence: RecurrenceUnit
+    let field1: FieldSpec?
+    let field2: FieldSpec?
 }
 
 private extension BillCategory {
     static let lifeCategories: [BillCategory] = [.phone, .broadband, .rent, .property, .insurance, .custom]
+
+    /// 各类账单点开后的专属默认值与高级字段，让每种账单是「对应的页面」而非同一张表单。
+    var formConfig: CategoryFormConfig {
+        switch self {
+        case .creditCard:
+            CategoryFormConfig(defaultName: "", recurrence: .month,
+                field1: .init(label: "银行卡号", placeholder: "输入还款卡号", numeric: true),
+                field2: .init(label: "持卡人", placeholder: "请输入姓名", numeric: false))
+        case .phone:
+            CategoryFormConfig(defaultName: "手机话费", recurrence: .month,
+                field1: .init(label: "手机号", placeholder: "输入手机号", numeric: true),
+                field2: nil)
+        case .broadband:
+            CategoryFormConfig(defaultName: "宽带费", recurrence: .year,
+                field1: .init(label: "宽带账号", placeholder: "输入宽带账号", numeric: false),
+                field2: nil)
+        case .rent:
+            CategoryFormConfig(defaultName: "房租", recurrence: .month,
+                field1: .init(label: "到账卡号", placeholder: "输入到账银行卡号", numeric: true),
+                field2: .init(label: "收款人", placeholder: "请输入姓名", numeric: false))
+        case .property:
+            CategoryFormConfig(defaultName: "物业费", recurrence: .month,
+                field1: .init(label: "到账卡号", placeholder: "输入到账银行卡号", numeric: true),
+                field2: nil)
+        case .insurance:
+            CategoryFormConfig(defaultName: "保险费", recurrence: .year,
+                field1: .init(label: "保单号", placeholder: "输入保单号", numeric: false),
+                field2: nil)
+        case .custom:
+            CategoryFormConfig(defaultName: "", recurrence: .month,
+                field1: .init(label: "银行卡号", placeholder: "输入到账银行卡号", numeric: true),
+                field2: .init(label: "持卡人", placeholder: "请输入姓名", numeric: false))
+        }
+    }
 
     var title: String {
         switch self {
@@ -754,26 +891,7 @@ private extension BillCategory {
     }
 }
 
-private extension AmountMode {
-    var title: String {
-        switch self {
-        case .perOccurrence: "每期填写"
-        case .fixed: "固定金额"
-        }
-    }
-}
-
 private extension RecurrenceUnit {
-    var title: String {
-        switch self {
-        case .none: "不重复"
-        case .day: "每天"
-        case .week: "每周"
-        case .month: "每月"
-        case .year: "每年"
-        }
-    }
-
     var unitName: String {
         switch self {
         case .none: ""

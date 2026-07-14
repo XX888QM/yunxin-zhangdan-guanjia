@@ -72,7 +72,7 @@ final class AppLockService: ObservableObject {
 
         do {
             let succeeded = try await authentication.authenticate(
-                reason: "解锁信用卡管家"
+                reason: "解锁云鑫账单管家"
             )
             guard succeeded, generation == attemptGeneration else { return false }
             isUnlocked = true

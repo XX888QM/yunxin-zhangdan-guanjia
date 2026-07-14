@@ -95,7 +95,7 @@ struct BillPlanDraft {
         guard (0...23).contains(reminderHour), (0...59).contains(reminderMinute) else {
             throw ValidationError.invalidReminderTime
         }
-        let offsets = reminderOffsets.filter { [7, 3, 1, 0].contains($0) }.sorted(by: >)
+        let offsets = reminderOffsets.filter { (0...10).contains($0) }.sorted(by: >)
         return BillPlanValues(
             title: cleanTitle,
             kind: kind,

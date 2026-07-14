@@ -3,7 +3,7 @@ import SwiftData
 import UserNotifications
 
 enum AppIdentity {
-    static let displayName = "信用卡管家"
+    static let displayName = "云鑫账单管家"
 }
 
 @MainActor
