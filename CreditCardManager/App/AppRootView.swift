@@ -30,7 +30,17 @@ struct AppRootView: View {
                     requestsSystemPermission: requestsSystemPermission
                 )
             } else if session.canShowProtectedContent {
-                CardListView(notificationScheduler: notificationScheduler)
+                TabView {
+                    CardListView(notificationScheduler: notificationScheduler)
+                        .tabItem {
+                            Label("卡片", systemImage: "creditcard")
+                        }
+
+                    BillListView(notificationScheduler: notificationScheduler)
+                        .tabItem {
+                            Label("账单", systemImage: "doc.text")
+                        }
+                }
             } else {
                 lockView
             }

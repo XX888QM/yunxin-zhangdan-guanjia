@@ -35,6 +35,59 @@ final class CreditCardManagerUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["日常卡"].exists)
     }
 
+    @MainActor
+    func testCanAddBillAndRecordPartialThenFullRepayment() {
+        executionTimeAllowance = 120
+        let app = XCUIApplication()
+        app.launchArguments = ["-ui-testing"]
+        app.launch()
+
+        let skipFaceID = app.buttons["onboarding.faceID.skip"]
+        XCTAssertTrue(skipFaceID.waitForExistence(timeout: 5))
+        skipFaceID.tap()
+
+        XCTAssertTrue(app.buttons["card.add"].waitForExistence(timeout: 5))
+        app.buttons["card.add"].tap()
+        type("招商银行", into: app.textFields["card.form.bankName"])
+        type("日常卡", into: app.textFields["card.form.nickname"])
+        type("10", into: app.textFields["card.form.statementDay"])
+        type("20", into: app.textFields["card.form.dueDay"])
+        app.buttons["card.form.save"].tap()
+
+        app.buttons["账单"].tap()
+        XCTAssertTrue(app.staticTexts["bill.empty"].waitForExistence(timeout: 5))
+        app.buttons["bill.add"].tap()
+        type("1000", into: app.textFields["bill.form.amount"])
+        app.buttons["bill.form.save"].tap()
+
+        XCTAssertTrue(app.descendants(matching: .any)["bill.row"].waitForExistence(timeout: 5))
+        app.buttons["bill.repayment.open"].tap()
+        type("400", into: app.textFields["bill.repayment.amount"])
+        app.buttons["bill.repayment.save"].tap()
+
+        let status = app.staticTexts["bill.status"]
+        let remaining = app.staticTexts["bill.remaining"]
+        XCTAssertTrue(status.waitForExistence(timeout: 5))
+        XCTAssertEqual(status.label, "部分已还")
+        XCTAssertTrue(remaining.label.contains("剩余¥600"))
+
+        app.buttons["bill.repayment.open"].tap()
+        type("700", into: app.textFields["bill.repayment.amount"])
+        app.buttons["bill.repayment.save"].tap()
+        XCTAssertTrue(app.staticTexts["bill.repayment.error"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["bill.repayment.error"].label.contains("不能超过"))
+        app.buttons["取消"].tap()
+
+        app.buttons["bill.repayment.open"].tap()
+        type("600", into: app.textFields["bill.repayment.amount"])
+        app.buttons["bill.repayment.save"].tap()
+
+        XCTAssertTrue(status.waitForExistence(timeout: 5))
+        XCTAssertEqual(status.label, "已还清")
+        XCTAssertTrue(remaining.label.contains("剩余¥0"))
+    }
+
+    @MainActor
     private func type(_ text: String, into field: XCUIElement) {
         XCTAssertTrue(field.waitForExistence(timeout: 2))
         field.tap()
