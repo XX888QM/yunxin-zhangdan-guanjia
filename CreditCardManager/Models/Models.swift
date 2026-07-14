@@ -1,6 +1,14 @@
 import Foundation
 import SwiftData
 
+enum BillKind: String, CaseIterable, Sendable { case creditCard, life }
+enum AmountMode: String, CaseIterable, Sendable { case perOccurrence, fixed }
+enum RecurrenceUnit: String, CaseIterable, Sendable { case none, day, week, month, year }
+
+enum BillCategory: String, CaseIterable, Sendable {
+    case creditCard, phone, broadband, rent, property, insurance, custom
+}
+
 @Model final class CreditCard {
     @Attribute(.unique) var id: UUID
     var bankName: String

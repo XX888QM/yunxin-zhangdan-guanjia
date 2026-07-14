@@ -527,6 +527,7 @@ private func spokenCurrency(_ amount: Decimal) -> String {
 private extension BillStatus {
     var title: String {
         switch self {
+        case .pendingAmount: "待补金额"
         case .unpaid: "未还"
         case .partial: "部分已还"
         case .paid: "已还清"
@@ -536,6 +537,7 @@ private extension BillStatus {
 
     var color: Color {
         switch self {
+        case .pendingAmount: .orange
         case .paid: .green
         case .overdue: .red
         case .partial: .orange

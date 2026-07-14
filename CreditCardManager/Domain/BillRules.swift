@@ -1,10 +1,95 @@
 import Foundation
 
 enum BillStatus: Equatable {
+    case pendingAmount
     case unpaid
     case partial
     case paid
     case overdue
+}
+
+struct RecurrenceRule: Equatable, Sendable {
+    let startDate: Date
+    let unit: RecurrenceUnit
+    let interval: Int
+}
+
+enum RecurrenceCalculator {
+    static func occurrences(
+        rule: RecurrenceRule,
+        onOrAfter lowerBound: Date,
+        through upperBound: Date,
+        limit: Int,
+        calendar: Calendar
+    ) -> [Date] {
+        guard rule.interval > 0, limit > 0 else { return [] }
+        var result: [Date] = []
+        var index = 0
+        while result.count < limit, let date = occurrence(rule: rule, index: index, calendar: calendar) {
+            if date > upperBound { break }
+            if date >= lowerBound { result.append(date) }
+            if rule.unit == .none { break }
+            index += 1
+        }
+        return result
+    }
+
+    static func nextOccurrence(
+        rule: RecurrenceRule,
+        onOrAfter lowerBound: Date,
+        calendar: Calendar
+    ) -> Date? {
+        guard rule.interval > 0 else { return nil }
+        var index = 0
+        while index < 100_000, let date = occurrence(rule: rule, index: index, calendar: calendar) {
+            if date >= lowerBound { return date }
+            if rule.unit == .none { return nil }
+            index += 1
+        }
+        return nil
+    }
+
+    private static func occurrence(rule: RecurrenceRule, index: Int, calendar: Calendar) -> Date? {
+        let step = index * rule.interval
+        switch rule.unit {
+        case .none: return index == 0 ? rule.startDate : nil
+        case .day: return calendar.date(byAdding: .day, value: step, to: rule.startDate)
+        case .week: return calendar.date(byAdding: .weekOfYear, value: step, to: rule.startDate)
+        case .month: return clampedDate(from: rule.startDate, addingMonths: step, calendar: calendar)
+        case .year: return clampedDate(from: rule.startDate, addingYears: step, calendar: calendar)
+        }
+    }
+
+    private static func clampedDate(
+        from anchor: Date,
+        addingMonths months: Int,
+        calendar: Calendar
+    ) -> Date? {
+        let anchorParts = calendar.dateComponents(
+            [.year, .month, .day, .hour, .minute, .second],
+            from: anchor
+        )
+        guard let year = anchorParts.year,
+              let month = anchorParts.month,
+              let day = anchorParts.day,
+              let anchorMonth = calendar.date(from: DateComponents(year: year, month: month, day: 1)),
+              let targetMonth = calendar.date(byAdding: .month, value: months, to: anchorMonth),
+              let range = calendar.range(of: .day, in: .month, for: targetMonth) else { return nil }
+        var target = calendar.dateComponents([.year, .month], from: targetMonth)
+        target.day = min(day, range.count)
+        target.hour = anchorParts.hour
+        target.minute = anchorParts.minute
+        target.second = anchorParts.second
+        return calendar.date(from: target)
+    }
+
+    private static func clampedDate(
+        from anchor: Date,
+        addingYears years: Int,
+        calendar: Calendar
+    ) -> Date? {
+        clampedDate(from: anchor, addingMonths: years * 12, calendar: calendar)
+    }
 }
 
 enum BillRules {
@@ -17,8 +102,10 @@ enum BillRules {
         paid: Decimal,
         dueDate: Date,
         now: Date,
-        calendar: Calendar
+        calendar: Calendar,
+        amountPending: Bool = false
     ) -> BillStatus {
+        if amountPending { return .pendingAmount }
         if remaining(amount: amount, paid: paid) == 0 { return .paid }
         if calendar.startOfDay(for: now) > calendar.startOfDay(for: dueDate) { return .overdue }
         if paid > 0 { return .partial }

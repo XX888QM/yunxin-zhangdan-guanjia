@@ -76,4 +76,84 @@ final class BillRulesTests: XCTestCase {
             29
         )
     }
+
+    func testPendingAmountStatusWinsBeforeZeroAmountPaidState() {
+        let date = Date(timeIntervalSince1970: 1_800_000_000)
+        XCTAssertEqual(
+            BillRules.status(
+                amount: 0,
+                paid: 0,
+                dueDate: date,
+                now: date,
+                calendar: .current,
+                amountPending: true
+            ),
+            .pendingAmount
+        )
+    }
+
+    func testMonthlyRecurrenceKeepsAnchorDayAndClampsShortMonths() {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        let rule = RecurrenceRule(
+            startDate: calendar.date(from: DateComponents(year: 2026, month: 1, day: 31))!,
+            unit: .month,
+            interval: 1
+        )
+        let dates = RecurrenceCalculator.occurrences(
+            rule: rule,
+            onOrAfter: rule.startDate,
+            through: calendar.date(from: DateComponents(year: 2026, month: 4, day: 30))!,
+            limit: 10,
+            calendar: calendar
+        )
+        XCTAssertEqual(dates.map { calendar.dateComponents([.year, .month, .day], from: $0) }, [
+            DateComponents(year: 2026, month: 1, day: 31),
+            DateComponents(year: 2026, month: 2, day: 28),
+            DateComponents(year: 2026, month: 3, day: 31),
+            DateComponents(year: 2026, month: 4, day: 30)
+        ])
+    }
+
+    func testYearlyLeapDayClampsThenReturnsToLeapDay() {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        let start = calendar.date(from: DateComponents(year: 2028, month: 2, day: 29))!
+        let rule = RecurrenceRule(startDate: start, unit: .year, interval: 1)
+        let dates = RecurrenceCalculator.occurrences(
+            rule: rule,
+            onOrAfter: start,
+            through: calendar.date(from: DateComponents(year: 2032, month: 2, day: 29))!,
+            limit: 10,
+            calendar: calendar
+        )
+        XCTAssertEqual(dates.map { calendar.component(.day, from: $0) }, [29, 28, 28, 28, 29])
+    }
+
+    func testEveryTwoWeeksAndOneTimeRules() {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        let start = calendar.date(from: DateComponents(year: 2026, month: 7, day: 14))!
+        let end = calendar.date(from: DateComponents(year: 2026, month: 8, day: 31))!
+        XCTAssertEqual(
+            RecurrenceCalculator.occurrences(
+                rule: RecurrenceRule(startDate: start, unit: .week, interval: 2),
+                onOrAfter: start,
+                through: end,
+                limit: 10,
+                calendar: calendar
+            ).count,
+            4
+        )
+        XCTAssertEqual(
+            RecurrenceCalculator.occurrences(
+                rule: RecurrenceRule(startDate: start, unit: .none, interval: 1),
+                onOrAfter: start,
+                through: end,
+                limit: 10,
+                calendar: calendar
+            ),
+            [start]
+        )
+    }
 }
