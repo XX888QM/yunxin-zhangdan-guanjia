@@ -152,9 +152,9 @@ sips -g pixelWidth -g pixelHeight -g format -g hasAlpha -g space \
 
 ```text
 CreditCardManager/
-  App/          App 入口、首次引导/锁定状态和四标签根界面
+  App/          App 入口、首次引导/锁定状态和三标签根界面
   Domain/       金额、状态、日期和表单校验规则
-  Features/     首页、卡片、账单、还款、设置和隐私界面
+  Features/     账单仪表盘、统计、账单表单/计划、我的与隐私界面
   Models/       SwiftData 模型
   Resources/    App Icon、AccentColor 和 PrivacyInfo.xcprivacy
   Services/     本地通知调度和 Face ID 应用锁

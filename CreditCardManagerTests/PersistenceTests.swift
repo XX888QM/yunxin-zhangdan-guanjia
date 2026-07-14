@@ -122,76 +122,6 @@ final class PersistenceTests: XCTestCase {
         XCTAssertFalse(survivingIDs.contains(ordinaryID), "未支付未编辑的未来账单应被删除并由 reconcile 重建")
     }
 
-    func testCardDraftRejectsBlankBankName() {
-        let draft = CardDraft(
-            bankName: "   ",
-            nickname: "日常卡",
-            lastFour: "1234",
-            creditLimitText: "10000",
-            statementDay: 20,
-            dueDay: 8,
-            colorName: "blue"
-        )
-
-        XCTAssertThrowsError(try draft.validated()) { error in
-            XCTAssertEqual(error as? ValidationError, .emptyBankName)
-        }
-    }
-
-    func testCardDraftRejectsLastFourUnlessItIsFourDigits() {
-        for lastFour in ["123", "12345", "12A4", "²³⁴⁵", "〇一二三", "1️⃣2️⃣3️⃣4️⃣", "1̸234"] {
-            let draft = CardDraft(
-                bankName: "云鑫银行",
-                nickname: "日常卡",
-                lastFour: lastFour,
-                creditLimitText: "",
-                statementDay: 20,
-                dueDay: 8,
-                colorName: "blue"
-            )
-
-            XCTAssertThrowsError(try draft.validated()) { error in
-                XCTAssertEqual(error as? ValidationError, .invalidLastFour)
-            }
-        }
-    }
-
-    func testCardDraftRejectsStatementDayOutsideMonthRange() {
-        for statementDay in [0, 32] {
-            let draft = CardDraft(
-                bankName: "云鑫银行",
-                nickname: "日常卡",
-                lastFour: "",
-                creditLimitText: "",
-                statementDay: statementDay,
-                dueDay: 8,
-                colorName: "blue"
-            )
-
-            XCTAssertThrowsError(try draft.validated()) { error in
-                XCTAssertEqual(error as? ValidationError, .invalidStatementDay)
-            }
-        }
-    }
-
-    func testCardDraftRejectsDueDayOutsideMonthRange() {
-        for dueDay in [0, 32] {
-            let draft = CardDraft(
-                bankName: "云鑫银行",
-                nickname: "日常卡",
-                lastFour: "",
-                creditLimitText: "",
-                statementDay: 20,
-                dueDay: dueDay,
-                colorName: "blue"
-            )
-
-            XCTAssertThrowsError(try draft.validated()) { error in
-                XCTAssertEqual(error as? ValidationError, .invalidDueDay)
-            }
-        }
-    }
-
     func testBillDraftRejectsNegativeAmount() {
         let draft = BillDraft(
             amountText: "-0.01",
@@ -250,36 +180,11 @@ final class PersistenceTests: XCTestCase {
         }
     }
 
-    func testCardDraftRejectsIncompleteCreditLimit() {
-        let draft = CardDraft(
-            bankName: "云鑫银行",
-            nickname: "日常卡",
-            lastFour: "1234",
-            creditLimitText: "100abc",
-            statementDay: 20,
-            dueDay: 8,
-            colorName: "blue"
-        )
-
-        XCTAssertThrowsError(try draft.validated()) { error in
-            XCTAssertEqual(error as? ValidationError, .invalidAmount)
-        }
-    }
-
     func testValidatedDraftsNormalizeBillingMonthAndEmptyOptionalFields() throws {
         let calendar = Calendar.current
         let billingMonth = calendar.date(
             from: DateComponents(year: 2026, month: 7, day: 29, hour: 15)
         )!
-        let cardValues = try CardDraft(
-            bankName: "  云鑫银行  ",
-            nickname: "  日常卡  ",
-            lastFour: " ",
-            creditLimitText: " ",
-            statementDay: 20,
-            dueDay: 8,
-            colorName: "blue"
-        ).validated()
         let billValues = try BillDraft(
             amountText: "100.50",
             paidAmountText: "",
@@ -288,10 +193,6 @@ final class PersistenceTests: XCTestCase {
             note: " "
         ).validated(card: sampleCard)
 
-        XCTAssertEqual(cardValues.bankName, "云鑫银行")
-        XCTAssertEqual(cardValues.nickname, "日常卡")
-        XCTAssertNil(cardValues.lastFour)
-        XCTAssertNil(cardValues.creditLimit)
         XCTAssertEqual(
             billValues.billingMonth,
             calendar.date(from: DateComponents(year: 2026, month: 7, day: 1))

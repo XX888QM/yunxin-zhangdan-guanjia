@@ -1,60 +1,12 @@
 import Foundation
 
 enum ValidationError: Error, Equatable {
-    case emptyBankName
-    case invalidLastFour
-    case invalidStatementDay
-    case invalidDueDay
     case invalidAmount
     case negativeAmount
     case paidAmountExceedsAmount
     case emptyBillName
     case invalidRecurrenceInterval
     case invalidReminderTime
-}
-
-struct CardDraft {
-    var bankName: String
-    var nickname: String
-    var lastFour: String
-    var creditLimitText: String
-    var statementDay: Int
-    var dueDay: Int
-    var colorName: String
-
-    func validated() throws -> (
-        bankName: String,
-        nickname: String,
-        lastFour: String?,
-        creditLimit: Decimal?,
-        statementDay: Int,
-        dueDay: Int,
-        colorName: String
-    ) {
-        let bankName = bankName.trimmed
-        guard !bankName.isEmpty else { throw ValidationError.emptyBankName }
-
-        let lastFour = lastFour.trimmed
-        let lastFourBytes = lastFour.utf8
-        guard lastFour.isEmpty || (lastFourBytes.count == 4 && lastFourBytes.allSatisfy { (48...57).contains($0) }) else {
-            throw ValidationError.invalidLastFour
-        }
-        guard (1...31).contains(statementDay) else { throw ValidationError.invalidStatementDay }
-        guard (1...31).contains(dueDay) else { throw ValidationError.invalidDueDay }
-
-        let creditLimit = try creditLimitText.optionalDecimal()
-        guard creditLimit.map({ $0 >= 0 }) ?? true else { throw ValidationError.negativeAmount }
-
-        return (
-            bankName,
-            nickname.trimmed,
-            lastFour.nilIfEmpty,
-            creditLimit,
-            statementDay,
-            dueDay,
-            colorName.trimmed
-        )
-    }
 }
 
 struct BillDraft {
