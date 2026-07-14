@@ -7,6 +7,10 @@ enum AppIdentity {
 
 @main
 struct CreditCardManagerApp: App {
+    init() {
+        NotificationScheduler.installForegroundPresentation()
+    }
+
     var body: some Scene {
         WindowGroup { AppRootView() }
             .modelContainer(for: [CreditCard.self, Bill.self])

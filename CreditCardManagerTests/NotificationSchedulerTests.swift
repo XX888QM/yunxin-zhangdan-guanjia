@@ -1,0 +1,286 @@
+import UserNotifications
+import XCTest
+@testable import CreditCardManager
+
+@MainActor
+final class NotificationSchedulerTests: XCTestCase {
+    private var calendar: Calendar {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        return calendar
+    }
+
+    func testPlansUseStableIdentifiersAndNineAMOffsets() throws {
+        let now = date(2026, 7, 1, 0)
+        let dueDate = date(2026, 7, 20, 15)
+        let billID = UUID(uuidString: "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE")!
+        let scheduler = NotificationScheduler(
+            center: FakeNotificationCenterClient(),
+            calendar: calendar,
+            now: { now }
+        )
+
+        let plans = scheduler.plans(for: BillReminderSnapshot(
+            billID: billID,
+            cardName: "日常卡",
+            dueDate: dueDate,
+            remainingAmount: 500
+        ))
+
+        XCTAssertEqual(plans.map(\.identifier), [
+            "ccm.bill.AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE.day.7",
+            "ccm.bill.AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE.day.3",
+            "ccm.bill.AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE.day.1",
+            "ccm.bill.AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE.day.0"
+        ])
+        XCTAssertEqual(plans.map(\.fireDate), [
+            date(2026, 7, 13, 9),
+            date(2026, 7, 17, 9),
+            date(2026, 7, 19, 9),
+            date(2026, 7, 20, 9)
+        ])
+        XCTAssertEqual(plans.first?.body, "日常卡 7月20日还款，待还¥500")
+    }
+
+    func testPlansFilterPastDatesAndZeroRemainingAmount() {
+        let now = date(2026, 7, 19, 10)
+        let scheduler = NotificationScheduler(
+            center: FakeNotificationCenterClient(),
+            calendar: calendar,
+            now: { now }
+        )
+        let dueDate = date(2026, 7, 20, 15)
+
+        let future = scheduler.plans(for: BillReminderSnapshot(
+            billID: UUID(),
+            cardName: "日常卡",
+            dueDate: dueDate,
+            remainingAmount: 1
+        ))
+        let paid = scheduler.plans(for: BillReminderSnapshot(
+            billID: UUID(),
+            cardName: "日常卡",
+            dueDate: dueDate,
+            remainingAmount: 0
+        ))
+
+        XCTAssertEqual(future.map(\.fireDate), [date(2026, 7, 20, 9)])
+        XCTAssertTrue(paid.isEmpty)
+    }
+
+    func testSnapshotUsesBillRulesRemainingAmount() {
+        let card = CreditCard(
+            bankName: "云鑫银行",
+            nickname: "日常卡",
+            statementDay: 20,
+            dueDay: 8
+        )
+        let bill = Bill(
+            billingMonth: date(2026, 7, 1, 0),
+            amount: 100,
+            paidAmount: 40,
+            dueDate: date(2026, 7, 20, 0),
+            card: card
+        )
+
+        let snapshot = BillReminderSnapshot(bill: bill)
+
+        XCTAssertEqual(snapshot.billID, bill.id)
+        XCTAssertEqual(snapshot.cardName, "日常卡")
+        XCTAssertEqual(snapshot.remainingAmount, 60)
+    }
+
+    func testRequestPermissionUsesOnlyAlertAndSound() async throws {
+        let center = FakeNotificationCenterClient()
+        let scheduler = NotificationScheduler(center: center)
+
+        let granted = try await scheduler.requestPermission()
+
+        XCTAssertTrue(granted)
+        XCTAssertEqual(center.requestedOptions, [.alert, .sound])
+    }
+
+    func testReconcileKeepsNearestSixtyPlans() async {
+        let now = date(2026, 7, 1, 0)
+        let center = FakeNotificationCenterClient()
+        let scheduler = NotificationScheduler(
+            center: center,
+            calendar: calendar,
+            now: { now }
+        )
+        let snapshots = (0..<17).map { index in
+            BillReminderSnapshot(
+                billID: UUID(uuidString: String(format: "00000000-0000-0000-0000-%012d", index))!,
+                cardName: "卡\(index)",
+                dueDate: calendar.date(byAdding: .day, value: index, to: date(2026, 7, 20, 9))!,
+                remainingAmount: 100
+            )
+        }
+        let expected = snapshots
+            .flatMap(scheduler.plans(for:))
+            .sorted { ($0.fireDate, $0.identifier) < ($1.fireDate, $1.identifier) }
+            .prefix(60)
+            .map(\.identifier)
+
+        let errors = await scheduler.reconcile(snapshots)
+
+        XCTAssertTrue(errors.isEmpty)
+        XCTAssertEqual(center.added.map(\.identifier), expected)
+        XCTAssertEqual(center.added.count, 60)
+    }
+
+    func testReconcileReplacesEditedReminderAndCancelsPaidReminder() async throws {
+        let now = date(2026, 7, 1, 0)
+        let billID = UUID(uuidString: "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE")!
+        let oldRequest = UNNotificationRequest(
+            identifier: "ccm.bill.\(billID.uuidString).day.7",
+            content: UNMutableNotificationContent(),
+            trigger: UNCalendarNotificationTrigger(
+                dateMatching: DateComponents(year: 2026, month: 7, day: 10, hour: 9),
+                repeats: false
+            )
+        )
+        let center = FakeNotificationCenterClient(pending: [oldRequest])
+        let scheduler = NotificationScheduler(
+            center: center,
+            calendar: calendar,
+            now: { now }
+        )
+
+        _ = await scheduler.reconcile([BillReminderSnapshot(
+            billID: billID,
+            cardName: "日常卡",
+            dueDate: date(2026, 7, 20, 9),
+            remainingAmount: 100
+        )])
+
+        XCTAssertTrue(center.removedPendingIDs.contains(oldRequest.identifier))
+        let replacement = try XCTUnwrap(
+            center.added.first { $0.identifier == oldRequest.identifier }
+        )
+        XCTAssertEqual(
+            (replacement.trigger as? UNCalendarNotificationTrigger)?.dateComponents.day,
+            13
+        )
+
+        center.pending = center.added
+        center.added.removeAll()
+        _ = await scheduler.reconcile([BillReminderSnapshot(
+            billID: billID,
+            cardName: "日常卡",
+            dueDate: date(2026, 7, 20, 9),
+            remainingAmount: 0
+        )])
+
+        XCTAssertTrue(center.added.isEmpty)
+        XCTAssertTrue(center.removedPendingIDs.contains(
+            "ccm.bill.\(billID.uuidString).day.0"
+        ))
+    }
+
+    func testCancelBillRemovesPendingAndDeliveredIdentifiers() {
+        let center = FakeNotificationCenterClient()
+        let scheduler = NotificationScheduler(center: center)
+        let billID = UUID(uuidString: "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE")!
+
+        scheduler.cancel(billIDs: [billID])
+
+        let expected = [7, 3, 1, 0].map {
+            "ccm.bill.\(billID.uuidString).day.\($0)"
+        }
+        XCTAssertEqual(center.removedPendingIDs, expected)
+        XCTAssertEqual(center.removedDeliveredIDs, expected)
+    }
+
+    func testCancelAllRemovesPendingAndDeliveredNotifications() {
+        let request = UNNotificationRequest(
+            identifier: "ccm.bill.example.day.0",
+            content: UNMutableNotificationContent(),
+            trigger: nil
+        )
+        let center = FakeNotificationCenterClient(pending: [request])
+        let scheduler = NotificationScheduler(center: center)
+
+        scheduler.cancelAll()
+
+        XCTAssertTrue(center.pending.isEmpty)
+        XCTAssertEqual(center.removedPendingIDs, [request.identifier])
+        XCTAssertTrue(center.didRemoveAllDelivered)
+    }
+
+    func testTestNotificationFiresAfterFiveSeconds() async throws {
+        let center = FakeNotificationCenterClient()
+        let scheduler = NotificationScheduler(center: center)
+
+        try await scheduler.scheduleTestNotification()
+
+        let request = try XCTUnwrap(center.added.first)
+        XCTAssertEqual(request.content.title, "还款提醒测试")
+        XCTAssertEqual(
+            (request.trigger as? UNTimeIntervalNotificationTrigger)?.timeInterval,
+            5
+        )
+    }
+
+    func testForegroundPresentationUsesBannerAndSound() {
+        XCTAssertEqual(
+            NotificationPresentationDelegate.presentationOptions,
+            [.banner, .sound]
+        )
+    }
+
+    private func date(_ year: Int, _ month: Int, _ day: Int, _ hour: Int) -> Date {
+        calendar.date(from: DateComponents(
+            year: year,
+            month: month,
+            day: day,
+            hour: hour
+        ))!
+    }
+}
+
+@MainActor
+private final class FakeNotificationCenterClient: NotificationCenterClient {
+    var status: UNAuthorizationStatus = .notDetermined
+    var requestedOptions: UNAuthorizationOptions?
+    var added: [UNNotificationRequest] = []
+    var pending: [UNNotificationRequest]
+    var removedPendingIDs: [String] = []
+    var removedDeliveredIDs: [String] = []
+    var didRemoveAllDelivered = false
+
+    init(pending: [UNNotificationRequest] = []) {
+        self.pending = pending
+    }
+
+    func authorizationStatus() async -> UNAuthorizationStatus { status }
+
+    func requestAuthorization(options: UNAuthorizationOptions) async throws -> Bool {
+        requestedOptions = options
+        return true
+    }
+
+    func add(_ request: UNNotificationRequest) async throws {
+        added.append(request)
+    }
+
+    func pendingRequests() async -> [UNNotificationRequest] { pending }
+
+    func removePending(ids: [String]) {
+        removedPendingIDs.append(contentsOf: ids)
+        pending.removeAll { ids.contains($0.identifier) }
+    }
+
+    func removeDelivered(ids: [String]) {
+        removedDeliveredIDs.append(contentsOf: ids)
+    }
+
+    func removeAllPending() {
+        removedPendingIDs.append(contentsOf: pending.map(\.identifier))
+        pending.removeAll()
+    }
+
+    func removeAllDelivered() {
+        didRemoveAllDelivered = true
+    }
+}
