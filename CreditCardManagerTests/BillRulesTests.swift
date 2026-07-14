@@ -130,6 +130,42 @@ final class BillRulesTests: XCTestCase {
         XCTAssertEqual(dates.map { calendar.component(.day, from: $0) }, [29, 28, 28, 28, 29])
     }
 
+    func testYearlyRecurrenceAdvancesCalendarYearInHebrewLeapYear() {
+        var calendar = Calendar(identifier: .hebrew)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        let start = calendar.date(from: DateComponents(year: 5784, month: 1, day: 1))!
+        let end = calendar.date(from: DateComponents(year: 5786, month: 1, day: 1))!
+        let dates = RecurrenceCalculator.occurrences(
+            rule: RecurrenceRule(startDate: start, unit: .year, interval: 1),
+            onOrAfter: start,
+            through: end,
+            limit: 10,
+            calendar: calendar
+        )
+
+        XCTAssertEqual(dates.map { calendar.dateComponents([.year, .month, .day], from: $0) }, [
+            DateComponents(year: 5784, month: 1, day: 1),
+            DateComponents(year: 5785, month: 1, day: 1),
+            DateComponents(year: 5786, month: 1, day: 1)
+        ])
+    }
+
+    func testNextOccurrenceSkipsDatesBeforeLowerBound() {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        let start = calendar.date(from: DateComponents(year: 2026, month: 1, day: 31))!
+        let lowerBound = calendar.date(from: DateComponents(year: 2026, month: 3, day: 1))!
+
+        XCTAssertEqual(
+            RecurrenceCalculator.nextOccurrence(
+                rule: RecurrenceRule(startDate: start, unit: .month, interval: 1),
+                onOrAfter: lowerBound,
+                calendar: calendar
+            ),
+            calendar.date(from: DateComponents(year: 2026, month: 3, day: 31))
+        )
+    }
+
     func testEveryTwoWeeksAndOneTimeRules() {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = TimeZone(secondsFromGMT: 0)!

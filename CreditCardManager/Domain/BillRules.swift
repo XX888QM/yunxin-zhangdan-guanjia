@@ -88,7 +88,43 @@ enum RecurrenceCalculator {
         addingYears years: Int,
         calendar: Calendar
     ) -> Date? {
-        clampedDate(from: anchor, addingMonths: years * 12, calendar: calendar)
+        let anchorParts = calendar.dateComponents(
+            [.month, .day, .hour, .minute, .second],
+            from: anchor
+        )
+        guard let month = anchorParts.month,
+              let day = anchorParts.day,
+              let targetYearDate = calendar.date(byAdding: .year, value: years, to: anchor) else {
+            return nil
+        }
+        let targetYear = calendar.dateComponents([.era, .year], from: targetYearDate)
+        var targetMonth = month
+        var targetMonthStart: Date?
+        while targetMonth > 0, targetMonthStart == nil {
+            var monthStart = targetYear
+            monthStart.month = targetMonth
+            monthStart.day = 1
+            if let candidate = calendar.date(from: monthStart) {
+                let parts = calendar.dateComponents([.era, .year, .month], from: candidate)
+                if parts.era == targetYear.era,
+                   parts.year == targetYear.year,
+                   parts.month == targetMonth {
+                    targetMonthStart = candidate
+                }
+            }
+            if targetMonthStart == nil { targetMonth -= 1 }
+        }
+        guard let targetMonthStart,
+              let range = calendar.range(of: .day, in: .month, for: targetMonthStart) else {
+            return nil
+        }
+        var target = targetYear
+        target.month = targetMonth
+        target.day = min(day, range.count)
+        target.hour = anchorParts.hour
+        target.minute = anchorParts.minute
+        target.second = anchorParts.second
+        return calendar.date(from: target)
     }
 }
 
