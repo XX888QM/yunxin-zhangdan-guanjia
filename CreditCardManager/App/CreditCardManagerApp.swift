@@ -6,11 +6,31 @@ enum AppIdentity {
     static let displayName = "信用卡管家"
 }
 
+@MainActor
+final class AppDataStore: ObservableObject {
+    @Published private(set) var container: ModelContainer?
+
+    private let loadContainer: () throws -> ModelContainer
+
+    init(loadContainer: @escaping () throws -> ModelContainer) {
+        self.loadContainer = loadContainer
+        retry()
+    }
+
+    func retry() {
+        do {
+            container = try loadContainer()
+        } catch {
+            container = nil
+        }
+    }
+}
+
 @main
 struct CreditCardManagerApp: App {
     @StateObject private var session: AppSession
+    @StateObject private var dataStore: AppDataStore
 
-    private let container: ModelContainer
     private let notificationScheduler: NotificationScheduler
     private let requestsSystemPermission: Bool
 
@@ -24,11 +44,19 @@ struct CreditCardManagerApp: App {
         let isUITesting = false
 #endif
         let configuration = ModelConfiguration(isStoredInMemoryOnly: isUITesting)
-        container = try! ModelContainer(
-            for: CreditCard.self,
-            Bill.self,
-            configurations: configuration
-        )
+        var failsFirstLoad = isUITesting && arguments.contains("-ui-fail-store-once")
+        let dataStore = AppDataStore {
+            if failsFirstLoad {
+                failsFirstLoad = false
+                throw CocoaError(.fileReadUnknown)
+            }
+            return try ModelContainer(
+                for: CreditCard.self,
+                Bill.self,
+                configurations: configuration
+            )
+        }
+        _dataStore = StateObject(wrappedValue: dataStore)
 #if DEBUG
         if isUITesting {
             let status: UNAuthorizationStatus = arguments.contains(
@@ -67,7 +95,9 @@ struct CreditCardManagerApp: App {
         ))
 
 #if DEBUG
-        if isUITesting && arguments.contains("-ui-seed-dashboard") {
+        if isUITesting,
+           arguments.contains("-ui-seed-dashboard"),
+           let container = dataStore.container {
             Self.seedDashboard(in: container)
         }
 #endif
@@ -75,13 +105,17 @@ struct CreditCardManagerApp: App {
 
     var body: some Scene {
         WindowGroup {
-            AppRootView(
-                session: session,
-                notificationScheduler: notificationScheduler,
-                requestsSystemPermission: requestsSystemPermission
-            )
+            if let container = dataStore.container {
+                AppRootView(
+                    session: session,
+                    notificationScheduler: notificationScheduler,
+                    requestsSystemPermission: requestsSystemPermission
+                )
+                .modelContainer(container)
+            } else {
+                DataStoreFailureView(retry: dataStore.retry)
+            }
         }
-        .modelContainer(container)
     }
 
 #if DEBUG
@@ -130,4 +164,22 @@ struct CreditCardManagerApp: App {
         try! context.save()
     }
 #endif
+}
+
+private struct DataStoreFailureView: View {
+    let retry: () -> Void
+
+    var body: some View {
+        ContentUnavailableView {
+            Label("无法打开本地数据", systemImage: "externaldrive.badge.exclamationmark")
+                .accessibilityIdentifier("store.failure.title")
+        } description: {
+            Text("您的数据没有被删除。请确认设备储存空间充足后重试。")
+                .accessibilityIdentifier("store.failure.message")
+        } actions: {
+            Button("重试", action: retry)
+                .buttonStyle(.borderedProminent)
+                .accessibilityIdentifier("store.failure.retry")
+        }
+    }
 }

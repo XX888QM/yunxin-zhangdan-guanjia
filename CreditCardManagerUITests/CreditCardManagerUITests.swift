@@ -11,6 +11,22 @@ final class CreditCardManagerUITests: XCTestCase {
     }
 
     @MainActor
+    func testFailedDataStoreShowsBlockingRecoveryAndRetryEntersApp() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-ui-testing", "-ui-fail-store-once"]
+        app.launch()
+
+        XCTAssertTrue(app.staticTexts["store.failure.title"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["store.failure.message"].exists)
+        XCTAssertFalse(app.buttons["onboarding.faceID.skip"].exists)
+
+        app.buttons["store.failure.retry"].tap()
+
+        XCTAssertTrue(app.buttons["onboarding.faceID.skip"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.staticTexts["store.failure.title"].exists)
+    }
+
+    @MainActor
     func testCanAddCardFromEmptyState() {
         let app = XCUIApplication()
         app.launchArguments = ["-ui-testing"]
