@@ -30,8 +30,11 @@ struct SystemAuthenticationClient: AuthenticationClient {
 @MainActor
 final class AppLockService: ObservableObject {
     @Published private(set) var isUnlocked = true
+    @Published private(set) var isAuthenticating = false
 
     private let authentication: any AuthenticationClient
+    private var generation: UInt = 0
+    private var authenticatingGeneration: UInt?
 
     init(authentication: any AuthenticationClient = SystemAuthenticationClient()) {
         self.authentication = authentication
@@ -49,16 +52,31 @@ final class AppLockService: ObservableObject {
     }
 
     func lock() {
+        generation &+= 1
+        authenticatingGeneration = nil
+        isAuthenticating = false
         isUnlocked = false
     }
 
     private func authenticate() async -> Bool {
+        let attemptGeneration = generation
+        guard authenticatingGeneration != attemptGeneration else { return false }
+        authenticatingGeneration = attemptGeneration
+        isAuthenticating = true
+        defer {
+            if authenticatingGeneration == attemptGeneration {
+                authenticatingGeneration = nil
+                isAuthenticating = false
+            }
+        }
+
         do {
             let succeeded = try await authentication.authenticate(
                 reason: "解锁信用卡管家"
             )
-            if succeeded { isUnlocked = true }
-            return succeeded
+            guard succeeded, generation == attemptGeneration else { return false }
+            isUnlocked = true
+            return true
         } catch {
             return false
         }

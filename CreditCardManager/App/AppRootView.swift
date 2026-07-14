@@ -2,6 +2,8 @@ import SwiftUI
 
 struct AppRootView: View {
     @Environment(\.scenePhase) private var scenePhase
+    @State private var unlockTask: Task<Void, Never>?
+    @State private var unlockRequestID: UUID?
     @ObservedObject private var session: AppSession
     @ObservedObject private var appLock: AppLockService
 
@@ -37,9 +39,10 @@ struct AppRootView: View {
             switch newPhase {
             case .active:
                 if session.hasCompletedOnboarding {
-                    Task { _ = await session.unlockIfNeeded() }
+                    startUnlock()
                 }
             case .inactive, .background:
+                cancelUnlock()
                 session.sceneDidBecomeInactive()
             @unknown default:
                 break
@@ -54,9 +57,28 @@ struct AppRootView: View {
             Text("使用 Face ID 解锁后查看账单")
         } actions: {
             Button("使用 Face ID 解锁") {
-                Task { _ = await session.unlockIfNeeded() }
+                startUnlock()
             }
             .buttonStyle(.borderedProminent)
+            .disabled(unlockRequestID != nil || appLock.isAuthenticating)
         }
+    }
+
+    private func startUnlock() {
+        guard unlockRequestID == nil else { return }
+        let requestID = UUID()
+        unlockRequestID = requestID
+        unlockTask = Task {
+            _ = await session.unlockIfNeeded()
+            guard unlockRequestID == requestID else { return }
+            unlockRequestID = nil
+            unlockTask = nil
+        }
+    }
+
+    private func cancelUnlock() {
+        unlockTask?.cancel()
+        unlockTask = nil
+        unlockRequestID = nil
     }
 }

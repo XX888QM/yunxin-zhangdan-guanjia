@@ -63,6 +63,40 @@ final class AppSessionTests: XCTestCase {
         XCTAssertEqual(authentication.authenticateCallCount, 2)
     }
 
+    func testAuthenticationStartedBeforeBackgroundCannotUnlockAfterLock() async {
+        let defaults = makeDefaults()
+        defaults.set(true, forKey: AppSession.faceIDEnabledKey)
+        let authentication = ControlledAuthenticationClient()
+        let session = makeSession(defaults: defaults, authentication: authentication)
+        let unlockTask = Task { await session.unlockIfNeeded() }
+        await authentication.waitForCallCount(1)
+
+        session.sceneDidBecomeInactive()
+        authentication.resolveAll(with: true)
+
+        let unlocked = await unlockTask.value
+        XCTAssertFalse(unlocked)
+        XCTAssertFalse(session.canShowProtectedContent)
+    }
+
+    func testRepeatedUnlockDoesNotStartConcurrentAuthentication() async {
+        let defaults = makeDefaults()
+        defaults.set(true, forKey: AppSession.faceIDEnabledKey)
+        let authentication = ControlledAuthenticationClient()
+        let session = makeSession(defaults: defaults, authentication: authentication)
+        let firstUnlock = Task { await session.unlockIfNeeded() }
+        await authentication.waitForCallCount(1)
+
+        let repeatedUnlock = Task { await session.unlockIfNeeded() }
+        for _ in 0..<10 { await Task.yield() }
+        let callCount = authentication.authenticateCallCount
+        authentication.resolveAll(with: true)
+        _ = await firstUnlock.value
+        _ = await repeatedUnlock.value
+
+        XCTAssertEqual(callCount, 1)
+    }
+
     func testPersistedFaceIDStartsLockedOnNextLaunch() async {
         let defaults = makeDefaults()
         let firstSession = makeSession(
@@ -116,12 +150,38 @@ final class AppSessionTests: XCTestCase {
 
     private func makeSession(
         defaults: UserDefaults,
-        authentication: FakeAuthenticationClient
+        authentication: any AuthenticationClient
     ) -> AppSession {
         AppSession(
             defaults: defaults,
             appLock: AppLockService(authentication: authentication)
         )
+    }
+}
+
+@MainActor
+private final class ControlledAuthenticationClient: AuthenticationClient,
+    @unchecked Sendable {
+    private var continuations: [CheckedContinuation<Bool, Never>] = []
+    private(set) var authenticateCallCount = 0
+
+    func canAuthenticate() -> Bool { true }
+
+    func authenticate(reason: String) async throws -> Bool {
+        authenticateCallCount += 1
+        return await withCheckedContinuation { continuation in
+            continuations.append(continuation)
+        }
+    }
+
+    func waitForCallCount(_ expected: Int) async {
+        while authenticateCallCount < expected { await Task.yield() }
+    }
+
+    func resolveAll(with result: Bool) {
+        let pending = continuations
+        continuations.removeAll()
+        pending.forEach { $0.resume(returning: result) }
     }
 }
 
