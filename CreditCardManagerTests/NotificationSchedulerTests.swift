@@ -41,7 +41,45 @@ final class NotificationSchedulerTests: XCTestCase {
             date(2026, 7, 19, 9),
             date(2026, 7, 20, 9)
         ])
-        XCTAssertEqual(plans.first?.body, "日常卡 7月20日还款，待还¥500")
+        XCTAssertEqual(plans.first?.body, "日常卡 7月20日到期，待缴¥500")
+    }
+
+    func testPendingAmountStillSchedulesWithoutShowingZeroYuan() {
+        let snapshot = BillReminderSnapshot(
+            billID: UUID(),
+            cardName: "招商信用卡",
+            dueDate: date(2026, 7, 18, 0),
+            remainingAmount: 0,
+            amountPending: true,
+            reminderOffsets: [3],
+            reminderHour: 9,
+            reminderMinute: 30
+        )
+        let scheduler = NotificationScheduler(
+            center: FakeNotificationCenterClient(),
+            calendar: calendar,
+            now: { self.date(2026, 7, 1, 0) }
+        )
+        let plans = scheduler.plans(for: snapshot)
+        XCTAssertEqual(plans.count, 1)
+        XCTAssertTrue(plans[0].body.contains("金额待填写"))
+        XCTAssertFalse(plans[0].body.contains("¥0"))
+        XCTAssertEqual(calendar.component(.hour, from: plans[0].fireDate), 9)
+        XCTAssertEqual(calendar.component(.minute, from: plans[0].fireDate), 30)
+    }
+
+    func testPaidOccurrenceSchedulesNothing() {
+        let snapshot = BillReminderSnapshot(
+            billID: UUID(), cardName: "房租", dueDate: date(2026, 7, 18, 0),
+            remainingAmount: 0, amountPending: false, reminderOffsets: [7, 3, 1, 0],
+            reminderHour: 9, reminderMinute: 0
+        )
+        let scheduler = NotificationScheduler(
+            center: FakeNotificationCenterClient(),
+            calendar: calendar,
+            now: { self.date(2026, 7, 1, 0) }
+        )
+        XCTAssertTrue(scheduler.plans(for: snapshot).isEmpty)
     }
 
     func testPlansFilterPastDatesAndZeroRemainingAmount() {
@@ -109,7 +147,7 @@ final class NotificationSchedulerTests: XCTestCase {
         XCTAssertEqual(BillReminderSnapshot(bill: bill).cardName, "云鑫银行")
 
         card.bankName = "\n"
-        XCTAssertEqual(BillReminderSnapshot(bill: bill).cardName, "信用卡")
+        XCTAssertEqual(BillReminderSnapshot(bill: bill).cardName, "账单")
     }
 
     func testRequestPermissionUsesOnlyAlertAndSound() async throws {

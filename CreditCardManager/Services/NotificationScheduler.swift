@@ -18,24 +18,40 @@ struct BillReminderSnapshot: Sendable {
     let cardName: String
     let dueDate: Date
     let remainingAmount: Decimal
+    let amountPending: Bool
+    let reminderOffsets: [Int]
+    let reminderHour: Int
+    let reminderMinute: Int
 
-    init(billID: UUID, cardName: String, dueDate: Date, remainingAmount: Decimal) {
+    init(
+        billID: UUID,
+        cardName: String,
+        dueDate: Date,
+        remainingAmount: Decimal,
+        amountPending: Bool = false,
+        reminderOffsets: [Int] = [7, 3, 1, 0],
+        reminderHour: Int = 9,
+        reminderMinute: Int = 0
+    ) {
         self.billID = billID
         self.cardName = cardName
         self.dueDate = dueDate
         self.remainingAmount = remainingAmount
+        self.amountPending = amountPending
+        self.reminderOffsets = reminderOffsets
+        self.reminderHour = reminderHour
+        self.reminderMinute = reminderMinute
     }
 
     init(bill: Bill) {
         billID = bill.id
-        cardName = [bill.card?.nickname, bill.card?.bankName]
-            .compactMap { value -> String? in
-                let value = value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                return value.isEmpty ? nil : value
-            }
-            .first ?? "信用卡"
+        cardName = bill.displayName
         dueDate = bill.dueDate
         remainingAmount = BillRules.remaining(amount: bill.amount, paid: bill.paidAmount)
+        amountPending = bill.amountPending
+        reminderOffsets = bill.plan?.reminderOffsets ?? [7, 3, 1, 0]
+        reminderHour = bill.plan?.reminderHour ?? 9
+        reminderMinute = bill.plan?.reminderMinute ?? 0
     }
 }
 
@@ -143,25 +159,28 @@ final class NotificationScheduler {
     }
 
     func plans(for snapshot: BillReminderSnapshot) -> [ReminderPlan] {
-        guard snapshot.remainingAmount > 0 else { return [] }
+        guard snapshot.amountPending || snapshot.remainingAmount > 0 else { return [] }
         let dueDate = calendar.date(
-            bySettingHour: 9,
-            minute: 0,
+            bySettingHour: snapshot.reminderHour,
+            minute: snapshot.reminderMinute,
             second: 0,
             of: snapshot.dueDate
         )!
         let dueMonth = calendar.component(.month, from: dueDate)
         let dueDay = calendar.component(.day, from: dueDate)
         let currentDate = now()
+        let body = snapshot.amountPending
+            ? "\(snapshot.cardName) \(dueMonth)月\(dueDay)日到期，金额待填写"
+            : "\(snapshot.cardName) \(dueMonth)月\(dueDay)日到期，待缴¥\(snapshot.remainingAmount)"
 
-        return Self.reminderOffsets.compactMap { offset in
+        return snapshot.reminderOffsets.compactMap { offset in
             let fireDate = calendar.date(byAdding: .day, value: -offset, to: dueDate)!
             guard fireDate > currentDate else { return nil }
             return ReminderPlan(
                 identifier: Self.identifier(for: snapshot.billID, offset: offset),
                 fireDate: fireDate,
-                title: "信用卡还款提醒",
-                body: "\(snapshot.cardName) \(dueMonth)月\(dueDay)日还款，待还¥\(snapshot.remainingAmount)"
+                title: "账单到期提醒",
+                body: body
             )
         }
     }
