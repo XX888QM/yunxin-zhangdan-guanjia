@@ -1,9 +1,17 @@
 import SwiftData
 import SwiftUI
+import UIKit
+import UserNotifications
 
 struct HomeView: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.openURL) private var openURL
+    @Environment(\.scenePhase) private var scenePhase
     @Query(sort: \Bill.dueDate) private var bills: [Bill]
+
+    let notificationScheduler: NotificationScheduler
+
+    @State private var notificationStatus: UNAuthorizationStatus = .notDetermined
 
     private var currentMonthBills: [Bill] {
         bills.filter {
@@ -31,53 +39,84 @@ struct HomeView: View {
 
     var body: some View {
         NavigationStack {
-            Group {
-                if bills.isEmpty {
-                    ContentUnavailableView {
-                        Label("还没有账单", systemImage: "chart.pie")
-                    } description: {
-                        Text("添加账单后，这里会显示待还合计和还款日")
-                    }
-                    .accessibilityIdentifier("home.empty")
-                } else {
-                    List {
-                        Section {
-                            VStack(spacing: 12) {
-                                if dynamicTypeSize.isAccessibilitySize {
-                                    VStack(spacing: 12) {
-                                        summaryCards
-                                    }
-                                } else {
-                                    HStack(spacing: 12) {
-                                        summaryCards
-                                    }
-                                }
-                                if let nextBill {
-                                    Label(
-                                        "\(cardName(for: nextBill)) · \(dueDescription(for: nextBill))",
-                                        systemImage: "calendar.badge.clock"
-                                    )
-                                    .font(.subheadline)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .padding(.horizontal, 4)
-                                    .accessibilityIdentifier("home.nextDue")
-                                }
-                            }
-                            .listRowInsets(EdgeInsets())
-                            .listRowBackground(Color.clear)
-                        }
+            VStack(spacing: 0) {
+                if notificationStatus == .denied {
+                    notificationWarning
+                }
 
-                        Section("近期账单") {
-                            ForEach(bills) { bill in
-                                HomeBillRow(bill: bill)
+                Group {
+                    if bills.isEmpty {
+                        ContentUnavailableView {
+                            Label("还没有账单", systemImage: "chart.pie")
+                        } description: {
+                            Text("添加账单后，这里会显示待还合计和还款日")
+                        }
+                        .accessibilityIdentifier("home.empty")
+                    } else {
+                        List {
+                            Section {
+                                VStack(spacing: 12) {
+                                    if dynamicTypeSize.isAccessibilitySize {
+                                        VStack(spacing: 12) {
+                                            summaryCards
+                                        }
+                                    } else {
+                                        HStack(spacing: 12) {
+                                            summaryCards
+                                        }
+                                    }
+                                    if let nextBill {
+                                        Label(
+                                            "\(cardName(for: nextBill)) · \(dueDescription(for: nextBill))",
+                                            systemImage: "calendar.badge.clock"
+                                        )
+                                        .font(.subheadline)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .padding(.horizontal, 4)
+                                        .accessibilityIdentifier("home.nextDue")
+                                    }
+                                }
+                                .listRowInsets(EdgeInsets())
+                                .listRowBackground(Color.clear)
+                            }
+
+                            Section("近期账单") {
+                                ForEach(bills) { bill in
+                                    HomeBillRow(bill: bill)
+                                }
                             }
                         }
+                        .listStyle(.insetGrouped)
                     }
-                    .listStyle(.insetGrouped)
                 }
             }
             .navigationTitle("首页")
+            .onAppear { refreshNotificationStatus() }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .active { refreshNotificationStatus() }
+            }
         }
+    }
+
+    private var notificationWarning: some View {
+        HStack(spacing: 12) {
+            Text("通知未开启")
+                .font(.subheadline.weight(.semibold))
+                .accessibilityIdentifier("home.notification.denied")
+            Spacer()
+            Button("前往系统设置") {
+                guard let url = URL(string: UIApplication.openSettingsURLString) else { return }
+                openURL(url)
+            }
+            .accessibilityIdentifier("home.notification.openSystemSettings")
+        }
+        .padding(.horizontal)
+        .padding(.vertical, 10)
+        .background(.orange.opacity(0.15))
+    }
+
+    private func refreshNotificationStatus() {
+        Task { notificationStatus = await notificationScheduler.authorizationStatus() }
     }
 
     @ViewBuilder
@@ -166,7 +205,7 @@ private struct HomeBillRow: View {
                     .accessibilityLabel("剩余金额，\(spokenCurrency(remaining))")
                     .accessibilityIdentifier("home.bill.remaining")
                 Spacer()
-                Text("应还日 \(bill.dueDate.formatted(.dateTime.month().day()))")
+                Text("应还日 \(bill.dueDate.formatted(.dateTime.month().day().locale(Locale(identifier: "zh-Hans-CN"))))")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .accessibilityIdentifier("home.bill.dueDate")

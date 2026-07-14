@@ -1,3 +1,5 @@
+import SwiftData
+import SwiftUI
 import UserNotifications
 import XCTest
 @testable import CreditCardManager
@@ -395,6 +397,206 @@ final class NotificationSchedulerTests: XCTestCase {
         )
     }
 
+    func testInitialAndEveryActiveSceneReconcileOutstandingBills() async throws {
+        let container = try ModelContainer(
+            for: CreditCard.self,
+            Bill.self,
+            configurations: ModelConfiguration(isStoredInMemoryOnly: true)
+        )
+        let context = container.mainContext
+        let card = CreditCard(
+            bankName: "云鑫银行",
+            nickname: "日常卡",
+            statementDay: 20,
+            dueDay: 8
+        )
+        let unpaid = Bill(
+            billingMonth: date(2026, 7, 1, 0),
+            amount: 100,
+            dueDate: date(2026, 7, 20, 9),
+            card: card
+        )
+        let paid = Bill(
+            billingMonth: date(2026, 7, 1, 0),
+            amount: 100,
+            paidAmount: 100,
+            dueDate: date(2026, 7, 21, 9),
+            card: card
+        )
+        context.insert(card)
+        context.insert(unpaid)
+        context.insert(paid)
+        try context.save()
+        let center = StatefulNotificationCenterClient()
+        let scheduler = NotificationScheduler(
+            center: center,
+            calendar: calendar,
+            now: { self.date(2026, 7, 1, 0) }
+        )
+
+        await NotificationLifecycle.reconcileIfActive(
+            .active,
+            modelContext: context,
+            scheduler: scheduler
+        )
+        XCTAssertEqual(center.pending.count, 4)
+        XCTAssertTrue(center.pending.allSatisfy { $0.identifier.contains(unpaid.id.uuidString) })
+
+        center.consumeFirst(1)
+        await NotificationLifecycle.reconcileIfActive(
+            .background,
+            modelContext: context,
+            scheduler: scheduler
+        )
+        XCTAssertEqual(center.pending.count, 3)
+
+        await NotificationLifecycle.reconcileIfActive(
+            .active,
+            modelContext: context,
+            scheduler: scheduler
+        )
+        XCTAssertEqual(center.pending.count, 4)
+    }
+
+    func testActiveReconcileRefillsNearestSixtyAfterRequestsAreConsumed() async throws {
+        let container = try ModelContainer(
+            for: CreditCard.self,
+            Bill.self,
+            configurations: ModelConfiguration(isStoredInMemoryOnly: true)
+        )
+        let context = container.mainContext
+        let card = CreditCard(
+            bankName: "云鑫银行",
+            nickname: "60 条测试卡",
+            statementDay: 20,
+            dueDay: 8
+        )
+        context.insert(card)
+        for index in 0..<17 {
+            context.insert(Bill(
+                billingMonth: date(2026, 7, 1, 0),
+                amount: 100,
+                dueDate: calendar.date(
+                    byAdding: .day,
+                    value: index,
+                    to: date(2026, 7, 20, 9)
+                )!,
+                card: card
+            ))
+        }
+        try context.save()
+        let center = StatefulNotificationCenterClient()
+        let scheduler = NotificationScheduler(
+            center: center,
+            calendar: calendar,
+            now: { self.date(2026, 7, 1, 0) }
+        )
+
+        await NotificationLifecycle.reconcileIfActive(
+            .active,
+            modelContext: context,
+            scheduler: scheduler
+        )
+        XCTAssertEqual(center.pending.count, 60)
+
+        center.consumeFirst(7)
+        XCTAssertEqual(center.pending.count, 53)
+        await NotificationLifecycle.reconcileIfActive(
+            .active,
+            modelContext: context,
+            scheduler: scheduler
+        )
+        XCTAssertEqual(center.pending.count, 60)
+    }
+
+    func testPermissionRestoreSchedulesOutstandingBillsOnNextActiveScene() async throws {
+        let container = try ModelContainer(
+            for: CreditCard.self,
+            Bill.self,
+            configurations: ModelConfiguration(isStoredInMemoryOnly: true)
+        )
+        let context = container.mainContext
+        let card = CreditCard(
+            bankName: "云鑫银行",
+            nickname: "权限恢复卡",
+            statementDay: 20,
+            dueDay: 8
+        )
+        context.insert(card)
+        context.insert(Bill(
+            billingMonth: date(2026, 7, 1, 0),
+            amount: 100,
+            dueDate: date(2026, 7, 20, 9),
+            card: card
+        ))
+        try context.save()
+        let center = StatefulNotificationCenterClient(status: .denied)
+        let scheduler = NotificationScheduler(
+            center: center,
+            calendar: calendar,
+            now: { self.date(2026, 7, 1, 0) }
+        )
+
+        await NotificationLifecycle.reconcileIfActive(
+            .active,
+            modelContext: context,
+            scheduler: scheduler
+        )
+        XCTAssertTrue(center.pending.isEmpty)
+
+        center.status = .authorized
+        await NotificationLifecycle.reconcileIfActive(
+            .active,
+            modelContext: context,
+            scheduler: scheduler
+        )
+        XCTAssertEqual(center.pending.count, 4)
+    }
+
+    func testCardNameChangeUpdatesReminderBodyThroughCentralReconcile() async throws {
+        let container = try ModelContainer(
+            for: CreditCard.self,
+            Bill.self,
+            configurations: ModelConfiguration(isStoredInMemoryOnly: true)
+        )
+        let context = container.mainContext
+        let card = CreditCard(
+            bankName: "云鑫银行",
+            nickname: "旧卡名",
+            statementDay: 20,
+            dueDay: 8
+        )
+        context.insert(card)
+        context.insert(Bill(
+            billingMonth: date(2026, 7, 1, 0),
+            amount: 100,
+            dueDate: date(2026, 7, 20, 9),
+            card: card
+        ))
+        try context.save()
+        let center = StatefulNotificationCenterClient()
+        let scheduler = NotificationScheduler(
+            center: center,
+            calendar: calendar,
+            now: { self.date(2026, 7, 1, 0) }
+        )
+        let coordinator = NotificationCoordinator(
+            modelContext: context,
+            scheduler: scheduler
+        )
+
+        _ = await coordinator.reconcile()
+        XCTAssertEqual(center.pending.count, 4)
+        XCTAssertTrue(center.pending.allSatisfy { $0.content.body.contains("旧卡名") })
+
+        card.nickname = "新卡名"
+        try context.save()
+        _ = await coordinator.reconcile()
+        XCTAssertEqual(center.pending.count, 4)
+        XCTAssertTrue(center.pending.allSatisfy { $0.content.body.contains("新卡名") })
+        XCTAssertFalse(center.pending.contains { $0.content.body.contains("旧卡名") })
+    }
+
     private func date(_ year: Int, _ month: Int, _ day: Int, _ hour: Int) -> Date {
         calendar.date(from: DateComponents(
             year: year,
@@ -497,5 +699,38 @@ private final class DelayedAddNotificationCenterClient: NotificationCenterClient
     func resumeFirstAdd() {
         firstAddWaiter?.resume()
         firstAddWaiter = nil
+    }
+}
+
+@MainActor
+private final class StatefulNotificationCenterClient: NotificationCenterClient {
+    var status: UNAuthorizationStatus
+    private(set) var pending: [UNNotificationRequest] = []
+
+    init(status: UNAuthorizationStatus = .authorized) {
+        self.status = status
+    }
+
+    func authorizationStatus() async -> UNAuthorizationStatus { status }
+    func requestAuthorization(options: UNAuthorizationOptions) async throws -> Bool {
+        status == .authorized
+    }
+
+    func add(_ request: UNNotificationRequest) async throws {
+        guard status == .authorized else { throw FakeNotificationError.addFailed }
+        pending.removeAll { $0.identifier == request.identifier }
+        pending.append(request)
+    }
+
+    func pendingRequests() async -> [UNNotificationRequest] { pending }
+    func removePending(ids: [String]) {
+        pending.removeAll { ids.contains($0.identifier) }
+    }
+    func removeDelivered(ids: [String]) {}
+    func removeAllPending() { pending.removeAll() }
+    func removeAllDelivered() {}
+
+    func consumeFirst(_ count: Int) {
+        pending.removeFirst(min(count, pending.count))
     }
 }

@@ -117,21 +117,17 @@ struct BillListView: View {
     }
 
     private func delete(_ bill: Bill) {
-        modelContext.delete(bill)
-        do {
-            try modelContext.save()
-            billToDelete = nil
-            Task {
-                if !(await reconcileNotifications(
+        Task {
+            do {
+                try await BillDeletion.delete(
+                    bill,
                     modelContext: modelContext,
-                    scheduler: notificationScheduler
-                )) {
-                    message = "账单已删除，提醒未生效"
-                }
+                    notificationScheduler: notificationScheduler
+                )
+                billToDelete = nil
+            } catch {
+                message = "账单未删除，请稍后重试。"
             }
-        } catch {
-            modelContext.rollback()
-            message = "账单未删除，请稍后重试。"
         }
     }
 }
@@ -172,7 +168,7 @@ private struct BillRow: View {
                     "账单金额，\(spokenCurrency(bill.amount))，剩余金额，\(spokenCurrency(remaining))"
                 )
                 .accessibilityIdentifier("bill.remaining")
-            Text("应还日 \(bill.dueDate.formatted(date: .numeric, time: .omitted))")
+            Text("应还日 \(bill.dueDate.formatted(.dateTime.year().month().day().locale(Locale(identifier: "zh-Hans-CN"))))")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
@@ -395,10 +391,10 @@ struct BillFormView: View {
             try modelContext.save()
             isSaving = true
             Task {
-                let reminderSucceeded = await reconcileNotifications(
+                let reminderSucceeded = await NotificationCoordinator(
                     modelContext: modelContext,
                     scheduler: notificationScheduler
-                )
+                ).reconcile().isEmpty
                 isSaving = false
                 if reminderSucceeded {
                     dismiss()
@@ -498,10 +494,10 @@ struct RepaymentSheet: View {
             try modelContext.save()
             isSaving = true
             Task {
-                let reminderSucceeded = await reconcileNotifications(
+                let reminderSucceeded = await NotificationCoordinator(
                     modelContext: modelContext,
                     scheduler: notificationScheduler
-                )
+                ).reconcile().isEmpty
                 isSaving = false
                 if reminderSucceeded {
                     dismiss()
@@ -513,22 +509,6 @@ struct RepaymentSheet: View {
             modelContext.rollback()
             errorMessage = "还款未保存，请稍后重试。"
         }
-    }
-}
-
-@MainActor
-private func reconcileNotifications(
-    modelContext: ModelContext,
-    scheduler: NotificationScheduler
-) async -> Bool {
-    do {
-        let bills = try modelContext.fetch(FetchDescriptor<Bill>())
-        let snapshots = bills
-            .filter { BillRules.remaining(amount: $0.amount, paid: $0.paidAmount) > 0 }
-            .map(BillReminderSnapshot.init(bill:))
-        return await scheduler.reconcile(snapshots).isEmpty
-    } catch {
-        return false
     }
 }
 

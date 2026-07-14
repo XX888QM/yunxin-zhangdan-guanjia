@@ -398,6 +398,110 @@ final class PersistenceTests: XCTestCase {
         XCTAssertFalse(center.didRemoveAllPending)
         XCTAssertFalse(center.didRemoveAllDelivered)
     }
+
+    @MainActor
+    func testBillDeletionSavesThenCancelsUUIDBeforeReconcilingRemainingBills() async throws {
+        let container = try ModelContainer(
+            for: CreditCard.self,
+            Bill.self,
+            configurations: ModelConfiguration(isStoredInMemoryOnly: true)
+        )
+        let context = container.mainContext
+        let card = CreditCard(
+            bankName: "云鑫银行",
+            nickname: "删除测试卡",
+            statementDay: 20,
+            dueDay: 8
+        )
+        let deletedBill = Bill(
+            billingMonth: Date(),
+            amount: 100,
+            dueDate: Calendar.current.date(byAdding: .day, value: 20, to: Date())!,
+            card: card
+        )
+        let remainingBill = Bill(
+            billingMonth: Date(),
+            amount: 200,
+            dueDate: Calendar.current.date(byAdding: .day, value: 25, to: Date())!,
+            card: card
+        )
+        context.insert(card)
+        context.insert(deletedBill)
+        context.insert(remainingBill)
+        try context.save()
+        let center = OrderedNotificationCenterClient(pendingBillIDs: [
+            deletedBill.id,
+            remainingBill.id
+        ])
+        let scheduler = NotificationScheduler(center: center)
+
+        try await BillDeletion.delete(
+            deletedBill,
+            modelContext: context,
+            notificationScheduler: scheduler,
+            save: {
+                center.events.append("save")
+                try context.save()
+            }
+        )
+
+        XCTAssertEqual(try context.fetch(FetchDescriptor<Bill>()).map(\.id), [remainingBill.id])
+        XCTAssertEqual(center.events.first, "save")
+        let firstCancel = try XCTUnwrap(center.events.firstIndex {
+            $0.hasPrefix("removePending:\(deletedBill.id.uuidString)")
+        })
+        let reconcile = try XCTUnwrap(center.events.firstIndex(of: "pendingRequests"))
+        XCTAssertLessThan(firstCancel, reconcile)
+        XCTAssertTrue(center.pending.allSatisfy {
+            $0.identifier.contains(remainingBill.id.uuidString)
+        })
+        XCTAssertTrue(center.removedDeliveredIDs.contains {
+            $0.contains(deletedBill.id.uuidString)
+        })
+    }
+
+    @MainActor
+    func testBillDeletionRollsBackAndNeverCancelsWhenSaveFails() async throws {
+        let container = try ModelContainer(
+            for: CreditCard.self,
+            Bill.self,
+            configurations: ModelConfiguration(isStoredInMemoryOnly: true)
+        )
+        let context = container.mainContext
+        let card = CreditCard(
+            bankName: "云鑫银行",
+            nickname: "回滚测试卡",
+            statementDay: 20,
+            dueDay: 8
+        )
+        let bill = Bill(
+            billingMonth: Date(),
+            amount: 100,
+            dueDate: Calendar.current.date(byAdding: .day, value: 20, to: Date())!,
+            card: card
+        )
+        context.insert(card)
+        context.insert(bill)
+        try context.save()
+        let center = OrderedNotificationCenterClient(pendingBillIDs: [bill.id])
+        let scheduler = NotificationScheduler(center: center)
+
+        do {
+            try await BillDeletion.delete(
+                bill,
+                modelContext: context,
+                notificationScheduler: scheduler,
+                save: { throw PersistenceTestError.saveFailed }
+            )
+            XCTFail("保存失败时应该抛出错误")
+        } catch {
+            XCTAssertEqual(error as? PersistenceTestError, .saveFailed)
+        }
+
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<Bill>()), 1)
+        XCTAssertTrue(center.events.isEmpty)
+        XCTAssertTrue(center.removedDeliveredIDs.isEmpty)
+    }
 }
 
 private enum PersistenceTestError: Error {
@@ -419,4 +523,51 @@ private final class PersistenceNotificationCenter: NotificationCenterClient {
     func removeDelivered(ids: [String]) { removedDeliveredIDs.append(contentsOf: ids) }
     func removeAllPending() { didRemoveAllPending = true }
     func removeAllDelivered() { didRemoveAllDelivered = true }
+}
+
+@MainActor
+private final class OrderedNotificationCenterClient: NotificationCenterClient {
+    var events: [String] = []
+    private(set) var pending: [UNNotificationRequest]
+    private(set) var removedDeliveredIDs: [String] = []
+
+    init(pendingBillIDs: [UUID]) {
+        pending = pendingBillIDs.map { billID in
+            UNNotificationRequest(
+                identifier: "ccm.bill.\(billID.uuidString).day.7",
+                content: UNMutableNotificationContent(),
+                trigger: nil
+            )
+        }
+    }
+
+    func authorizationStatus() async -> UNAuthorizationStatus { .authorized }
+    func requestAuthorization(options: UNAuthorizationOptions) async throws -> Bool { true }
+    func add(_ request: UNNotificationRequest) async throws {
+        events.append("add:\(request.identifier)")
+        pending.removeAll { $0.identifier == request.identifier }
+        pending.append(request)
+    }
+    func pendingRequests() async -> [UNNotificationRequest] {
+        events.append("pendingRequests")
+        return pending
+    }
+    func removePending(ids: [String]) {
+        let billID = ids.first?
+            .split(separator: ".")
+            .dropFirst(2)
+            .first
+            .map(String.init) ?? ""
+        events.append("removePending:\(billID)")
+        pending.removeAll { ids.contains($0.identifier) }
+    }
+    func removeDelivered(ids: [String]) {
+        events.append("removeDelivered")
+        removedDeliveredIDs.append(contentsOf: ids)
+    }
+    func removeAllPending() {
+        events.append("removeAllPending")
+        pending.removeAll()
+    }
+    func removeAllDelivered() { events.append("removeAllDelivered") }
 }

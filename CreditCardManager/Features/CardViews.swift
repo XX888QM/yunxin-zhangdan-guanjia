@@ -35,7 +35,10 @@ struct CardListView: View {
                     List {
                         ForEach(cards) { card in
                             NavigationLink {
-                                CardFormView(card: card)
+                                CardFormView(
+                                    card: card,
+                                    notificationScheduler: notificationScheduler
+                                )
                             } label: {
                                 CardRow(card: card)
                             }
@@ -58,7 +61,7 @@ struct CardListView: View {
             }
             .sheet(isPresented: $showsAddCard) {
                 NavigationStack {
-                    CardFormView()
+                    CardFormView(notificationScheduler: notificationScheduler)
                 }
             }
             .confirmationDialog(
@@ -95,8 +98,15 @@ struct CardListView: View {
         modelContext.delete(card)
         do {
             try modelContext.save()
-            notificationScheduler.cancel(billIDs: billIDs)
             cardToDelete = nil
+            let cancellation = notificationScheduler.cancel(billIDs: billIDs)
+            Task {
+                await cancellation.value
+                _ = await NotificationCoordinator(
+                    modelContext: modelContext,
+                    scheduler: notificationScheduler
+                ).reconcile()
+            }
         } catch {
             modelContext.rollback()
             deletionError = "信用卡未删除，请稍后重试。"
@@ -135,6 +145,7 @@ struct CardFormView: View {
     @Environment(\.modelContext) private var modelContext
 
     private let card: CreditCard?
+    private let notificationScheduler: NotificationScheduler
 
     @State private var draft: CardDraft
     @State private var statementDayText: String
@@ -142,8 +153,12 @@ struct CardFormView: View {
     @State private var validationError: ValidationError?
     @State private var persistenceError: String?
 
-    init(card: CreditCard? = nil) {
+    init(
+        card: CreditCard? = nil,
+        notificationScheduler: NotificationScheduler
+    ) {
         self.card = card
+        self.notificationScheduler = notificationScheduler
         _draft = State(initialValue: CardDraft(
             bankName: card?.bankName ?? "",
             nickname: card?.nickname ?? "",
@@ -265,6 +280,12 @@ struct CardFormView: View {
                 ))
             }
             try modelContext.save()
+            Task {
+                _ = await NotificationCoordinator(
+                    modelContext: modelContext,
+                    scheduler: notificationScheduler
+                ).reconcile()
+            }
             dismiss()
         } catch let error as ValidationError {
             validationError = error

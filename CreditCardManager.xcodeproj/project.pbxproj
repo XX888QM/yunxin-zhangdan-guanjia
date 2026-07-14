@@ -9,6 +9,7 @@
 /* Begin PBXBuildFile section */
 		09A101DACEF2CBC548F34199 /* AppSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = 055D44F0E0E7CED538770970 /* AppSession.swift */; };
 		0B1CCDC24F3C44067E2046FF /* PersistenceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F79A709A0697DE76BA488613 /* PersistenceTests.swift */; };
+		2106E0EC1C721BBC167B5FFD /* NotificationCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1EEC4608E962FC82A1273EEB /* NotificationCoordinator.swift */; };
 		27ACC7559916B12D9E13F691 /* NotificationSchedulerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0312D5B9A2C31A12743D279 /* NotificationSchedulerTests.swift */; };
 		5AC32EBCF97D53C1EAD7FEB9 /* CreditCardManagerUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8F7561330EF8D654A004E386 /* CreditCardManagerUITests.swift */; };
 		5E1EBC0DE6DA6745A886BFBC /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A94C5A0C6D782727E9668A66 /* SettingsView.swift */; };
@@ -51,6 +52,7 @@
 		055D44F0E0E7CED538770970 /* AppSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppSession.swift; sourceTree = "<group>"; };
 		162A983ECB5282B837D2A0DC /* OnboardingView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OnboardingView.swift; sourceTree = "<group>"; };
 		1899B0C2B71B4FE639BC837B /* CreditCardManager.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = CreditCardManager.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		1EEC4608E962FC82A1273EEB /* NotificationCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotificationCoordinator.swift; sourceTree = "<group>"; };
 		1EF7B1A88937A4F25EAF8E31 /* BillRules.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BillRules.swift; sourceTree = "<group>"; };
 		29D92D5D1B5667E8F3E12ABC /* FormDrafts.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FormDrafts.swift; sourceTree = "<group>"; };
 		3CE80566994BDCC041915505 /* AppSessionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppSessionTests.swift; sourceTree = "<group>"; };
@@ -101,6 +103,7 @@
 			isa = PBXGroup;
 			children = (
 				C3114762FC067FFA8BAF080F /* AppLockService.swift */,
+				1EEC4608E962FC82A1273EEB /* NotificationCoordinator.swift */,
 				EB4B2327AAD69E5E98A44B41 /* NotificationScheduler.swift */,
 			);
 			path = Services;
@@ -322,6 +325,7 @@
 				62F2718650427AA63D444129 /* FormDrafts.swift in Sources */,
 				C74112D8E2DFEC4D50AFDC85 /* HomeView.swift in Sources */,
 				9AB763916F7F4B75F1B5189F /* Models.swift in Sources */,
+				2106E0EC1C721BBC167B5FFD /* NotificationCoordinator.swift in Sources */,
 				F611DBA6CCB6261762BDF6A4 /* NotificationScheduler.swift in Sources */,
 				B06DBB4D99B3706E008075BC /* OnboardingView.swift in Sources */,
 				5E1EBC0DE6DA6745A886BFBC /* SettingsView.swift in Sources */,

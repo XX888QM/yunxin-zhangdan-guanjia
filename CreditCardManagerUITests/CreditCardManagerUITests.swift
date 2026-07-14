@@ -98,6 +98,23 @@ final class CreditCardManagerUITests: XCTestCase {
     }
 
     @MainActor
+    func testBillFormShowsChineseDate() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-ui-testing", "-ui-seed-dashboard"]
+        app.launch()
+        completeOnboarding(in: app)
+
+        app.tabBars.buttons["账单"].tap()
+        app.buttons["bill.add"].tap()
+        let dueDate = app.datePickers["bill.form.dueDate"]
+        XCTAssertTrue(dueDate.waitForExistence(timeout: 5))
+        let description = dueDate.debugDescription
+        XCTAssertTrue(description.contains("年"), description)
+        XCTAssertTrue(description.contains("月"), description)
+        XCTAssertTrue(description.contains("日"), description)
+    }
+
+    @MainActor
     func testDashboardShowsOutstandingPaidAndOverdueBills() {
         let app = XCUIApplication()
         app.launchArguments = ["-ui-testing", "-ui-seed-dashboard"]
@@ -160,6 +177,20 @@ final class CreditCardManagerUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["settings.notification.denied"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.buttons["settings.notification.openSystemSettings"].exists)
         XCTAssertFalse(app.buttons["settings.notification.test"].isEnabled)
+    }
+
+    @MainActor
+    func testDeniedNotificationsShowRecoveryOnHomeWithoutBlockingManualFeatures() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-ui-testing", "-ui-notifications-denied"]
+        app.launch()
+        completeOnboarding(in: app)
+
+        XCTAssertTrue(app.staticTexts["home.notification.denied"].waitForExistence(timeout: 5))
+        XCTAssertEqual(app.staticTexts["home.notification.denied"].label, "通知未开启")
+        XCTAssertTrue(app.buttons["home.notification.openSystemSettings"].exists)
+        XCTAssertTrue(app.tabBars.buttons["tab.bills"].isEnabled)
+        XCTAssertTrue(app.tabBars.buttons["tab.cards"].isEnabled)
     }
 
     @MainActor

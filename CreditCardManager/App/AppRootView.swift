@@ -1,6 +1,8 @@
+import SwiftData
 import SwiftUI
 
 struct AppRootView: View {
+    @Environment(\.modelContext) private var modelContext
     @Environment(\.scenePhase) private var scenePhase
     @State private var unlockTask: Task<Void, Never>?
     @State private var unlockRequestID: UUID?
@@ -38,9 +40,17 @@ struct AppRootView: View {
                 lockView
             }
         }
+        .environment(\.locale, Locale(identifier: "zh-Hans-CN"))
         .onChange(of: scenePhase, initial: true) { _, newPhase in
             switch newPhase {
             case .active:
+                Task {
+                    await NotificationLifecycle.reconcileIfActive(
+                        newPhase,
+                        modelContext: modelContext,
+                        scheduler: notificationScheduler
+                    )
+                }
                 if session.hasCompletedOnboarding {
                     startUnlock()
                 }
@@ -97,7 +107,7 @@ struct RootTabView: View {
 
     var body: some View {
         TabView {
-            HomeView()
+            HomeView(notificationScheduler: notificationScheduler)
                 .tabItem {
                     Label("首页", systemImage: "house")
                         .accessibilityIdentifier("tab.home")
