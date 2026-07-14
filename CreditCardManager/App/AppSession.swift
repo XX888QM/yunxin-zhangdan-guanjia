@@ -46,6 +46,11 @@ final class AppSession: ObservableObject {
     }
 
     func sceneDidBecomeInactive() {
+        guard !appLock.isAuthenticating else { return }
+        appLock.lock()
+    }
+
+    func sceneDidEnterBackground() {
         appLock.lock()
     }
 

@@ -44,9 +44,13 @@ struct AppRootView: View {
                 if session.hasCompletedOnboarding {
                     startUnlock()
                 }
-            case .inactive, .background:
+            case .inactive:
+                guard !appLock.isAuthenticating else { break }
                 cancelUnlock()
                 session.sceneDidBecomeInactive()
+            case .background:
+                cancelUnlock()
+                session.sceneDidEnterBackground()
             @unknown default:
                 break
             }

@@ -70,13 +70,45 @@ final class AppSessionTests: XCTestCase {
         let enabled = await session.enableFaceID()
         XCTAssertTrue(enabled)
 
-        session.sceneDidBecomeInactive()
+        session.sceneDidEnterBackground()
 
         XCTAssertFalse(session.canShowProtectedContent)
         let unlocked = await session.unlockIfNeeded()
         XCTAssertTrue(unlocked)
         XCTAssertTrue(session.canShowProtectedContent)
         XCTAssertEqual(authentication.authenticateCallCount, 2)
+    }
+
+    func testAuthenticationPanelInactiveDoesNotInvalidateUnlock() async {
+        let defaults = makeDefaults()
+        defaults.set(true, forKey: AppSession.faceIDEnabledKey)
+        let authentication = ControlledAuthenticationClient()
+        let session = makeSession(defaults: defaults, authentication: authentication)
+        let unlockTask = Task { await session.unlockIfNeeded() }
+        await authentication.waitForCallCount(1)
+
+        session.sceneDidBecomeInactive()
+        authentication.resolveAll(with: true)
+
+        let unlocked = await unlockTask.value
+        XCTAssertTrue(unlocked)
+        XCTAssertTrue(session.canShowProtectedContent)
+    }
+
+    func testAuthenticationPanelInactiveDoesNotInvalidateEnable() async {
+        let defaults = makeDefaults()
+        let authentication = ControlledAuthenticationClient()
+        let session = makeSession(defaults: defaults, authentication: authentication)
+        let enableTask = Task { await session.enableFaceID() }
+        await authentication.waitForCallCount(1)
+
+        session.sceneDidBecomeInactive()
+        authentication.resolveAll(with: true)
+
+        let enabled = await enableTask.value
+        XCTAssertTrue(enabled)
+        XCTAssertTrue(session.faceIDEnabled)
+        XCTAssertTrue(defaults.bool(forKey: AppSession.faceIDEnabledKey))
     }
 
     func testAuthenticationStartedBeforeBackgroundCannotUnlockAfterLock() async {
@@ -87,7 +119,7 @@ final class AppSessionTests: XCTestCase {
         let unlockTask = Task { await session.unlockIfNeeded() }
         await authentication.waitForCallCount(1)
 
-        session.sceneDidBecomeInactive()
+        session.sceneDidEnterBackground()
         authentication.resolveAll(with: true)
 
         let unlocked = await unlockTask.value
@@ -102,7 +134,7 @@ final class AppSessionTests: XCTestCase {
         let enableTask = Task { await session.enableFaceID() }
         await authentication.waitForCallCount(1)
 
-        session.sceneDidBecomeInactive()
+        session.sceneDidEnterBackground()
         authentication.resolveAll(with: true)
 
         let enabled = await enableTask.value
