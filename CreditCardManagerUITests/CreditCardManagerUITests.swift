@@ -18,11 +18,11 @@ final class CreditCardManagerUITests: XCTestCase {
 
         XCTAssertTrue(app.staticTexts["store.failure.title"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts["store.failure.message"].exists)
-        XCTAssertFalse(app.buttons["onboarding.faceID.skip"].exists)
+        XCTAssertFalse(app.buttons["onboarding.start"].exists)
 
         app.buttons["store.failure.retry"].tap()
 
-        XCTAssertTrue(app.buttons["onboarding.faceID.skip"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["onboarding.start"].waitForExistence(timeout: 5))
         XCTAssertFalse(app.staticTexts["store.failure.title"].exists)
     }
 
@@ -139,7 +139,7 @@ final class CreditCardManagerUITests: XCTestCase {
         ]
         app.launch()
 
-        let skipFaceID = app.buttons["onboarding.faceID.skip"]
+        let skipFaceID = app.buttons["onboarding.start"]
         XCTAssertTrue(skipFaceID.waitForExistence(timeout: 5))
         XCTAssertGreaterThanOrEqual(skipFaceID.frame.height, 44)
         skipFaceID.tap()
@@ -252,7 +252,7 @@ final class CreditCardManagerUITests: XCTestCase {
 
     @MainActor
     private func completeOnboarding(in app: XCUIApplication) {
-        let skipFaceID = app.buttons["onboarding.faceID.skip"]
+        let skipFaceID = app.buttons["onboarding.start"]
         XCTAssertTrue(skipFaceID.waitForExistence(timeout: 5))
         skipFaceID.tap()
     }
