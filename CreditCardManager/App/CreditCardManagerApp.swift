@@ -1,0 +1,13 @@
+import SwiftUI
+import SwiftData
+
+enum AppIdentity {
+    static let displayName = "信用卡管家"
+}
+
+@main
+struct CreditCardManagerApp: App {
+    var body: some Scene {
+        WindowGroup { AppRootView() }
+    }
+}

@@ -1,0 +1,552 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		5AC32EBCF97D53C1EAD7FEB9 /* CreditCardManagerUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8F7561330EF8D654A004E386 /* CreditCardManagerUITests.swift */; };
+		6600AA2DCFD04426147ECC8F /* CreditCardManagerApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6F8A255CD57391D9E8391FB8 /* CreditCardManagerApp.swift */; };
+		7BD5EBF01ACD15DC24AB2AA6 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = BBDB66D5000E4526BE17D145 /* PrivacyInfo.xcprivacy */; };
+		B428F215C0AAE74C1363F909 /* SmokeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = EF55667B7051D260C8787003 /* SmokeTests.swift */; };
+		B75FC7A7BA7A4593BB7FAB91 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = B63DDDF3FDAD22D056134859 /* Assets.xcassets */; };
+		C326D1E71C22CB7C7536B045 /* AppRootView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F844B9216DEDB3440247CAE6 /* AppRootView.swift */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		74430214E9C66A3B84FC694E /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = C83DD1B24A658E11C0050444 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 4A52EE2705D2A409275DA899;
+			remoteInfo = CreditCardManager;
+		};
+		764D597AAE8B8970E0179DF5 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = C83DD1B24A658E11C0050444 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 4A52EE2705D2A409275DA899;
+			remoteInfo = CreditCardManager;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXFileReference section */
+		1899B0C2B71B4FE639BC837B /* CreditCardManager.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = CreditCardManager.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		4AD5626E4A47808E9B5A15C4 /* CreditCardManagerTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = CreditCardManagerTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		6F8A255CD57391D9E8391FB8 /* CreditCardManagerApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CreditCardManagerApp.swift; sourceTree = "<group>"; };
+		8F7561330EF8D654A004E386 /* CreditCardManagerUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CreditCardManagerUITests.swift; sourceTree = "<group>"; };
+		B63DDDF3FDAD22D056134859 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		BBDB66D5000E4526BE17D145 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
+		CAF4E34E5843404774F69277 /* CreditCardManagerUITests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = CreditCardManagerUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		EF55667B7051D260C8787003 /* SmokeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SmokeTests.swift; sourceTree = "<group>"; };
+		F844B9216DEDB3440247CAE6 /* AppRootView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppRootView.swift; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXGroup section */
+		456E00E1D3FA2D219859B40E = {
+			isa = PBXGroup;
+			children = (
+				B72579020CA1EF097CFC57CC /* CreditCardManager */,
+				B5BB30CB025581FE0F8BA0EC /* CreditCardManagerTests */,
+				A2847FF559F1B68BAE23E5FC /* CreditCardManagerUITests */,
+				6FF054EEAEDD4758451FD065 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		54A7572D9AE8A795B1AEF53D /* App */ = {
+			isa = PBXGroup;
+			children = (
+				F844B9216DEDB3440247CAE6 /* AppRootView.swift */,
+				6F8A255CD57391D9E8391FB8 /* CreditCardManagerApp.swift */,
+			);
+			path = App;
+			sourceTree = "<group>";
+		};
+		673A7A88BFAC665F93779FFD /* Resources */ = {
+			isa = PBXGroup;
+			children = (
+				B63DDDF3FDAD22D056134859 /* Assets.xcassets */,
+				BBDB66D5000E4526BE17D145 /* PrivacyInfo.xcprivacy */,
+			);
+			path = Resources;
+			sourceTree = "<group>";
+		};
+		6FF054EEAEDD4758451FD065 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				1899B0C2B71B4FE639BC837B /* CreditCardManager.app */,
+				4AD5626E4A47808E9B5A15C4 /* CreditCardManagerTests.xctest */,
+				CAF4E34E5843404774F69277 /* CreditCardManagerUITests.xctest */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		A2847FF559F1B68BAE23E5FC /* CreditCardManagerUITests */ = {
+			isa = PBXGroup;
+			children = (
+				8F7561330EF8D654A004E386 /* CreditCardManagerUITests.swift */,
+			);
+			path = CreditCardManagerUITests;
+			sourceTree = "<group>";
+		};
+		B5BB30CB025581FE0F8BA0EC /* CreditCardManagerTests */ = {
+			isa = PBXGroup;
+			children = (
+				EF55667B7051D260C8787003 /* SmokeTests.swift */,
+			);
+			path = CreditCardManagerTests;
+			sourceTree = "<group>";
+		};
+		B72579020CA1EF097CFC57CC /* CreditCardManager */ = {
+			isa = PBXGroup;
+			children = (
+				54A7572D9AE8A795B1AEF53D /* App */,
+				673A7A88BFAC665F93779FFD /* Resources */,
+			);
+			path = CreditCardManager;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		3F1CCA421C9DAC6CD43EBD3E /* CreditCardManagerUITests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 79AE10A45D47816FDF1261D5 /* Build configuration list for PBXNativeTarget "CreditCardManagerUITests" */;
+			buildPhases = (
+				2A56FEA7EF01EC0A48961233 /* Sources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				2FAB0A31F1ABC6ADA3FB8150 /* PBXTargetDependency */,
+			);
+			name = CreditCardManagerUITests;
+			packageProductDependencies = (
+			);
+			productName = CreditCardManagerUITests;
+			productReference = CAF4E34E5843404774F69277 /* CreditCardManagerUITests.xctest */;
+			productType = "com.apple.product-type.bundle.ui-testing";
+		};
+		4A52EE2705D2A409275DA899 /* CreditCardManager */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = ED266BA19A8C2108CA182534 /* Build configuration list for PBXNativeTarget "CreditCardManager" */;
+			buildPhases = (
+				7537C1FA1BB89662FDBFF9FE /* Sources */,
+				B42DD27AC7E0FE103BC3FE08 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = CreditCardManager;
+			packageProductDependencies = (
+			);
+			productName = CreditCardManager;
+			productReference = 1899B0C2B71B4FE639BC837B /* CreditCardManager.app */;
+			productType = "com.apple.product-type.application";
+		};
+		EDEFEA56AB5EFF64B2C53FB9 /* CreditCardManagerTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = F4721D1C5BA464D244E8AFE9 /* Build configuration list for PBXNativeTarget "CreditCardManagerTests" */;
+			buildPhases = (
+				BCE074B4E19F4ABEF3C0D447 /* Sources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				DCF017420D08CEF8390C042A /* PBXTargetDependency */,
+			);
+			name = CreditCardManagerTests;
+			packageProductDependencies = (
+			);
+			productName = CreditCardManagerTests;
+			productReference = 4AD5626E4A47808E9B5A15C4 /* CreditCardManagerTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		C83DD1B24A658E11C0050444 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 1430;
+				TargetAttributes = {
+					3F1CCA421C9DAC6CD43EBD3E = {
+						DevelopmentTeam = GQ88TJ8DVY;
+						ProvisioningStyle = Automatic;
+						TestTargetID = 4A52EE2705D2A409275DA899;
+					};
+					4A52EE2705D2A409275DA899 = {
+						DevelopmentTeam = GQ88TJ8DVY;
+						ProvisioningStyle = Automatic;
+					};
+					EDEFEA56AB5EFF64B2C53FB9 = {
+						DevelopmentTeam = GQ88TJ8DVY;
+						ProvisioningStyle = Automatic;
+					};
+				};
+			};
+			buildConfigurationList = C3DCEAB6AC541CC452788157 /* Build configuration list for PBXProject "CreditCardManager" */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				Base,
+				en,
+			);
+			mainGroup = 456E00E1D3FA2D219859B40E;
+			minimizedProjectReferenceProxies = 1;
+			preferredProjectObjectVersion = 77;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				4A52EE2705D2A409275DA899 /* CreditCardManager */,
+				EDEFEA56AB5EFF64B2C53FB9 /* CreditCardManagerTests */,
+				3F1CCA421C9DAC6CD43EBD3E /* CreditCardManagerUITests */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		B42DD27AC7E0FE103BC3FE08 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				B75FC7A7BA7A4593BB7FAB91 /* Assets.xcassets in Resources */,
+				7BD5EBF01ACD15DC24AB2AA6 /* PrivacyInfo.xcprivacy in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		2A56FEA7EF01EC0A48961233 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				5AC32EBCF97D53C1EAD7FEB9 /* CreditCardManagerUITests.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		7537C1FA1BB89662FDBFF9FE /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				C326D1E71C22CB7C7536B045 /* AppRootView.swift in Sources */,
+				6600AA2DCFD04426147ECC8F /* CreditCardManagerApp.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		BCE074B4E19F4ABEF3C0D447 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				B428F215C0AAE74C1363F909 /* SmokeTests.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		2FAB0A31F1ABC6ADA3FB8150 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 4A52EE2705D2A409275DA899 /* CreditCardManager */;
+			targetProxy = 764D597AAE8B8970E0179DF5 /* PBXContainerItemProxy */;
+		};
+		DCF017420D08CEF8390C042A /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 4A52EE2705D2A409275DA899 /* CreditCardManager */;
+			targetProxy = 74430214E9C66A3B84FC694E /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		0D25AF3328DEB8883294B1BF /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.yunxin.CreditCardManagerTests;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/信用卡管家.app/信用卡管家";
+			};
+			name = Release;
+		};
+		4F865D78DFFE03042DD2B851 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.yunxin.CreditCardManagerUITests;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_TARGET_NAME = CreditCardManager;
+			};
+			name = Release;
+		};
+		52F9371135F5C7663E631DFA /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = "";
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_CFBundleDisplayName = "信用卡管家";
+				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
+				INFOPLIST_KEY_NSFaceIDUsageDescription = "用于保护您在本机保存的信用卡账单信息";
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = UIInterfaceOrientationPortrait;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.yunxin.creditcardmanager;
+				PRODUCT_MODULE_NAME = CreditCardManager;
+				PRODUCT_NAME = "信用卡管家";
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Debug;
+		};
+		936AEDC537C81113FAA7F0D9 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.yunxin.CreditCardManagerUITests;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_TARGET_NAME = CreditCardManager;
+			};
+			name = Debug;
+		};
+		DD18623685AF854E9C40BCAB /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				CODE_SIGN_STYLE = Automatic;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 1;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				DEVELOPMENT_TEAM = GQ88TJ8DVY;
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MARKETING_VERSION = 1.0.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 6.0;
+			};
+			name = Release;
+		};
+		DF5FBA0A79475CCA47807928 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				CODE_SIGN_STYLE = Automatic;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 1;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				DEVELOPMENT_TEAM = GQ88TJ8DVY;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"DEBUG=1",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MARKETING_VERSION = 1.0.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 6.0;
+			};
+			name = Debug;
+		};
+		E2CDC3C9E65F96175959F151 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = "";
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_CFBundleDisplayName = "信用卡管家";
+				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
+				INFOPLIST_KEY_NSFaceIDUsageDescription = "用于保护您在本机保存的信用卡账单信息";
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = UIInterfaceOrientationPortrait;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.yunxin.creditcardmanager;
+				PRODUCT_MODULE_NAME = CreditCardManager;
+				PRODUCT_NAME = "信用卡管家";
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Release;
+		};
+		F05E501C4B2015DC3AA02AC1 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.yunxin.CreditCardManagerTests;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/信用卡管家.app/信用卡管家";
+			};
+			name = Debug;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		79AE10A45D47816FDF1261D5 /* Build configuration list for PBXNativeTarget "CreditCardManagerUITests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				936AEDC537C81113FAA7F0D9 /* Debug */,
+				4F865D78DFFE03042DD2B851 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		C3DCEAB6AC541CC452788157 /* Build configuration list for PBXProject "CreditCardManager" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				DF5FBA0A79475CCA47807928 /* Debug */,
+				DD18623685AF854E9C40BCAB /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		ED266BA19A8C2108CA182534 /* Build configuration list for PBXNativeTarget "CreditCardManager" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				52F9371135F5C7663E631DFA /* Debug */,
+				E2CDC3C9E65F96175959F151 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		F4721D1C5BA464D244E8AFE9 /* Build configuration list for PBXNativeTarget "CreditCardManagerTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				F05E501C4B2015DC3AA02AC1 /* Debug */,
+				0D25AF3328DEB8883294B1BF /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = C83DD1B24A658E11C0050444 /* Project object */;
+}
