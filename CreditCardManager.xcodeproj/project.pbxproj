@@ -7,7 +7,9 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		0B1CCDC24F3C44067E2046FF /* PersistenceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F79A709A0697DE76BA488613 /* PersistenceTests.swift */; };
 		5AC32EBCF97D53C1EAD7FEB9 /* CreditCardManagerUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8F7561330EF8D654A004E386 /* CreditCardManagerUITests.swift */; };
+		62F2718650427AA63D444129 /* FormDrafts.swift in Sources */ = {isa = PBXBuildFile; fileRef = 29D92D5D1B5667E8F3E12ABC /* FormDrafts.swift */; };
 		6600AA2DCFD04426147ECC8F /* CreditCardManagerApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6F8A255CD57391D9E8391FB8 /* CreditCardManagerApp.swift */; };
 		7BD5EBF01ACD15DC24AB2AA6 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = BBDB66D5000E4526BE17D145 /* PrivacyInfo.xcprivacy */; };
 		9AB763916F7F4B75F1B5189F /* Models.swift in Sources */ = {isa = PBXBuildFile; fileRef = DD57587526496879A0F0AC38 /* Models.swift */; };
@@ -38,6 +40,7 @@
 /* Begin PBXFileReference section */
 		1899B0C2B71B4FE639BC837B /* CreditCardManager.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = CreditCardManager.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		1EF7B1A88937A4F25EAF8E31 /* BillRules.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BillRules.swift; sourceTree = "<group>"; };
+		29D92D5D1B5667E8F3E12ABC /* FormDrafts.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FormDrafts.swift; sourceTree = "<group>"; };
 		4AD5626E4A47808E9B5A15C4 /* CreditCardManagerTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = CreditCardManagerTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		6F8A255CD57391D9E8391FB8 /* CreditCardManagerApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CreditCardManagerApp.swift; sourceTree = "<group>"; };
 		8F7561330EF8D654A004E386 /* CreditCardManagerUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CreditCardManagerUITests.swift; sourceTree = "<group>"; };
@@ -47,6 +50,7 @@
 		D50251C7F342A815B4F1CFDB /* BillRulesTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BillRulesTests.swift; sourceTree = "<group>"; };
 		DD57587526496879A0F0AC38 /* Models.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Models.swift; sourceTree = "<group>"; };
 		EF55667B7051D260C8787003 /* SmokeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SmokeTests.swift; sourceTree = "<group>"; };
+		F79A709A0697DE76BA488613 /* PersistenceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PersistenceTests.swift; sourceTree = "<group>"; };
 		F844B9216DEDB3440247CAE6 /* AppRootView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppRootView.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -109,6 +113,7 @@
 			isa = PBXGroup;
 			children = (
 				D50251C7F342A815B4F1CFDB /* BillRulesTests.swift */,
+				F79A709A0697DE76BA488613 /* PersistenceTests.swift */,
 				EF55667B7051D260C8787003 /* SmokeTests.swift */,
 			);
 			path = CreditCardManagerTests;
@@ -129,6 +134,7 @@
 			isa = PBXGroup;
 			children = (
 				1EF7B1A88937A4F25EAF8E31 /* BillRules.swift */,
+				29D92D5D1B5667E8F3E12ABC /* FormDrafts.swift */,
 			);
 			path = Domain;
 			sourceTree = "<group>";
@@ -263,6 +269,7 @@
 				C326D1E71C22CB7C7536B045 /* AppRootView.swift in Sources */,
 				9AC013E674811E77E5E657B3 /* BillRules.swift in Sources */,
 				6600AA2DCFD04426147ECC8F /* CreditCardManagerApp.swift in Sources */,
+				62F2718650427AA63D444129 /* FormDrafts.swift in Sources */,
 				9AB763916F7F4B75F1B5189F /* Models.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -272,6 +279,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				BA238B328C321FFC06808F39 /* BillRulesTests.swift in Sources */,
+				0B1CCDC24F3C44067E2046FF /* PersistenceTests.swift in Sources */,
 				B428F215C0AAE74C1363F909 /* SmokeTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
