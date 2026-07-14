@@ -27,7 +27,7 @@ final class PersistenceTests: XCTestCase {
     }
 
     func testCardDraftRejectsLastFourUnlessItIsFourDigits() {
-        for lastFour in ["123", "12345", "12A4", "²³⁴⁵", "〇一二三"] {
+        for lastFour in ["123", "12345", "12A4", "²³⁴⁵", "〇一二三", "1️⃣2️⃣3️⃣4️⃣", "1̸234"] {
             let draft = CardDraft(
                 bankName: "云鑫银行",
                 nickname: "日常卡",
