@@ -27,7 +27,7 @@ final class PersistenceTests: XCTestCase {
     }
 
     func testCardDraftRejectsLastFourUnlessItIsFourDigits() {
-        for lastFour in ["123", "12345", "12A4"] {
+        for lastFour in ["123", "12345", "12A4", "²³⁴⁵", "〇一二三"] {
             let draft = CardDraft(
                 bankName: "云鑫银行",
                 nickname: "日常卡",
@@ -124,6 +124,36 @@ final class PersistenceTests: XCTestCase {
         }
     }
 
+    func testBillDraftRejectsNegativePaidAmount() {
+        let draft = BillDraft(
+            amountText: "100",
+            paidAmountText: "-0.01",
+            dueDate: Date(),
+            billingMonth: Date(),
+            note: ""
+        )
+
+        XCTAssertThrowsError(try draft.validated(card: sampleCard)) { error in
+            XCTAssertEqual(error as? ValidationError, .negativeAmount)
+        }
+    }
+
+    func testCardDraftRejectsIncompleteCreditLimit() {
+        let draft = CardDraft(
+            bankName: "云鑫银行",
+            nickname: "日常卡",
+            lastFour: "1234",
+            creditLimitText: "100abc",
+            statementDay: 20,
+            dueDay: 8,
+            colorName: "blue"
+        )
+
+        XCTAssertThrowsError(try draft.validated()) { error in
+            XCTAssertEqual(error as? ValidationError, .invalidAmount)
+        }
+    }
+
     func testValidatedDraftsNormalizeBillingMonthAndEmptyOptionalFields() throws {
         let calendar = Calendar.current
         let billingMonth = calendar.date(
@@ -150,7 +180,10 @@ final class PersistenceTests: XCTestCase {
         XCTAssertEqual(cardValues.nickname, "日常卡")
         XCTAssertNil(cardValues.lastFour)
         XCTAssertNil(cardValues.creditLimit)
-        XCTAssertEqual(calendar.component(.day, from: billValues.billingMonth), 1)
+        XCTAssertEqual(
+            billValues.billingMonth,
+            calendar.date(from: DateComponents(year: 2026, month: 7, day: 1))
+        )
         XCTAssertEqual(billValues.amount, Decimal(string: "100.50")!)
         XCTAssertEqual(billValues.paidAmount, 0)
         XCTAssertEqual(

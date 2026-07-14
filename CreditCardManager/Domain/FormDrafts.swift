@@ -32,7 +32,7 @@ struct CardDraft {
         guard !bankName.isEmpty else { throw ValidationError.emptyBankName }
 
         let lastFour = lastFour.trimmed
-        guard lastFour.isEmpty || (lastFour.count == 4 && lastFour.allSatisfy(\.isNumber)) else {
+        guard lastFour.isEmpty || (lastFour.count == 4 && lastFour.allSatisfy { ("0"..."9").contains($0) }) else {
             throw ValidationError.invalidLastFour
         }
         guard (1...31).contains(statementDay) else { throw ValidationError.invalidStatementDay }
