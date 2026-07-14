@@ -90,6 +90,26 @@ final class NotificationSchedulerTests: XCTestCase {
         XCTAssertEqual(snapshot.remainingAmount, 60)
     }
 
+    func testSnapshotFallsBackFromEmptyNicknameToBankThenGenericName() {
+        let card = CreditCard(
+            bankName: "云鑫银行",
+            nickname: "   ",
+            statementDay: 20,
+            dueDay: 8
+        )
+        let bill = Bill(
+            billingMonth: date(2026, 7, 1, 0),
+            amount: 100,
+            dueDate: date(2026, 7, 20, 0),
+            card: card
+        )
+
+        XCTAssertEqual(BillReminderSnapshot(bill: bill).cardName, "云鑫银行")
+
+        card.bankName = "\n"
+        XCTAssertEqual(BillReminderSnapshot(bill: bill).cardName, "信用卡")
+    }
+
     func testRequestPermissionUsesOnlyAlertAndSound() async throws {
         let center = FakeNotificationCenterClient()
         let scheduler = NotificationScheduler(center: center)
@@ -176,6 +196,56 @@ final class NotificationSchedulerTests: XCTestCase {
         XCTAssertTrue(center.removedPendingIDs.contains(
             "ccm.bill.\(billID.uuidString).day.0"
         ))
+    }
+
+    func testConcurrentReconcileFinishesWithLatestSnapshots() async {
+        let center = DelayedAddNotificationCenterClient()
+        let scheduler = NotificationScheduler(
+            center: center,
+            calendar: calendar,
+            now: { self.date(2026, 7, 1, 0) }
+        )
+        let billID = UUID(uuidString: "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE")!
+        let oldSnapshot = BillReminderSnapshot(
+            billID: billID,
+            cardName: "旧账单",
+            dueDate: date(2026, 7, 20, 9),
+            remainingAmount: 100
+        )
+
+        let oldReconcile = Task { await scheduler.reconcile([oldSnapshot]) }
+        await center.waitUntilFirstAddStarts()
+        let latestReconcile = Task { await scheduler.reconcile([]) }
+        for _ in 0..<10 { await Task.yield() }
+        center.resumeFirstAdd()
+
+        _ = await oldReconcile.value
+        _ = await latestReconcile.value
+        XCTAssertTrue(center.pending.isEmpty)
+    }
+
+    func testCancelRemovesRequestThatFinishesAddingLate() async {
+        let center = DelayedAddNotificationCenterClient()
+        let scheduler = NotificationScheduler(
+            center: center,
+            calendar: calendar,
+            now: { self.date(2026, 7, 1, 0) }
+        )
+        let billID = UUID(uuidString: "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE")!
+        let reconcile = Task { await scheduler.reconcile([BillReminderSnapshot(
+            billID: billID,
+            cardName: "已删除账单",
+            dueDate: date(2026, 7, 20, 9),
+            remainingAmount: 100
+        )]) }
+
+        await center.waitUntilFirstAddStarts()
+        scheduler.cancel(billIDs: [billID])
+        center.resumeFirstAdd()
+        _ = await reconcile.value
+        for _ in 0..<10 { await Task.yield() }
+
+        XCTAssertTrue(center.pending.isEmpty)
     }
 
     func testCancelBillRemovesPendingAndDeliveredIdentifiers() {
@@ -282,5 +352,48 @@ private final class FakeNotificationCenterClient: NotificationCenterClient {
 
     func removeAllDelivered() {
         didRemoveAllDelivered = true
+    }
+}
+
+@MainActor
+private final class DelayedAddNotificationCenterClient: NotificationCenterClient {
+    private var firstAddStarted = false
+    private var addStartWaiter: CheckedContinuation<Void, Never>?
+    private var firstAddWaiter: CheckedContinuation<Void, Never>?
+    var pending: [UNNotificationRequest] = []
+
+    func authorizationStatus() async -> UNAuthorizationStatus { .authorized }
+
+    func requestAuthorization(options: UNAuthorizationOptions) async throws -> Bool { true }
+
+    func add(_ request: UNNotificationRequest) async throws {
+        if !firstAddStarted {
+            firstAddStarted = true
+            addStartWaiter?.resume()
+            addStartWaiter = nil
+            await withCheckedContinuation { firstAddWaiter = $0 }
+        }
+        pending.removeAll { $0.identifier == request.identifier }
+        pending.append(request)
+    }
+
+    func pendingRequests() async -> [UNNotificationRequest] { pending }
+
+    func removePending(ids: [String]) {
+        pending.removeAll { ids.contains($0.identifier) }
+    }
+
+    func removeDelivered(ids: [String]) {}
+    func removeAllPending() { pending.removeAll() }
+    func removeAllDelivered() {}
+
+    func waitUntilFirstAddStarts() async {
+        guard !firstAddStarted else { return }
+        await withCheckedContinuation { addStartWaiter = $0 }
+    }
+
+    func resumeFirstAdd() {
+        firstAddWaiter?.resume()
+        firstAddWaiter = nil
     }
 }

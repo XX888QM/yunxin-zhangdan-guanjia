@@ -199,7 +199,11 @@ struct BillFormView: View {
         self.bill = bill
         self.notificationScheduler = notificationScheduler
         _selectedCardID = State(initialValue: bill?.card?.id)
-        _billingMonth = State(initialValue: bill?.billingMonth ?? Date())
+        let sourceMonth = bill?.billingMonth ?? Date()
+        let calendar = Calendar.current
+        _billingMonth = State(initialValue: calendar.date(
+            from: calendar.dateComponents([.year, .month], from: sourceMonth)
+        )!)
         _amountText = State(initialValue: bill.map { String(describing: $0.amount) } ?? "")
         _paidAmountText = State(initialValue: bill.map { String(describing: $0.paidAmount) } ?? "")
         _dueDate = State(initialValue: bill?.dueDate ?? Date())
@@ -218,11 +222,20 @@ struct BillFormView: View {
                 }
                 .accessibilityIdentifier("bill.form.card")
 
-                DatePicker(
-                    "账单月份",
-                    selection: $billingMonth,
-                    displayedComponents: .date
-                )
+                Picker("账单年份", selection: billingYear) {
+                    ForEach(billingYears, id: \.self) { year in
+                        Text(verbatim: "\(year) 年").tag(year)
+                    }
+                }
+                .pickerStyle(.menu)
+                .accessibilityIdentifier("bill.form.billingYear")
+
+                Picker("账单月份", selection: billingMonthNumber) {
+                    ForEach(1...12, id: \.self) { month in
+                        Text("\(month) 月").tag(month)
+                    }
+                }
+                .pickerStyle(.menu)
                 .accessibilityIdentifier("bill.form.billingMonth")
 
                 TextField("账单金额", text: $amountText)
@@ -248,12 +261,21 @@ struct BillFormView: View {
                         .accessibilityIdentifier("bill.form.error")
                 }
             }
+
+            if isSaving {
+                Section {
+                    ProgressView("正在同步还款提醒…")
+                        .accessibilityIdentifier("bill.form.saving")
+                }
+            }
         }
         .navigationTitle(bill == nil ? "添加账单" : "编辑账单")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .cancellationAction) {
                 Button("取消") { dismiss() }
+                    .disabled(isSaving)
+                    .accessibilityIdentifier("bill.form.cancel")
             }
             ToolbarItem(placement: .confirmationAction) {
                 Button("保存") { save() }
@@ -272,6 +294,8 @@ struct BillFormView: View {
         .onChange(of: billingMonth) { _, _ in
             if bill == nil { updateDefaultDueDate() }
         }
+        .interactiveDismissDisabled(isSaving)
+        .navigationBarBackButtonHidden(isSaving)
         .alert(
             "提醒未生效",
             isPresented: Binding(
@@ -295,6 +319,37 @@ struct BillFormView: View {
             dueDay: card.dueDay,
             calendar: .current
         )
+    }
+
+    private var billingYears: [Int] {
+        let calendar = Calendar.current
+        let current = calendar.component(.year, from: Date())
+        let selected = calendar.component(.year, from: billingMonth)
+        return Array((min(current, selected) - 10)...(max(current, selected) + 1))
+    }
+
+    private var billingYear: Binding<Int> {
+        Binding(
+            get: { Calendar.current.component(.year, from: billingMonth) },
+            set: { setBillingMonth(year: $0) }
+        )
+    }
+
+    private var billingMonthNumber: Binding<Int> {
+        Binding(
+            get: { Calendar.current.component(.month, from: billingMonth) },
+            set: { setBillingMonth(month: $0) }
+        )
+    }
+
+    private func setBillingMonth(year: Int? = nil, month: Int? = nil) {
+        let calendar = Calendar.current
+        let components = calendar.dateComponents([.year, .month], from: billingMonth)
+        billingMonth = calendar.date(from: DateComponents(
+            year: year ?? components.year,
+            month: month ?? components.month,
+            day: 1
+        ))!
     }
 
     private func save() {
@@ -381,12 +436,20 @@ struct RepaymentSheet: View {
                         .accessibilityIdentifier("bill.repayment.error")
                 }
             }
+            if isSaving {
+                Section {
+                    ProgressView("正在同步还款提醒…")
+                        .accessibilityIdentifier("bill.repayment.saving")
+                }
+            }
         }
         .navigationTitle("记录还款")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .cancellationAction) {
                 Button("取消") { dismiss() }
+                    .disabled(isSaving)
+                    .accessibilityIdentifier("bill.repayment.cancel")
             }
             ToolbarItem(placement: .confirmationAction) {
                 Button("保存") { save() }
@@ -405,6 +468,7 @@ struct RepaymentSheet: View {
         } message: {
             Text(notificationWarning ?? "")
         }
+        .interactiveDismissDisabled(isSaving)
     }
 
     private var remaining: Decimal {

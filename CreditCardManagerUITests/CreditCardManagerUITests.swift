@@ -57,11 +57,15 @@ final class CreditCardManagerUITests: XCTestCase {
         app.buttons["账单"].tap()
         XCTAssertTrue(app.staticTexts["bill.empty"].waitForExistence(timeout: 5))
         app.buttons["bill.add"].tap()
+        XCTAssertTrue(app.buttons["bill.form.billingYear"].waitForExistence(timeout: 2))
+        XCTAssertTrue(app.buttons["bill.form.billingMonth"].exists)
+        XCTAssertTrue(app.buttons["bill.form.cancel"].isEnabled)
         type("1000", into: app.textFields["bill.form.amount"])
         app.buttons["bill.form.save"].tap()
 
         XCTAssertTrue(app.descendants(matching: .any)["bill.row"].waitForExistence(timeout: 5))
         app.buttons["bill.repayment.open"].tap()
+        XCTAssertTrue(app.buttons["bill.repayment.cancel"].isEnabled)
         type("400", into: app.textFields["bill.repayment.amount"])
         app.buttons["bill.repayment.save"].tap()
 

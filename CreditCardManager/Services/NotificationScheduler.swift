@@ -28,7 +28,12 @@ struct BillReminderSnapshot: Sendable {
 
     init(bill: Bill) {
         billID = bill.id
-        cardName = bill.card?.nickname ?? "信用卡"
+        cardName = [bill.card?.nickname, bill.card?.bankName]
+            .compactMap { value -> String? in
+                let value = value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                return value.isEmpty ? nil : value
+            }
+            .first ?? "信用卡"
         dueDate = bill.dueDate
         remainingAmount = BillRules.remaining(amount: bill.amount, paid: bill.paidAmount)
     }
@@ -104,6 +109,7 @@ final class NotificationScheduler {
     private let center: any NotificationCenterClient
     private let calendar: Calendar
     private let now: () -> Date
+    private var reconcileTail: Task<[Error], Never>?
 
     init(
         center: any NotificationCenterClient = SystemNotificationCenterClient(),
@@ -157,6 +163,16 @@ final class NotificationScheduler {
     }
 
     func reconcile(_ snapshots: [BillReminderSnapshot]) async -> [Error] {
+        let predecessor = reconcileTail
+        let operation = Task { @MainActor [self] in
+            _ = await predecessor?.value
+            return await performReconcile(snapshots)
+        }
+        reconcileTail = operation
+        return await operation.value
+    }
+
+    private func performReconcile(_ snapshots: [BillReminderSnapshot]) async -> [Error] {
         // ponytail: iOS 的待发通知队列有限；首版保留最近 60 条，真实用户需要更多时再做分批补排策略。
         let selectedPlans = snapshots
             .flatMap(plans(for:))
@@ -186,11 +202,29 @@ final class NotificationScheduler {
         }
         center.removePending(ids: ids)
         center.removeDelivered(ids: ids)
+
+        let predecessor = reconcileTail
+        let cleanup = Task { @MainActor [center] in
+            _ = await predecessor?.value
+            center.removePending(ids: ids)
+            center.removeDelivered(ids: ids)
+            return [Error]()
+        }
+        reconcileTail = cleanup
     }
 
     func cancelAll() {
         center.removeAllPending()
         center.removeAllDelivered()
+
+        let predecessor = reconcileTail
+        let cleanup = Task { @MainActor [center] in
+            _ = await predecessor?.value
+            center.removeAllPending()
+            center.removeAllDelivered()
+            return [Error]()
+        }
+        reconcileTail = cleanup
     }
 
     func scheduleTestNotification() async throws {
