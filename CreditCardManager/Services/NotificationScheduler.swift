@@ -109,7 +109,7 @@ final class NotificationScheduler {
     private let center: any NotificationCenterClient
     private let calendar: Calendar
     private let now: () -> Date
-    private var reconcileTail: Task<[Error], Never>?
+    private var operationTail: Task<Void, Never>?
 
     init(
         center: any NotificationCenterClient = SystemNotificationCenterClient(),
@@ -163,13 +163,9 @@ final class NotificationScheduler {
     }
 
     func reconcile(_ snapshots: [BillReminderSnapshot]) async -> [Error] {
-        let predecessor = reconcileTail
-        let operation = Task { @MainActor [self] in
-            _ = await predecessor?.value
-            return await performReconcile(snapshots)
-        }
-        reconcileTail = operation
-        return await operation.value
+        await enqueueMutation { [self] in
+            await performReconcile(snapshots)
+        }.value
     }
 
     private func performReconcile(_ snapshots: [BillReminderSnapshot]) async -> [Error] {
@@ -196,35 +192,23 @@ final class NotificationScheduler {
         return errors
     }
 
-    func cancel(billIDs: [UUID]) {
+    @discardableResult
+    func cancel(billIDs: [UUID]) -> Task<Void, Never> {
         let ids = billIDs.flatMap { billID in
             Self.reminderOffsets.map { Self.identifier(for: billID, offset: $0) }
         }
-        center.removePending(ids: ids)
-        center.removeDelivered(ids: ids)
-
-        let predecessor = reconcileTail
-        let cleanup = Task { @MainActor [center] in
-            _ = await predecessor?.value
+        return enqueueMutation { [center] in
             center.removePending(ids: ids)
             center.removeDelivered(ids: ids)
-            return [Error]()
         }
-        reconcileTail = cleanup
     }
 
-    func cancelAll() {
-        center.removeAllPending()
-        center.removeAllDelivered()
-
-        let predecessor = reconcileTail
-        let cleanup = Task { @MainActor [center] in
-            _ = await predecessor?.value
+    @discardableResult
+    func cancelAll() -> Task<Void, Never> {
+        enqueueMutation { [center] in
             center.removeAllPending()
             center.removeAllDelivered()
-            return [Error]()
         }
-        reconcileTail = cleanup
     }
 
     func scheduleTestNotification() async throws {
@@ -232,11 +216,34 @@ final class NotificationScheduler {
         content.title = "还款提醒测试"
         content.body = "本地还款提醒可正常显示"
         content.sound = .default
-        try await center.add(UNNotificationRequest(
+        let request = UNNotificationRequest(
             identifier: "ccm.test",
             content: content,
             trigger: UNTimeIntervalNotificationTrigger(timeInterval: 5, repeats: false)
-        ))
+        )
+        let result = await enqueueMutation { [center] in
+            do {
+                try await center.add(request)
+                return Result<Void, Error>.success(())
+            } catch {
+                return .failure(error)
+            }
+        }.value
+        try result.get()
+    }
+
+    private func enqueueMutation<Output: Sendable>(
+        _ mutation: @escaping @MainActor @Sendable () async -> Output
+    ) -> Task<Output, Never> {
+        let predecessor = operationTail
+        let operation = Task { @MainActor in
+            _ = await predecessor?.value
+            return await mutation()
+        }
+        operationTail = Task { @MainActor in
+            _ = await operation.value
+        }
+        return operation
     }
 
     private func request(for plan: ReminderPlan) -> UNNotificationRequest {

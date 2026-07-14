@@ -240,20 +240,61 @@ final class NotificationSchedulerTests: XCTestCase {
         )]) }
 
         await center.waitUntilFirstAddStarts()
-        scheduler.cancel(billIDs: [billID])
+        let cancellation = scheduler.cancel(billIDs: [billID])
         center.resumeFirstAdd()
         _ = await reconcile.value
-        for _ in 0..<10 { await Task.yield() }
+        await cancellation.value
 
         XCTAssertTrue(center.pending.isEmpty)
     }
 
-    func testCancelBillRemovesPendingAndDeliveredIdentifiers() {
+    func testCancelAllRemovesTestNotificationThatFinishesAddingLate() async {
+        let center = DelayedAddNotificationCenterClient()
+        let scheduler = NotificationScheduler(center: center)
+
+        let schedule = Task { try? await scheduler.scheduleTestNotification() }
+        await center.waitUntilFirstAddStarts()
+        let cancellation = scheduler.cancelAll()
+        center.resumeFirstAdd()
+        _ = await schedule.value
+        await cancellation.value
+
+        XCTAssertTrue(center.pending.isEmpty)
+    }
+
+    func testTestNotificationScheduledAfterQueuedCancelAllIsRetained() async {
+        let center = DelayedAddNotificationCenterClient()
+        let scheduler = NotificationScheduler(
+            center: center,
+            calendar: calendar,
+            now: { self.date(2026, 7, 1, 0) }
+        )
+        let billID = UUID(uuidString: "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE")!
+        let reconcile = Task { await scheduler.reconcile([BillReminderSnapshot(
+            billID: billID,
+            cardName: "旧账单",
+            dueDate: date(2026, 7, 20, 9),
+            remainingAmount: 100
+        )]) }
+
+        await center.waitUntilFirstAddStarts()
+        let cancellation = scheduler.cancelAll()
+        let schedule = Task { try? await scheduler.scheduleTestNotification() }
+        for _ in 0..<10 { await Task.yield() }
+        center.resumeFirstAdd()
+
+        _ = await reconcile.value
+        await cancellation.value
+        _ = await schedule.value
+        XCTAssertEqual(center.pending.map(\.identifier), ["ccm.test"])
+    }
+
+    func testCancelBillRemovesPendingAndDeliveredIdentifiers() async {
         let center = FakeNotificationCenterClient()
         let scheduler = NotificationScheduler(center: center)
         let billID = UUID(uuidString: "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE")!
 
-        scheduler.cancel(billIDs: [billID])
+        await scheduler.cancel(billIDs: [billID]).value
 
         let expected = [7, 3, 1, 0].map {
             "ccm.bill.\(billID.uuidString).day.\($0)"
@@ -262,7 +303,7 @@ final class NotificationSchedulerTests: XCTestCase {
         XCTAssertEqual(center.removedDeliveredIDs, expected)
     }
 
-    func testCancelAllRemovesPendingAndDeliveredNotifications() {
+    func testCancelAllRemovesPendingAndDeliveredNotifications() async {
         let request = UNNotificationRequest(
             identifier: "ccm.bill.example.day.0",
             content: UNMutableNotificationContent(),
@@ -271,7 +312,7 @@ final class NotificationSchedulerTests: XCTestCase {
         let center = FakeNotificationCenterClient(pending: [request])
         let scheduler = NotificationScheduler(center: center)
 
-        scheduler.cancelAll()
+        await scheduler.cancelAll().value
 
         XCTAssertTrue(center.pending.isEmpty)
         XCTAssertEqual(center.removedPendingIDs, [request.identifier])
@@ -290,6 +331,19 @@ final class NotificationSchedulerTests: XCTestCase {
             (request.trigger as? UNTimeIntervalNotificationTrigger)?.timeInterval,
             5
         )
+    }
+
+    func testTestNotificationPropagatesAddError() async {
+        let center = FakeNotificationCenterClient()
+        center.addError = FakeNotificationError.addFailed
+        let scheduler = NotificationScheduler(center: center)
+
+        do {
+            try await scheduler.scheduleTestNotification()
+            XCTFail("应该抛出通知添加错误")
+        } catch {
+            XCTAssertEqual(error as? FakeNotificationError, .addFailed)
+        }
     }
 
     func testForegroundPresentationUsesBannerAndSound() {
@@ -318,6 +372,7 @@ private final class FakeNotificationCenterClient: NotificationCenterClient {
     var removedPendingIDs: [String] = []
     var removedDeliveredIDs: [String] = []
     var didRemoveAllDelivered = false
+    var addError: Error?
 
     init(pending: [UNNotificationRequest] = []) {
         self.pending = pending
@@ -331,6 +386,7 @@ private final class FakeNotificationCenterClient: NotificationCenterClient {
     }
 
     func add(_ request: UNNotificationRequest) async throws {
+        if let addError { throw addError }
         added.append(request)
     }
 
@@ -353,6 +409,10 @@ private final class FakeNotificationCenterClient: NotificationCenterClient {
     func removeAllDelivered() {
         didRemoveAllDelivered = true
     }
+}
+
+private enum FakeNotificationError: Error {
+    case addFailed
 }
 
 @MainActor
