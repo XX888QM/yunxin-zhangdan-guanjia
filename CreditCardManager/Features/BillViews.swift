@@ -319,6 +319,14 @@ struct RepaymentSheet: View {
             try modelContext.save()
             isSaving = true
             Task {
+                // 若这一期正好还清，按周期滚动生成下一期
+                do {
+                    try BillPlanCoordinator(modelContext: modelContext).reconcile()
+                } catch {
+                    isSaving = false
+                    errorMessage = "还款已记录，但账单更新失败，请重开 App 后再试。"
+                    return
+                }
                 let reminderSucceeded = await NotificationCoordinator(
                     modelContext: modelContext,
                     scheduler: notificationScheduler
@@ -397,6 +405,7 @@ private extension String {
 struct AddBillFlowView: View {
     @Environment(\.dismiss) private var dismiss
     let notificationScheduler: NotificationScheduler
+    var onFinish: () -> Void
 
     @State private var destination: BillEntry?
 
@@ -420,7 +429,8 @@ struct AddBillFlowView: View {
             BillPlanFormView(
                 kind: entry.kind,
                 category: entry.category,
-                notificationScheduler: notificationScheduler
+                notificationScheduler: notificationScheduler,
+                onFinish: onFinish
             )
         }
     }
@@ -525,6 +535,7 @@ struct BillPlanFormView: View {
     private let kind: BillKind
     private let category: BillCategory
     private let notificationScheduler: NotificationScheduler
+    private let onFinish: (() -> Void)?
 
     @State private var title: String
     @State private var selectedCardID: UUID?
@@ -539,19 +550,22 @@ struct BillPlanFormView: View {
     @State private var payeeName: String
     @State private var note: String
     @State private var errorMessage: String?
+    @State private var postSaveWarning: String?
     @State private var isSaving = false
 
     init(
         kind: BillKind = .creditCard,
         category: BillCategory = .creditCard,
         plan: BillPlan? = nil,
-        notificationScheduler: NotificationScheduler
+        notificationScheduler: NotificationScheduler,
+        onFinish: (() -> Void)? = nil
     ) {
         self.plan = plan
         self.kind = plan?.kind ?? kind
         let resolvedCategory = plan?.category ?? category
         self.category = resolvedCategory
         self.notificationScheduler = notificationScheduler
+        self.onFinish = onFinish
         let config = resolvedCategory.formConfig
         _title = State(initialValue: plan?.title ?? config.defaultName)
         _selectedCardID = State(initialValue: plan?.card?.id)
@@ -559,10 +573,13 @@ struct BillPlanFormView: View {
         _startDate = State(initialValue: plan?.startDate ?? Date())
         _recurrenceUnit = State(initialValue: plan?.recurrenceUnit ?? config.recurrence)
         _recurrenceInterval = State(initialValue: plan.map { max(1, $0.recurrenceInterval) } ?? 1)
-        _reminderOffset = State(initialValue: plan?.reminderOffsets.first ?? 3)
+        _reminderOffset = State(initialValue: plan?.reminderOffsets.first ?? ReminderDefaults.offset)
         let calendar = Calendar.current
         _reminderTime = State(initialValue: calendar.date(
-            from: DateComponents(hour: plan?.reminderHour ?? 9, minute: plan?.reminderMinute ?? 0)
+            from: DateComponents(
+                hour: plan?.reminderHour ?? ReminderDefaults.hour,
+                minute: plan?.reminderMinute ?? ReminderDefaults.minute
+            )
         ) ?? Date())
         _bankCardNumber = State(initialValue: plan?.bankCardNumber ?? "")
         _payeeName = State(initialValue: plan?.payeeName ?? "")
@@ -585,6 +602,17 @@ struct BillPlanFormView: View {
         .navigationTitle(navigationTitle)
         .navigationBarTitleDisplayMode(.inline)
         .safeAreaInset(edge: .bottom) { saveButton }
+        .alert(
+            "保存未完全生效",
+            isPresented: Binding(
+                get: { postSaveWarning != nil },
+                set: { if !$0 { postSaveWarning = nil } }
+            )
+        ) {
+            Button("好") { finish() }
+        } message: {
+            Text(postSaveWarning ?? "")
+        }
         .interactiveDismissDisabled(isSaving)
     }
 
@@ -625,6 +653,8 @@ struct BillPlanFormView: View {
                     .environment(\.locale, Locale(identifier: "zh-Hans-CN"))
             }
             recurrenceRow
+        } footer: {
+            Text("「每期金额」留空 = 每期到期时再填（账单会显示为「待补金额」），适合每月金额不固定的信用卡。")
         }
     }
 
@@ -699,6 +729,11 @@ struct BillPlanFormView: View {
                         .keyboardType(field1.numeric ? .numberPad : .default)
                         .multilineTextAlignment(.trailing)
                         .accessibilityIdentifier("plan.form.bankCard")
+                        .onChange(of: bankCardNumber) { _, newValue in
+                            if let maxDigits = field1.maxDigits, newValue.count > maxDigits {
+                                bankCardNumber = String(newValue.prefix(maxDigits))
+                            }
+                        }
                 }
             }
             if let field2 = category.formConfig.field2 {
@@ -731,7 +766,7 @@ struct BillPlanFormView: View {
         Button(action: save) {
             Text(isSaving ? "正在保存…" : "保存")
                 .font(.headline)
-                .foregroundStyle(.white)
+                .foregroundStyle(.black)
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 16)
                 .background(Color.yellow, in: RoundedRectangle(cornerRadius: 12))
@@ -808,17 +843,28 @@ struct BillPlanFormView: View {
             let editedPlan = plan
             Task {
                 let coordinator = BillPlanCoordinator(modelContext: modelContext)
-                if let editedPlan {
-                    try? coordinator.replaceFutureInstances(for: editedPlan, from: Date())
-                } else {
-                    try? coordinator.reconcile()
+                do {
+                    if let editedPlan {
+                        try coordinator.replaceFutureInstances(for: editedPlan, from: Date())
+                    } else {
+                        try coordinator.reconcile()
+                    }
+                } catch {
+                    // 计划本身已存库，只是后续账单生成失败——如实告知，别假装保存成功
+                    isSaving = false
+                    postSaveWarning = "计划已保存，但账单生成失败，请重开 App 后再试。"
+                    return
                 }
-                _ = await NotificationCoordinator(
+                let reminderErrors = await NotificationCoordinator(
                     modelContext: modelContext,
                     scheduler: notificationScheduler
                 ).reconcile()
                 isSaving = false
-                dismiss()
+                guard reminderErrors.isEmpty else {
+                    postSaveWarning = "计划已保存，但提醒未生效，请稍后重试。"
+                    return
+                }
+                finish()
             }
         } catch let error as ValidationError {
             errorMessage = error.planMessage
@@ -828,13 +874,23 @@ struct BillPlanFormView: View {
         }
     }
 
+    private func finish() {
+        if let onFinish { onFinish() } else { dismiss() }
+    }
+
     private func reminderOffsetLabel(_ offset: Int) -> String {
         offset == 0 ? "当天" : "提前\(offset)天"
     }
 }
 
 struct CategoryFormConfig {
-    struct FieldSpec { let label: String; let placeholder: String; let numeric: Bool }
+    struct FieldSpec {
+        let label: String
+        let placeholder: String
+        let numeric: Bool
+        /// 仅允许输入这么多位数字（卡号只留后四位时用）；nil 表示不限制
+        var maxDigits: Int? = nil
+    }
     let defaultName: String
     let recurrence: RecurrenceUnit
     let field1: FieldSpec?
@@ -849,7 +905,7 @@ private extension BillCategory {
         switch self {
         case .creditCard:
             CategoryFormConfig(defaultName: "", recurrence: .month,
-                field1: .init(label: "银行卡号", placeholder: "输入还款卡号", numeric: true),
+                field1: .init(label: "卡号后四位", placeholder: "输入后四位", numeric: true, maxDigits: 4),
                 field2: .init(label: "持卡人", placeholder: "请输入姓名", numeric: false))
         case .phone:
             CategoryFormConfig(defaultName: "手机话费", recurrence: .month,
@@ -861,11 +917,11 @@ private extension BillCategory {
                 field2: nil)
         case .rent:
             CategoryFormConfig(defaultName: "房租", recurrence: .month,
-                field1: .init(label: "到账卡号", placeholder: "输入到账银行卡号", numeric: true),
+                field1: .init(label: "到账卡号后四位", placeholder: "输入后四位", numeric: true, maxDigits: 4),
                 field2: .init(label: "收款人", placeholder: "请输入姓名", numeric: false))
         case .property:
             CategoryFormConfig(defaultName: "物业费", recurrence: .month,
-                field1: .init(label: "到账卡号", placeholder: "输入到账银行卡号", numeric: true),
+                field1: .init(label: "到账卡号后四位", placeholder: "输入后四位", numeric: true, maxDigits: 4),
                 field2: nil)
         case .insurance:
             CategoryFormConfig(defaultName: "保险费", recurrence: .year,
@@ -873,7 +929,7 @@ private extension BillCategory {
                 field2: nil)
         case .custom:
             CategoryFormConfig(defaultName: "", recurrence: .month,
-                field1: .init(label: "银行卡号", placeholder: "输入到账银行卡号", numeric: true),
+                field1: .init(label: "卡号后四位", placeholder: "输入后四位", numeric: true, maxDigits: 4),
                 field2: .init(label: "持卡人", placeholder: "请输入姓名", numeric: false))
         }
     }
@@ -916,27 +972,169 @@ private extension ValidationError {
     }
 }
 
+// MARK: - 单期金额编辑（详情页「修改」）
+
+struct BillAmountEditSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.modelContext) private var modelContext
+    let bill: Bill
+    let notificationScheduler: NotificationScheduler
+
+    @State private var amountText: String
+    @State private var paidText: String
+    @State private var note: String
+    @State private var errorMessage: String?
+
+    init(bill: Bill, notificationScheduler: NotificationScheduler) {
+        self.bill = bill
+        self.notificationScheduler = notificationScheduler
+        _amountText = State(initialValue: bill.amountPending ? "" : String(describing: bill.amount))
+        _paidText = State(initialValue: bill.paidAmount == 0 ? "" : String(describing: bill.paidAmount))
+        _note = State(initialValue: bill.note ?? "")
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("本期金额") {
+                    TextField("每期金额", text: $amountText)
+                        .keyboardType(.decimalPad)
+                        .accessibilityIdentifier("bill.edit.amount")
+                    TextField("已还金额（可留空）", text: $paidText)
+                        .keyboardType(.decimalPad)
+                        .accessibilityIdentifier("bill.edit.paid")
+                }
+                Section("备注") {
+                    TextField("备注（可选）", text: $note, axis: .vertical)
+                        .accessibilityIdentifier("bill.edit.note")
+                }
+                if let errorMessage {
+                    Text(errorMessage).font(.footnote).foregroundStyle(.red)
+                }
+            }
+            .navigationTitle("修改账单")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存") { save() }
+                }
+            }
+        }
+    }
+
+    private func save() {
+        errorMessage = nil
+        guard let amount = strictDecimal(amountText), amount >= 0 else {
+            errorMessage = "请输入有效金额"
+            return
+        }
+        let paid = strictDecimal(paidText) ?? 0
+        guard paid >= 0 else { errorMessage = "已还金额无效"; return }
+        guard paid <= amount else { errorMessage = "已还金额不能超过每期金额"; return }
+
+        bill.amount = amount
+        bill.paidAmount = paid
+        bill.amountPending = false
+        bill.isEdited = true
+        bill.note = note.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        do {
+            try modelContext.save()
+            Task {
+                do {
+                    try BillPlanCoordinator(modelContext: modelContext).reconcile()
+                } catch {
+                    errorMessage = "已保存，但账单更新失败，请重开 App 后再试。"
+                    return
+                }
+                let reminderErrors = await NotificationCoordinator(
+                    modelContext: modelContext,
+                    scheduler: notificationScheduler
+                ).reconcile()
+                guard reminderErrors.isEmpty else {
+                    errorMessage = "已保存，但提醒未生效，请稍后重试。"
+                    return
+                }
+                dismiss()
+            }
+        } catch {
+            modelContext.rollback()
+            errorMessage = "保存失败，请稍后重试。"
+        }
+    }
+}
+
 // MARK: - 计划详情与单期操作
 
 struct BillPlanDetailView: View {
     @Environment(\.modelContext) private var modelContext
+    @Environment(\.dismiss) private var dismiss
     let plan: BillPlan
     let notificationScheduler: NotificationScheduler
 
+    private let calendar = Calendar.current
     @State private var repaymentBill: Bill?
+    @State private var editAmountBill: Bill?
+    @State private var editPlan = false
+    @State private var showDeleteConfirm = false
     @State private var message: String?
 
+    private var today: Date { calendar.startOfDay(for: Date()) }
+
+    /// 未跳过的账单实例，按到期日倒序（最新在上）
+    private var sortedBills: [Bill] {
+        plan.bills.filter { !$0.isSkipped }.sorted { $0.dueDate > $1.dueDate }
+    }
+
+    /// 当前未结清的那一期（最早的一期）
+    private var openBill: Bill? {
+        plan.bills
+            .filter { !$0.isSkipped
+                && ($0.amountPending || BillRules.remaining(amount: $0.amount, paid: $0.paidAmount) > 0) }
+            .min { $0.dueDate < $1.dueDate }
+    }
+
     var body: some View {
-        List {
-            planSection
-            instancesSection
+        ScrollView {
+            VStack(spacing: 0) {
+                header
+                noteStrip
+                periodList
+            }
         }
+        .background(Color(.systemGroupedBackground))
         .navigationTitle(plan.title)
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Menu {
+                    Button("编辑账单") { editPlan = true }
+                    Button("删除", role: .destructive) { showDeleteConfirm = true }
+                } label: {
+                    Image(systemName: "ellipsis")
+                }
+                .accessibilityIdentifier("plan.detail.menu")
+            }
+        }
+        .navigationDestination(isPresented: $editPlan) {
+            BillPlanFormView(plan: plan, notificationScheduler: notificationScheduler)
+        }
+        .alert("删除账单", isPresented: $showDeleteConfirm) {
+            Button("删除", role: .destructive) { deletePlan() }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("将删除该账单及其全部记录，无法恢复")
+        }
+        .safeAreaInset(edge: .bottom) { bottomBar }
         .sheet(item: $repaymentBill) { bill in
             NavigationStack {
                 RepaymentSheet(bill: bill, notificationScheduler: notificationScheduler)
             }
+        }
+        .sheet(item: $editAmountBill) { bill in
+            BillAmountEditSheet(bill: bill, notificationScheduler: notificationScheduler)
         }
         .alert(
             "提示",
@@ -951,121 +1149,250 @@ struct BillPlanDetailView: View {
         }
     }
 
-    @ViewBuilder
-    private var planSection: some View {
-        Section("计划") {
-            LabeledContent("名称", value: plan.title)
-            LabeledContent("周期", value: recurrenceDescription)
-            LabeledContent("金额", value: amountDescription)
-            if let note = plan.note, !note.isEmpty {
-                LabeledContent("备注", value: note)
-            }
-            Toggle("启用计划", isOn: Binding(
-                get: { plan.isActive },
-                set: { setActive($0) }
-            ))
-            .accessibilityIdentifier("plan.detail.active")
-            NavigationLink("编辑计划") {
-                BillPlanFormView(plan: plan, notificationScheduler: notificationScheduler)
-            }
-            .accessibilityIdentifier("plan.detail.edit")
-        }
-    }
-
-    @ViewBuilder
-    private var instancesSection: some View {
-        Section("账单实例") {
-            let instances = plan.bills.sorted { $0.dueDate > $1.dueDate }
-            if instances.isEmpty {
-                Text("暂无账单实例").foregroundStyle(.secondary)
-            } else {
-                ForEach(instances) { bill in
-                    instanceRow(bill)
+    private var header: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            Button { editPlan = true } label: {
+                HStack(spacing: 6) {
+                    Text(plan.bankCardNumber?.nilIfEmpty.map { "卡号 ****\($0)" } ?? "卡号后四位（选填）")
+                    Image(systemName: "square.and.pencil")
                 }
+                .font(.subheadline)
+                .foregroundStyle(.white.opacity(0.85))
+            }
+            HStack(alignment: .top) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(headerStatusText)
+                        .font(.footnote)
+                        .foregroundStyle(.white.opacity(0.8))
+                    Text(headerAmountText)
+                        .font(.system(size: 34, weight: .bold))
+                        .foregroundStyle(.white)
+                }
+                Spacer()
+                VStack(alignment: .trailing, spacing: 6) {
+                    if let due = openBill?.dueDate {
+                        Text("还款日: \(shortDate(due))")
+                    }
+                    Text("还款周期: \(recurrenceText)")
+                }
+                .font(.footnote)
+                .foregroundStyle(.white.opacity(0.8))
             }
         }
+        .padding(20)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            LinearGradient(
+                colors: [Color(red: 0.38, green: 0.44, blue: 0.52), Color(red: 0.30, green: 0.35, blue: 0.43)],
+                startPoint: .topLeading, endPoint: .bottomTrailing
+            )
+        )
+    }
+
+    private var noteStrip: some View {
+        HStack {
+            Text("备注信息: \(plan.note?.nilIfEmpty ?? "暂无")")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+            Spacer()
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 12)
+        .frame(maxWidth: .infinity)
+        .background(Color(.secondarySystemBackground))
+    }
+
+    private var periodList: some View {
+        LazyVStack(spacing: 0) {
+            ForEach(sortedBills) { bill in
+                Button {
+                    editAmountBill = bill
+                } label: {
+                    periodRow(bill)
+                }
+                .buttonStyle(.plain)
+                Divider().padding(.leading, 20)
+            }
+        }
+        .background(Color(.systemBackground))
     }
 
     @ViewBuilder
-    private func instanceRow(_ bill: Bill) -> some View {
-        NavigationLink {
-            BillFormView(bill: bill, notificationScheduler: notificationScheduler)
-        } label: {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(dateText(bill.dueDate)).font(.subheadline)
-                Text(instanceAmountText(bill))
+    private func periodRow(_ bill: Bill) -> some View {
+        let isOpen = bill.id == openBill?.id
+        HStack {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("\(calendar.component(.month, from: bill.dueDate))月\(isOpen ? "应还" : "")")
+                    .font(.title3.weight(.medium))
+                Text(verbatim: "\(calendar.component(.year, from: bill.dueDate))年")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
+            Spacer()
+            VStack(alignment: .trailing, spacing: 2) {
+                Text(bill.amountPending ? "待填写" : amountText(bill.amount))
+                    .font(.title3.weight(.medium))
+                periodStatus(bill, isOpen: isOpen)
+            }
         }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 16)
         .accessibilityIdentifier("plan.detail.instance")
-        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-            Button("跳过", role: .destructive) { skip(bill) }
-            Button("已还清") { markPaid(bill) }.tint(.green)
-            if !bill.amountPending, BillRules.remaining(amount: bill.amount, paid: bill.paidAmount) > 0 {
-                Button("还款") { repaymentBill = bill }.tint(.blue)
+    }
+
+    @ViewBuilder
+    private func periodStatus(_ bill: Bill, isOpen: Bool) -> some View {
+        let status = BillRules.status(
+            amount: bill.amount,
+            paid: bill.paidAmount,
+            dueDate: bill.dueDate,
+            now: Date(),
+            calendar: calendar,
+            amountPending: bill.amountPending
+        )
+        HStack(spacing: 4) {
+            Text(periodStatusTitle(status))
+                .font(.footnote)
+                .foregroundStyle(periodStatusColor(status))
+            if isOpen {
+                Text("· 修改").font(.footnote).foregroundStyle(.blue)
             }
         }
     }
 
-    private func instanceAmountText(_ bill: Bill) -> String {
-        if bill.amountPending { return "金额待填写" }
-        return "应还 ¥\(BillRules.remaining(amount: bill.amount, paid: bill.paidAmount))"
-    }
-
-    private var recurrenceDescription: String {
-        guard plan.recurrenceUnit != .none else { return "不重复" }
-        let name = plan.recurrenceUnit.unitName
-        return plan.recurrenceInterval == 1 ? "每\(name)" : "每 \(plan.recurrenceInterval) \(name)"
-    }
-
-    private var amountDescription: String {
-        if plan.amountMode == .fixed, let amount = plan.fixedAmount {
-            return "固定 ¥\(amount)"
+    private func periodStatusTitle(_ status: BillStatus) -> String {
+        switch status {
+        case .pendingAmount: "待补金额"
+        case .unpaid: "未还"
+        case .partial: "部分已还"
+        case .paid: "已还清"
+        case .overdue: "已逾期"
         }
-        return "每期填写"
     }
 
-    private func dateText(_ date: Date) -> String {
-        date.formatted(.dateTime.year().month().day().locale(Locale(identifier: "zh-Hans-CN")))
+    private func periodStatusColor(_ status: BillStatus) -> Color {
+        switch status {
+        case .paid: .secondary
+        case .overdue: .red
+        case .partial, .pendingAmount: .orange
+        case .unpaid: .primary
+        }
     }
 
-    private func setActive(_ active: Bool) {
-        plan.isActive = active
+    private var bottomBar: some View {
+        HStack(spacing: 16) {
+            Button { if let bill = openBill { markPaid(bill) } } label: {
+                VStack(spacing: 4) {
+                    Image(systemName: "arrow.right.circle").font(.title3)
+                    Text("标记已还清").font(.caption2)
+                }
+                .foregroundStyle(markPaidDisabled ? Color.secondary : Color.accentColor)
+            }
+            .disabled(markPaidDisabled)
+            .accessibilityIdentifier("plan.detail.markPaid")
+
+            Button { repaymentBill = openBill } label: {
+                Text("还款")
+                    .font(.headline)
+                    .foregroundStyle(markPaidDisabled ? .white : .black)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 16)
+                    .background(markPaidDisabled ? Color.gray : Color.yellow, in: RoundedRectangle(cornerRadius: 12))
+            }
+            .buttonStyle(.plain)
+            .disabled(markPaidDisabled)
+            .accessibilityIdentifier("plan.detail.repay")
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .background(.bar)
+    }
+
+    /// 待补金额（金额未填）时禁止标记已还清/还款，避免按 0 元结清，引导用户先「修改」填金额。
+    private var markPaidDisabled: Bool {
+        openBill == nil || openBill?.amountPending == true
+    }
+
+    private var headerStatusText: String {
+        guard let bill = openBill else { return "已全部还清" }
+        let days = calendar.dateComponents([.day], from: today, to: calendar.startOfDay(for: bill.dueDate)).day ?? 0
+        if days > 0 { return "\(days)天后到期" }
+        if days == 0 { return "今天到期" }
+        return "已逾期\(-days)天"
+    }
+
+    private var headerAmountText: String {
+        guard let bill = openBill else { return amountText(0) }
+        if bill.amountPending { return "待填写" }
+        return amountText(BillRules.remaining(amount: bill.amount, paid: bill.paidAmount))
+    }
+
+    private var recurrenceText: String {
+        switch plan.recurrenceUnit {
+        case .none: "仅一次"
+        case .day: plan.recurrenceInterval == 1 ? "每天一次" : "每\(plan.recurrenceInterval)天一次"
+        case .week: plan.recurrenceInterval == 1 ? "每周一次" : "每\(plan.recurrenceInterval)周一次"
+        case .month: plan.recurrenceInterval == 1 ? "每月一次" : "每\(plan.recurrenceInterval)月一次"
+        case .year: "每年一次"
+        }
+    }
+
+    private func amountText(_ value: Decimal) -> String {
+        value.formatted(.number.precision(.fractionLength(2)).grouping(.automatic))
+    }
+
+    private func shortDate(_ date: Date) -> String {
+        let parts = calendar.dateComponents([.month, .day], from: date)
+        return String(format: "%02d.%02d", parts.month ?? 0, parts.day ?? 0)
+    }
+
+    /// 删除整个账单计划及其全部账单实例。硬约束：先存库成功，再取消通知。
+    private func deletePlan() {
+        let billIDs = plan.bills.map(\.id)
+        plan.bills.forEach(modelContext.delete)
+        modelContext.delete(plan)
         do {
             try modelContext.save()
-            Task {
-                if active { try? BillPlanCoordinator(modelContext: modelContext).reconcile() }
-                _ = await NotificationCoordinator(
-                    modelContext: modelContext,
-                    scheduler: notificationScheduler
-                ).reconcile()
-            }
         } catch {
-            message = "操作失败，请稍后重试。"
+            modelContext.rollback()
+            message = "删除失败，请稍后重试。"
+            return
         }
+        Task {
+            await notificationScheduler.cancel(billIDs: billIDs).value
+            _ = await NotificationCoordinator(
+                modelContext: modelContext,
+                scheduler: notificationScheduler
+            ).reconcile()
+        }
+        dismiss()
     }
 
     private func markPaid(_ bill: Bill) {
+        bill.amountPending = false
         bill.paidAmount = bill.amount
         bill.isEdited = true
         persist("标记失败，请稍后重试。")
-    }
-
-    private func skip(_ bill: Bill) {
-        bill.isSkipped = true
-        bill.isEdited = true
-        persist("跳过失败，请稍后重试。")
     }
 
     private func persist(_ failMessage: String) {
         do {
             try modelContext.save()
             Task {
-                _ = await NotificationCoordinator(
+                // 结清当期后按周期滚动生成下一期，再重排提醒
+                do {
+                    try BillPlanCoordinator(modelContext: modelContext).reconcile()
+                } catch {
+                    message = "已保存，但账单更新失败，请重开 App 后再试。"
+                    return
+                }
+                let reminderErrors = await NotificationCoordinator(
                     modelContext: modelContext,
                     scheduler: notificationScheduler
                 ).reconcile()
+                if !reminderErrors.isEmpty {
+                    message = "已保存，但提醒未生效，请稍后重试。"
+                }
             }
         } catch {
             modelContext.rollback()

@@ -12,7 +12,7 @@ final class NotificationSchedulerTests: XCTestCase {
         return calendar
     }
 
-    func testPlansUseStableIdentifiersAndNineAMOffsets() throws {
+    func testPlansUseStableIdentifiersAndIncludesSevenDaysOfOverdueReminders() throws {
         let now = date(2026, 7, 1, 0)
         let dueDate = date(2026, 7, 20, 15)
         let billID = UUID(uuidString: "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE")!
@@ -29,18 +29,21 @@ final class NotificationSchedulerTests: XCTestCase {
             remainingAmount: 500
         ))
 
-        XCTAssertEqual(plans.map(\.identifier), [
+        XCTAssertEqual(Array(plans.prefix(4)).map(\.identifier), [
             "ccm.bill.AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE.day.7",
             "ccm.bill.AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE.day.3",
             "ccm.bill.AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE.day.1",
             "ccm.bill.AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE.day.0"
         ])
-        XCTAssertEqual(plans.map(\.fireDate), [
+        XCTAssertEqual(Array(plans.prefix(4)).map(\.fireDate), [
             date(2026, 7, 13, 9),
             date(2026, 7, 17, 9),
             date(2026, 7, 19, 9),
             date(2026, 7, 20, 9)
         ])
+        XCTAssertEqual(plans.count, 25)
+        XCTAssertEqual(plans[4].identifier, "ccm.bill.AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE.od.1.9")
+        XCTAssertEqual(plans.last?.identifier, "ccm.bill.AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE.od.7.20")
         XCTAssertEqual(plans.first?.body, "日常卡 7月20日到期，待缴¥500")
     }
 
@@ -61,9 +64,9 @@ final class NotificationSchedulerTests: XCTestCase {
             now: { self.date(2026, 7, 1, 0) }
         )
         let plans = scheduler.plans(for: snapshot)
-        XCTAssertEqual(plans.count, 1)
-        XCTAssertTrue(plans[0].body.contains("金额待填写"))
-        XCTAssertFalse(plans[0].body.contains("¥0"))
+        XCTAssertEqual(plans.count, 22)
+        XCTAssertTrue(plans.allSatisfy { $0.body.contains("金额待填写") })
+        XCTAssertTrue(plans.allSatisfy { !$0.body.contains("¥0") })
         XCTAssertEqual(calendar.component(.hour, from: plans[0].fireDate), 9)
         XCTAssertEqual(calendar.component(.minute, from: plans[0].fireDate), 30)
     }
@@ -104,8 +107,34 @@ final class NotificationSchedulerTests: XCTestCase {
             remainingAmount: 0
         ))
 
-        XCTAssertEqual(future.map(\.fireDate), [date(2026, 7, 20, 9)])
+        XCTAssertEqual(future.first?.fireDate, date(2026, 7, 20, 9))
+        XCTAssertEqual(future.count, 22)
+        XCTAssertTrue(future.allSatisfy { $0.fireDate > now })
         XCTAssertTrue(paid.isEmpty)
+    }
+
+    func testOverdueRemindersRollForwardWhenBillIsStillUnpaidAfterSevenDays() {
+        let now = date(2026, 7, 30, 8)
+        let scheduler = NotificationScheduler(
+            center: FakeNotificationCenterClient(),
+            calendar: calendar,
+            now: { now }
+        )
+
+        let plans = scheduler.plans(for: BillReminderSnapshot(
+            billID: UUID(uuidString: "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE")!,
+            cardName: "房租",
+            dueDate: date(2026, 7, 20, 9),
+            remainingAmount: 6_500
+        ))
+
+        XCTAssertEqual(plans.count, 21)
+        XCTAssertEqual(plans.first?.identifier, "ccm.bill.AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE.od.1.9")
+        XCTAssertEqual(plans.first?.fireDate, date(2026, 7, 30, 9))
+        XCTAssertEqual(plans.first?.body, "房租 已逾期10天，请尽快还款（待缴¥6500）")
+        XCTAssertEqual(plans.last?.identifier, "ccm.bill.AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE.od.7.20")
+        XCTAssertEqual(plans.last?.fireDate, date(2026, 8, 5, 20))
+        XCTAssertEqual(plans.last?.body, "房租 已逾期16天，请尽快还款（待缴¥6500）")
     }
 
     func testSnapshotUsesBillRulesRemainingAmount() {
@@ -160,7 +189,7 @@ final class NotificationSchedulerTests: XCTestCase {
         XCTAssertEqual(center.requestedOptions, [.alert, .sound])
     }
 
-    func testReconcileKeepsNearestSixtyPlans() async {
+    func testReconcilePrioritizesPreDueRemindersWithinSixtyLimit() async {
         let now = date(2026, 7, 1, 0)
         let center = FakeNotificationCenterClient()
         let scheduler = NotificationScheduler(
@@ -178,6 +207,7 @@ final class NotificationSchedulerTests: XCTestCase {
         }
         let expected = snapshots
             .flatMap(scheduler.plans(for:))
+            .filter { $0.identifier.contains(".day.") }
             .sorted { ($0.fireDate, $0.identifier) < ($1.fireDate, $1.identifier) }
             .prefix(60)
             .map(\.identifier)
@@ -187,6 +217,7 @@ final class NotificationSchedulerTests: XCTestCase {
         XCTAssertTrue(errors.isEmpty)
         XCTAssertEqual(center.added.map(\.identifier), expected)
         XCTAssertEqual(center.added.count, 60)
+        XCTAssertTrue(center.added.allSatisfy { $0.identifier.contains(".day.") })
     }
 
     func testReconcileReplacesEditedReminderAndCancelsPaidReminder() async throws {
@@ -378,8 +409,13 @@ final class NotificationSchedulerTests: XCTestCase {
 
         await scheduler.cancel(billIDs: [billID]).value
 
-        let expected = [7, 3, 1, 0].map {
+        var expected = (0...10).map {
             "ccm.bill.\(billID.uuidString).day.\($0)"
+        }
+        for day in 1...7 {
+            for hour in [9, 12, 20] {
+                expected.append("ccm.bill.\(billID.uuidString).od.\(day).\(hour)")
+            }
         }
         XCTAssertEqual(center.removedPendingIDs, expected + expected)
         XCTAssertEqual(center.removedDeliveredIDs, expected + expected)
@@ -477,7 +513,7 @@ final class NotificationSchedulerTests: XCTestCase {
             modelContext: context,
             scheduler: scheduler
         )
-        XCTAssertEqual(center.pending.count, 4)
+        XCTAssertEqual(center.pending.count, 25)
         XCTAssertTrue(center.pending.allSatisfy { $0.identifier.contains(unpaid.id.uuidString) })
 
         center.consumeFirst(1)
@@ -486,14 +522,14 @@ final class NotificationSchedulerTests: XCTestCase {
             modelContext: context,
             scheduler: scheduler
         )
-        XCTAssertEqual(center.pending.count, 3)
+        XCTAssertEqual(center.pending.count, 24)
 
         await NotificationLifecycle.reconcileIfActive(
             .active,
             modelContext: context,
             scheduler: scheduler
         )
-        XCTAssertEqual(center.pending.count, 4)
+        XCTAssertEqual(center.pending.count, 25)
     }
 
     func testActiveReconcileRefillsNearestSixtyAfterRequestsAreConsumed() async throws {
@@ -588,7 +624,7 @@ final class NotificationSchedulerTests: XCTestCase {
             modelContext: context,
             scheduler: scheduler
         )
-        XCTAssertEqual(center.pending.count, 4)
+        XCTAssertEqual(center.pending.count, 25)
     }
 
     func testCardNameChangeUpdatesReminderBodyThroughCentralReconcile() async throws {
@@ -624,13 +660,13 @@ final class NotificationSchedulerTests: XCTestCase {
         )
 
         _ = await coordinator.reconcile()
-        XCTAssertEqual(center.pending.count, 4)
+        XCTAssertEqual(center.pending.count, 25)
         XCTAssertTrue(center.pending.allSatisfy { $0.content.body.contains("旧卡名") })
 
         card.nickname = "新卡名"
         try context.save()
         _ = await coordinator.reconcile()
-        XCTAssertEqual(center.pending.count, 4)
+        XCTAssertEqual(center.pending.count, 25)
         XCTAssertTrue(center.pending.allSatisfy { $0.content.body.contains("新卡名") })
         XCTAssertFalse(center.pending.contains { $0.content.body.contains("旧卡名") })
     }

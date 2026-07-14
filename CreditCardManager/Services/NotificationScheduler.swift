@@ -118,8 +118,14 @@ final class NotificationPresentationDelegate: NSObject, UNUserNotificationCenter
 
 @MainActor
 final class NotificationScheduler {
-    private static let reminderOffsets = Array(0...10)
     private static let identifierPrefix = "ccm.bill."
+    /// 逾期后每天提醒的三个时间点（早/中/晚）
+    private static let overdueHours = [9, 12, 20]
+    /// 逾期提醒最多向后排多少天。控制在 7 天（每笔约 21 条），避免挤爆 iOS 全局 60 条上限；
+    /// App 每次打开都会以「当前时间」重排，未还清则窗口持续向后滚动。
+    private static let overdueHorizonDays = 7
+    /// 到期前提醒允许的最大提前天数（用于删除时构造标识）
+    private static let maxLeadDays = 10
     private static let presentationDelegate = NotificationPresentationDelegate()
 
     private let center: any NotificationCenterClient
@@ -160,29 +166,55 @@ final class NotificationScheduler {
 
     func plans(for snapshot: BillReminderSnapshot) -> [ReminderPlan] {
         guard snapshot.amountPending || snapshot.remainingAmount > 0 else { return [] }
-        let dueDate = calendar.date(
+        let dueAtTime = calendar.date(
             bySettingHour: snapshot.reminderHour,
             minute: snapshot.reminderMinute,
             second: 0,
             of: snapshot.dueDate
         )!
-        let dueMonth = calendar.component(.month, from: dueDate)
-        let dueDay = calendar.component(.day, from: dueDate)
+        let dueDayStart = calendar.startOfDay(for: snapshot.dueDate)
+        let dueMonth = calendar.component(.month, from: snapshot.dueDate)
+        let dueDayNum = calendar.component(.day, from: snapshot.dueDate)
         let currentDate = now()
-        let body = snapshot.amountPending
-            ? "\(snapshot.cardName) \(dueMonth)月\(dueDay)日到期，金额待填写"
-            : "\(snapshot.cardName) \(dueMonth)月\(dueDay)日到期，待缴¥\(snapshot.remainingAmount)"
+        let amountText = snapshot.amountPending ? "金额待填写" : "待缴¥\(snapshot.remainingAmount)"
 
-        return snapshot.reminderOffsets.compactMap { offset in
-            let fireDate = calendar.date(byAdding: .day, value: -offset, to: dueDate)!
-            guard fireDate > currentDate else { return nil }
-            return ReminderPlan(
-                identifier: Self.identifier(for: snapshot.billID, offset: offset),
+        var plans: [ReminderPlan] = []
+
+        // 到期前提醒：按用户设置的「提前 N 天」在设定时间发一次
+        for offset in snapshot.reminderOffsets {
+            guard let fireDate = calendar.date(byAdding: .day, value: -offset, to: dueAtTime),
+                  fireDate > currentDate else { continue }
+            plans.append(ReminderPlan(
+                identifier: Self.identifier(for: snapshot.billID, suffix: "day.\(offset)"),
                 fireDate: fireDate,
                 title: "账单到期提醒",
-                body: body
-            )
+                body: "\(snapshot.cardName) \(dueMonth)月\(dueDayNum)日到期，\(amountText)"
+            ))
         }
+
+        // 逾期提醒采用滚动 7 天窗口：首次排到期后的 7 天；之后每次 App 对账时，
+        // 从今天起继续补排未来 7 个逾期日，直到还清或跳过。通知 ID 固定为 7 个槽位，
+        // 既方便每次对账覆盖，也能让删除时确定性取消。
+        guard let firstOverdueDay = calendar.date(byAdding: .day, value: 1, to: dueDayStart) else {
+            return plans
+        }
+        let windowStart = max(firstOverdueDay, calendar.startOfDay(for: currentDate))
+        for slot in 1...Self.overdueHorizonDays {
+            guard let day = calendar.date(byAdding: .day, value: slot - 1, to: windowStart) else { continue }
+            let overdueDays = calendar.dateComponents([.day], from: dueDayStart, to: day).day ?? slot
+            for hour in Self.overdueHours {
+                guard let fireDate = calendar.date(bySettingHour: hour, minute: 0, second: 0, of: day),
+                      fireDate > currentDate else { continue }
+                plans.append(ReminderPlan(
+                    identifier: Self.identifier(for: snapshot.billID, suffix: "od.\(slot).\(hour)"),
+                    fireDate: fireDate,
+                    title: "账单已逾期",
+                    body: "\(snapshot.cardName) 已逾期\(overdueDays)天，请尽快还款（\(amountText)）"
+                ))
+            }
+        }
+
+        return plans
     }
 
     func reconcile(_ snapshots: [BillReminderSnapshot]) async -> [Error] {
@@ -192,11 +224,16 @@ final class NotificationScheduler {
     }
 
     private func performReconcile(_ snapshots: [BillReminderSnapshot]) async -> [Error] {
-        // ponytail: iOS 的待发通知队列有限；首版保留最近 60 条，真实用户需要更多时再做分批补排策略。
-        let selectedPlans = snapshots
-            .flatMap(plans(for:))
-            .sorted { ($0.fireDate, $0.identifier) < ($1.fireDate, $1.identifier) }
-            .prefix(60)
+        // iOS 待发通知队列有限（约 60 条）。若按 fireDate 一刀切取 60，某笔账单的大量逾期提醒
+        // 会把其他账单的「到期前提醒」挤出队列。故先保证每笔账单的到期前提醒（.day.）全部入队，
+        // 再用逾期提醒（.od.）按时间填满剩余额度。
+        let allPlans = snapshots.flatMap(plans(for:))
+        let byFireDate: (ReminderPlan, ReminderPlan) -> Bool = {
+            ($0.fireDate, $0.identifier) < ($1.fireDate, $1.identifier)
+        }
+        let preDue = allPlans.filter { $0.identifier.contains(".day.") }.sorted(by: byFireDate)
+        let overdue = allPlans.filter { $0.identifier.contains(".od.") }.sorted(by: byFireDate)
+        let selectedPlans = (preDue + overdue.prefix(max(0, 60 - preDue.count))).prefix(60)
         let existingIDs = await center.pendingRequests()
             .map(\.identifier)
             .filter { $0.hasPrefix(Self.identifierPrefix) }
@@ -217,8 +254,16 @@ final class NotificationScheduler {
 
     @discardableResult
     func cancel(billIDs: [UUID]) -> Task<Void, Never> {
-        let ids = billIDs.flatMap { billID in
-            Self.reminderOffsets.map { Self.identifier(for: billID, offset: $0) }
+        // 确定性构造每笔账单所有可能的标识（到期前 day.0…10 + 逾期 od.<天>.<时>），直接删除，
+        // 不依赖 pendingRequests 查询结果，保证同步且可靠。
+        let ids = billIDs.flatMap { billID -> [String] in
+            var list = (0...Self.maxLeadDays).map { Self.identifier(for: billID, suffix: "day.\($0)") }
+            for day in 1...Self.overdueHorizonDays {
+                for hour in Self.overdueHours {
+                    list.append(Self.identifier(for: billID, suffix: "od.\(day).\(hour)"))
+                }
+            }
+            return list
         }
         center.removePending(ids: ids)
         center.removeDelivered(ids: ids)
@@ -290,8 +335,8 @@ final class NotificationScheduler {
         )
     }
 
-    private static func identifier(for billID: UUID, offset: Int) -> String {
-        "\(identifierPrefix)\(billID.uuidString).day.\(offset)"
+    private static func identifier(for billID: UUID, suffix: String) -> String {
+        "\(identifierPrefix)\(billID.uuidString).\(suffix)"
     }
 }
 

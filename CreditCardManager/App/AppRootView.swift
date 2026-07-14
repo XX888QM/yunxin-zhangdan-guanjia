@@ -1,6 +1,28 @@
 import SwiftData
 import SwiftUI
 
+enum AppTheme: Int, CaseIterable {
+    case system = 0, light, dark
+
+    static let storageKey = "appTheme"
+
+    var title: String {
+        switch self {
+        case .system: "跟随系统"
+        case .light: "浅色"
+        case .dark: "深色"
+        }
+    }
+
+    var colorScheme: ColorScheme? {
+        switch self {
+        case .system: nil
+        case .light: .light
+        case .dark: .dark
+        }
+    }
+}
+
 struct AppRootView: View {
     @Environment(\.modelContext) private var modelContext
     @Environment(\.scenePhase) private var scenePhase
@@ -8,6 +30,8 @@ struct AppRootView: View {
     @State private var unlockRequestID: UUID?
     @ObservedObject private var session: AppSession
     @ObservedObject private var appLock: AppLockService
+
+    @AppStorage(AppTheme.storageKey) private var appTheme = AppTheme.system.rawValue
 
     private let notificationScheduler: NotificationScheduler
     private let requestsSystemPermission: Bool
@@ -41,6 +65,7 @@ struct AppRootView: View {
             }
         }
         .environment(\.locale, Locale(identifier: "zh-Hans-CN"))
+        .preferredColorScheme(AppTheme(rawValue: appTheme)?.colorScheme ?? nil)
         .onChange(of: scenePhase, initial: true) { _, newPhase in
             switch newPhase {
             case .active:

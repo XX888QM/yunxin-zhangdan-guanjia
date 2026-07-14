@@ -5,7 +5,7 @@ struct OnboardingView: View {
     let notificationScheduler: NotificationScheduler
     let requestsSystemPermission: Bool
 
-    @State private var hasRequestedNotificationPermission = false
+    @State private var isStarting = false
 
     var body: some View {
         VStack(spacing: 24) {
@@ -23,11 +23,21 @@ struct OnboardingView: View {
                 .multilineTextAlignment(.center)
                 .foregroundStyle(.secondary)
 
+            Label(
+                "开启通知后，App 会在还款日前和逾期时提醒你，避免忘还。点「开始使用」后系统会询问是否允许通知。",
+                systemImage: "bell.badge"
+            )
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+            .multilineTextAlignment(.leading)
+            .padding(.horizontal, 8)
+
             Button("开始使用") {
-                session.completeOnboarding()
+                start()
             }
             .buttonStyle(.borderedProminent)
             .frame(minHeight: 44)
+            .disabled(isStarting)
             .accessibilityIdentifier("onboarding.start")
 
             Text("如需 Face ID 应用锁，可随时在“我的”页面开启。")
@@ -38,12 +48,17 @@ struct OnboardingView: View {
             Spacer()
         }
         .padding(32)
-        .task {
-            guard !hasRequestedNotificationPermission else { return }
-            hasRequestedNotificationPermission = true
+    }
+
+    private func start() {
+        guard !isStarting else { return }
+        isStarting = true
+        Task {
+            // 用户读过用途说明、主动点「开始使用」后，才请求系统通知权限
             if requestsSystemPermission {
                 _ = try? await notificationScheduler.requestPermission()
             }
+            session.completeOnboarding()
         }
     }
 }

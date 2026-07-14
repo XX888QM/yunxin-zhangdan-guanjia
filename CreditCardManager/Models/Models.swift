@@ -193,7 +193,7 @@ extension BillPlan {
     }
 
     var kind: BillKind {
-        plan?.kind ?? (card == nil ? .life : .creditCard)
+        plan?.kind ?? (category == .creditCard ? .creditCard : .life)
     }
 
     var category: BillCategory {

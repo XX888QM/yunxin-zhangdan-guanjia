@@ -24,35 +24,63 @@ struct BillPlanCoordinator {
     var calendar: Calendar = .current
     var now: () -> Date = Date.init
 
+    /// 自愈式对账：每次都重新定位每个计划的「当前期」，并保证只有这一期的实例存在。
+    /// 当前期 = 从计划开始日起、跳过「已结清且已过去」的期后的第一期：
+    /// - 过去且未结清 → 显示逾期（不会被跳过）；
+    /// - 当期已结清（含提前还清） → 保留显示「本期已还清」，不提前滚到下一期；
+    /// - 已结清且已过期 → 跳过，滚动到下一期。
+    /// 非当前期的「未编辑、未还」自动实例一律删除（自动纠正错期/提前生成）；已结清历史保留。
     func reconcile() throws {
         let plans = try modelContext.fetch(FetchDescriptor<BillPlan>()).filter(\.isActive)
         let existing = try modelContext.fetch(FetchDescriptor<Bill>())
         let today = calendar.startOfDay(for: now())
-        let horizon = calendar.date(byAdding: .month, value: 18, to: today)!
-        var inserted = false
+        var changed = false
+
+        func isSettled(_ bill: Bill) -> Bool {
+            !bill.amountPending && BillRules.remaining(amount: bill.amount, paid: bill.paidAmount) == 0
+        }
 
         for plan in plans {
-            var dates = RecurrenceCalculator.occurrences(
+            var planBills = existing.filter { $0.plan?.id == plan.id && !$0.isSkipped }
+            let settledDues = Set(planBills.filter(isSettled).map { calendar.startOfDay(for: $0.dueDate) })
+
+            // 定位当前期
+            let start = calendar.startOfDay(for: plan.startDate)
+            let upper = calendar.date(byAdding: .year, value: 5, to: max(today, start))!
+            let occurrences = RecurrenceCalculator.occurrences(
                 rule: plan.recurrenceRule,
-                onOrAfter: max(today, calendar.startOfDay(for: plan.startDate)),
-                through: horizon,
-                limit: 60,
+                onOrAfter: start,
+                through: upper,
+                limit: 1000,
                 calendar: calendar
             )
-            if dates.isEmpty, let next = RecurrenceCalculator.nextOccurrence(
-                rule: plan.recurrenceRule,
-                onOrAfter: today,
-                calendar: calendar
-            ) { dates = [next] }
+            var currentDue: Date?
+            for date in occurrences {
+                let day = calendar.startOfDay(for: date)
+                if settledDues.contains(day) && day < today { continue }
+                currentDue = day
+                break
+            }
 
-            for dueDate in dates where !existing.contains(where: {
-                $0.plan?.id == plan.id && calendar.isDate($0.dueDate, inSameDayAs: dueDate)
-            }) {
-                modelContext.insert(Bill.makeOccurrence(plan: plan, dueDate: dueDate, calendar: calendar))
-                inserted = true
+            // 删除「未来多生成」的自动实例（纠正提前生成）；已结清历史、已编辑、以及今天及以前的
+            // 任何账单一律保留——过去的未还就是逾期欠款，绝不能因为对账把它删掉。
+            for bill in planBills where !calendar.isDate(bill.dueDate, inSameDayAs: currentDue ?? .distantPast) {
+                let billDay = calendar.startOfDay(for: bill.dueDate)
+                if billDay > today, !isSettled(bill), !bill.isEdited, bill.paidAmount == 0 {
+                    modelContext.delete(bill)
+                    planBills.removeAll { $0.id == bill.id }
+                    changed = true
+                }
+            }
+
+            // 当前期缺失则生成
+            if let currentDue,
+               !planBills.contains(where: { calendar.isDate($0.dueDate, inSameDayAs: currentDue) }) {
+                modelContext.insert(Bill.makeOccurrence(plan: plan, dueDate: currentDue, calendar: calendar))
+                changed = true
             }
         }
-        if inserted { try modelContext.save() }
+        if changed { try modelContext.save() }
     }
 
     func replaceFutureInstances(for plan: BillPlan, from effectiveDate: Date) throws {

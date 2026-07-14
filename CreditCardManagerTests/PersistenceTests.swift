@@ -74,52 +74,131 @@ final class PersistenceTests: XCTestCase {
         )
         let context = container.mainContext
 
-        let today = Date(timeIntervalSince1970: 1_767_225_600) // 2026-01-01
-        let effectiveDate = Date(timeIntervalSince1970: 1_772_323_200) // 2026-03-01
-        let historyDueDate = Date(timeIntervalSince1970: 1_769_904_000) // 2026-02-01
-        let paidDueDate = effectiveDate // 2026-03-01
-        let editedDueDate = Date(timeIntervalSince1970: 1_775_001_600) // 2026-04-01
-        let ordinaryDueDate = Date(timeIntervalSince1970: 1_777_593_600) // 2026-05-01
+        // 自愈式对账下每个计划最多一条未还账单，currentDue 落在它身上（此处连续 history → 当前期=逾期那条）。
+        // 契约：编辑计划（从「今天」生效重排）时——已还历史、已手动编辑、以及今天及以前的账单一律保留；
+        // 只有「未来多生成」的纯净未还实例才被清掉。
+        let planStart = Date(timeIntervalSince1970: 1_775_001_600)      // 2026-04-01 计划开始
+        let today = Date(timeIntervalSince1970: 1_778_803_200)         // 2026-05-15（当前）
+        let paidAprDue = Date(timeIntervalSince1970: 1_775_001_600)    // 2026-04-01 已还（历史）
+        let overdueDue = Date(timeIntervalSince1970: 1_777_593_600)    // 2026-05-01 逾期未还（当前期）
+        let editedFutureDue = Date(timeIntervalSince1970: 1_782_864_000) // 2026-07-01 已编辑（未来）
+        let strayFutureDue = Date(timeIntervalSince1970: 1_785_542_400)  // 2026-08-01 未来多生成的纯净未还
 
         let plan = BillPlan(
             title: "房租", kind: .life, category: .rent, amountMode: .fixed,
-            fixedAmount: 6500, startDate: today, recurrenceUnit: .month,
+            fixedAmount: 6500, startDate: planStart, recurrenceUnit: .month,
             recurrenceInterval: 1
         )
         context.insert(plan)
 
-        let paidBill = Bill(
-            billingMonth: paidDueDate, amount: 6500, paidAmount: 6500,
-            dueDate: paidDueDate, plan: plan, card: nil
+        let paidApr = Bill(
+            billingMonth: paidAprDue, amount: 6500, paidAmount: 6500,
+            dueDate: paidAprDue, plan: plan, card: nil
+        )
+        let overdueBill = Bill(
+            billingMonth: overdueDue, amount: 6500, dueDate: overdueDue,
+            plan: plan, card: nil
         )
         let editedBill = Bill(
-            billingMonth: editedDueDate, amount: 7000, dueDate: editedDueDate,
+            billingMonth: editedFutureDue, amount: 7000, dueDate: editedFutureDue,
             isEdited: true, plan: plan, card: nil
         )
-        let historyBill = Bill(
-            billingMonth: historyDueDate, amount: 6500, dueDate: historyDueDate,
+        let strayBill = Bill(
+            billingMonth: strayFutureDue, amount: 6500, dueDate: strayFutureDue,
             plan: plan, card: nil
         )
-        let ordinaryBill = Bill(
-            billingMonth: ordinaryDueDate, amount: 6500, dueDate: ordinaryDueDate,
-            plan: plan, card: nil
-        )
-        [paidBill, editedBill, historyBill, ordinaryBill].forEach(context.insert)
+        [paidApr, overdueBill, editedBill, strayBill].forEach(context.insert)
         try context.save()
 
-        let paidID = paidBill.id
+        let paidAprID = paidApr.id
+        let overdueID = overdueBill.id
         let editedID = editedBill.id
-        let historyID = historyBill.id
-        let ordinaryID = ordinaryBill.id
+        let strayID = strayBill.id
 
         let coordinator = BillPlanCoordinator(modelContext: context, calendar: calendar, now: { today })
-        try coordinator.replaceFutureInstances(for: plan, from: effectiveDate)
+        try coordinator.replaceFutureInstances(for: plan, from: today)
 
         let survivingIDs = Set(try context.fetch(FetchDescriptor<Bill>()).map(\.id))
-        XCTAssertTrue(survivingIDs.contains(paidID), "已支付账单应保留")
+        XCTAssertTrue(survivingIDs.contains(paidAprID), "已还历史账单应保留")
+        XCTAssertTrue(survivingIDs.contains(overdueID), "今天及以前的逾期未还账单绝不能被删")
         XCTAssertTrue(survivingIDs.contains(editedID), "已手动编辑账单应保留")
-        XCTAssertTrue(survivingIDs.contains(historyID), "历史账单（早于生效日）应保留")
-        XCTAssertFalse(survivingIDs.contains(ordinaryID), "未支付未编辑的未来账单应被删除并由 reconcile 重建")
+        XCTAssertFalse(survivingIDs.contains(strayID), "未来多生成的纯净未还实例应被清理")
+    }
+
+    /// 守卫专项：一条不在当前期、且早于今天的未还账单（逾期欠款），reconcile 绝不能删。
+    @MainActor
+    func testReconcileNeverDeletesUnpaidBillDatedOnOrBeforeToday() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "GMT")!
+        let container = try ModelContainer(
+            for: CreditCard.self, Bill.self, BillPlan.self,
+            configurations: ModelConfiguration(isStoredInMemoryOnly: true)
+        )
+        let context = container.mainContext
+
+        let planStart = Date(timeIntervalSince1970: 1_775_001_600) // 2026-04-01
+        let today = Date(timeIntervalSince1970: 1_781_481_600)     // 2026-06-15
+        let pastUnpaidDue = Date(timeIntervalSince1970: 1_775_779_200) // 2026-04-10（非周期日、早于今天、未还）
+
+        let plan = BillPlan(
+            title: "房租", kind: .life, category: .rent, amountMode: .fixed,
+            fixedAmount: 6500, startDate: planStart, recurrenceUnit: .month,
+            recurrenceInterval: 1
+        )
+        context.insert(plan)
+        let pastUnpaid = Bill(
+            billingMonth: pastUnpaidDue, amount: 6500, dueDate: pastUnpaidDue,
+            plan: plan, card: nil
+        )
+        context.insert(pastUnpaid)
+        try context.save()
+        let pastUnpaidID = pastUnpaid.id
+
+        try BillPlanCoordinator(modelContext: context, calendar: calendar, now: { today }).reconcile()
+
+        let survivingIDs = Set(try context.fetch(FetchDescriptor<Bill>()).map(\.id))
+        XCTAssertTrue(survivingIDs.contains(pastUnpaidID), "今天及以前的未还账单（逾期欠款）绝不能被对账删除")
+    }
+
+    @MainActor
+    func testBackupRoundTripPreservesLegacyCreditCardBillIdentity() throws {
+        let source = try ModelContainer(
+            for: CreditCard.self, Bill.self, BillPlan.self,
+            configurations: ModelConfiguration(isStoredInMemoryOnly: true)
+        )
+        let sourceContext = source.mainContext
+        let card = CreditCard(
+            bankName: "云鑫银行",
+            nickname: "旧版日常卡",
+            statementDay: 20,
+            dueDay: 8
+        )
+        let billID = UUID()
+        sourceContext.insert(card)
+        sourceContext.insert(Bill(
+            id: billID,
+            billingMonth: Date(timeIntervalSince1970: 1_775_001_600),
+            amount: 888,
+            dueDate: Date(timeIntervalSince1970: 1_777_593_600),
+            card: card
+        ))
+        try sourceContext.save()
+
+        let data = try BillBackupService.exportData(modelContext: sourceContext, now: Date())
+        let document = try BillBackupService.decode(data)
+        let target = try ModelContainer(
+            for: CreditCard.self, Bill.self, BillPlan.self,
+            configurations: ModelConfiguration(isStoredInMemoryOnly: true)
+        )
+        let targetContext = target.mainContext
+
+        XCTAssertEqual(try BillBackupService.restore(document, modelContext: targetContext), 1)
+        let restored = try XCTUnwrap(
+            try targetContext.fetch(FetchDescriptor<Bill>()).first { $0.id == billID }
+        )
+        XCTAssertEqual(restored.displayName, "旧版日常卡")
+        XCTAssertEqual(restored.category, .creditCard)
+        XCTAssertEqual(restored.kind, .creditCard)
     }
 
     func testBillDraftRejectsNegativeAmount() {

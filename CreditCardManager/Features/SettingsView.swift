@@ -1,6 +1,7 @@
 import SwiftData
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 import UserNotifications
 
 struct SettingsView: View {
@@ -20,13 +21,21 @@ struct SettingsView: View {
     @State private var isSchedulingTest = false
     @State private var isUpdatingFaceID = false
     @State private var isDeleting = false
+    @State private var exportFile: BillBackupFile?
+    @State private var showsImporter = false
+    @State private var pendingImport: BillBackupDocumentModel?
+    @AppStorage(AppTheme.storageKey) private var appTheme = AppTheme.system.rawValue
+    @AppStorage(BudgetPreference.key) private var monthlyBudget = 0.0
 
     var body: some View {
         NavigationStack {
             Form {
                 billManagementSection
                 notificationSection
+                appearanceSection
+                budgetSection
                 securitySection
+                backupSection
                 privacySection
                 dataSection
 
@@ -39,19 +48,23 @@ struct SettingsView: View {
                         .multilineTextAlignment(.center)
                         .accessibilityIdentifier("settings.version")
                 }
-
-                if let message {
-                    Section {
-                        Text(message)
-                            .foregroundStyle(message.hasSuffix("重试。") ? .red : .secondary)
-                            .accessibilityIdentifier("settings.message")
-                    }
-                }
             }
             .navigationTitle("我的")
             .onAppear { refreshNotificationStatus() }
             .onChange(of: scenePhase) { _, phase in
                 if phase == .active { refreshNotificationStatus() }
+            }
+            .alert(
+                "提示",
+                isPresented: Binding(
+                    get: { message != nil },
+                    set: { if !$0 { message = nil } }
+                )
+            ) {
+                Button("好", role: .cancel) {}
+            } message: {
+                Text(message ?? "")
+                    .accessibilityIdentifier("settings.message")
             }
             .alert("确定清空全部本地数据？", isPresented: $showsDeleteConfirmation) {
                 Button("清空全部数据", role: .destructive) { clearAllData() }
@@ -59,6 +72,60 @@ struct SettingsView: View {
             } message: {
                 Text("将永久删除所有信用卡、账单计划和历史账单，此操作无法撤销。")
             }
+            .fileExporter(
+                isPresented: Binding(
+                    get: { exportFile != nil },
+                    set: { if !$0 { exportFile = nil } }
+                ),
+                document: exportFile,
+                contentType: .json,
+                defaultFilename: "云鑫账单备份"
+            ) { result in
+                if case .success = result { message = "备份已导出。" }
+                exportFile = nil
+            }
+            .fileImporter(
+                isPresented: $showsImporter,
+                allowedContentTypes: [.json]
+            ) { result in
+                handleImport(result)
+            }
+            .alert(
+                "导入备份",
+                isPresented: Binding(
+                    get: { pendingImport != nil },
+                    set: { if !$0 { pendingImport = nil } }
+                ),
+                presenting: pendingImport
+            ) { document in
+                Button("导入") { performRestore(document) }
+                Button("取消", role: .cancel) {}
+            } message: { document in
+                let billCount = document.plans.reduce(0) { $0 + $1.bills.count } + document.looseBills.count
+                Text("将导入 \(document.plans.count) 个账单计划、\(billCount) 笔账单记录；已存在的会自动跳过，不会覆盖现有数据。")
+            }
+        }
+    }
+
+    private var backupSection: some View {
+        Section {
+            Button {
+                exportBackup()
+            } label: {
+                Label("导出备份", systemImage: "square.and.arrow.up")
+            }
+            .accessibilityIdentifier("settings.export")
+
+            Button {
+                showsImporter = true
+            } label: {
+                Label("导入备份", systemImage: "square.and.arrow.down")
+            }
+            .accessibilityIdentifier("settings.import")
+        } header: {
+            Text("数据备份")
+        } footer: {
+            Text("导出为 JSON 文件，可存到「文件」或发给自己；换手机后导入即可恢复。数据仅在本机，不上传。")
         }
     }
 
@@ -91,9 +158,46 @@ struct SettingsView: View {
                 .accessibilityIdentifier("settings.notification.openSystemSettings")
             }
 
+            NavigationLink {
+                DefaultReminderView()
+            } label: {
+                Label("默认提醒设置", systemImage: "bell.badge")
+            }
+            .accessibilityIdentifier("settings.defaultReminder")
+
             Button("发送 5 秒测试通知") { scheduleTestNotification() }
                 .disabled(!notificationStatus.isAuthorized || isSchedulingTest)
                 .accessibilityIdentifier("settings.notification.test")
+        }
+    }
+
+    private var appearanceSection: some View {
+        Section("外观") {
+            Picker("主题", selection: $appTheme) {
+                ForEach(AppTheme.allCases, id: \.rawValue) { theme in
+                    Text(theme.title).tag(theme.rawValue)
+                }
+            }
+            .accessibilityIdentifier("settings.theme")
+        }
+    }
+
+    private var budgetSection: some View {
+        Section {
+            LabeledContent("每月还款目标") {
+                HStack(spacing: 2) {
+                    Text("¥").foregroundStyle(.secondary)
+                    TextField("不限", value: $monthlyBudget, format: .number)
+                        .keyboardType(.decimalPad)
+                        .multilineTextAlignment(.trailing)
+                        .frame(minWidth: 60, maxWidth: 120)
+                        .accessibilityIdentifier("settings.budget")
+                }
+            }
+        } header: {
+            Text("还款目标")
+        } footer: {
+            Text("设置每月还款目标金额，在「统计」页查看本月应还是否超出目标。填 0 表示不设。")
         }
     }
 
@@ -131,6 +235,58 @@ struct SettingsView: View {
 
     private func refreshNotificationStatus() {
         Task { notificationStatus = await notificationScheduler.authorizationStatus() }
+    }
+
+    private func exportBackup() {
+        message = nil
+        do {
+            let data = try BillBackupService.exportData(modelContext: modelContext, now: Date())
+            exportFile = BillBackupFile(data: data)
+        } catch {
+            message = "导出失败，请稍后重试。"
+        }
+    }
+
+    private func handleImport(_ result: Result<URL, Error>) {
+        message = nil
+        guard case .success(let url) = result else { return }
+        let didAccess = url.startAccessingSecurityScopedResource()
+        defer { if didAccess { url.stopAccessingSecurityScopedResource() } }
+        do {
+            let data = try Data(contentsOf: url)
+            // 先解析校验（含版本校验），弹确认框预览条数，用户确认后再写入
+            pendingImport = try BillBackupService.decode(data)
+        } catch let error as BackupError {
+            message = error.errorDescription
+        } catch {
+            message = "无法读取该备份，请确认是本 App 导出的文件。"
+        }
+    }
+
+    private func performRestore(_ document: BillBackupDocumentModel) {
+        message = nil
+        do {
+            let added = try BillBackupService.restore(document, modelContext: modelContext)
+            Task {
+                do {
+                    try BillPlanCoordinator(modelContext: modelContext).reconcile()
+                } catch {
+                    message = "已导入 \(added) 条记录，但账单更新失败，请重开 App 后再试。"
+                    return
+                }
+                let reminderErrors = await NotificationCoordinator(
+                    modelContext: modelContext,
+                    scheduler: notificationScheduler
+                ).reconcile()
+                if reminderErrors.isEmpty {
+                    message = added > 0 ? "已导入 \(added) 条记录。" : "没有新记录可导入（可能已存在）。"
+                } else {
+                    message = "已导入 \(added) 条记录，但提醒未生效，请稍后重试。"
+                }
+            }
+        } catch {
+            message = "导入失败，数据未改动。\(error.localizedDescription)"
+        }
     }
 
     private func scheduleTestNotification() {
@@ -185,6 +341,53 @@ struct SettingsView: View {
                 message = "清空失败，数据仍保留，请稍后重试。"
             }
         }
+    }
+}
+
+/// 默认提醒设置，存 UserDefaults，新建账单时自动带上。
+enum ReminderDefaults {
+    static let offsetKey = "defaultReminderOffset"
+    static let hourKey = "defaultReminderHour"
+    static let minuteKey = "defaultReminderMinute"
+
+    static var offset: Int { UserDefaults.standard.object(forKey: offsetKey) as? Int ?? 3 }
+    static var hour: Int { UserDefaults.standard.object(forKey: hourKey) as? Int ?? 9 }
+    static var minute: Int { UserDefaults.standard.object(forKey: minuteKey) as? Int ?? 0 }
+}
+
+struct DefaultReminderView: View {
+    @AppStorage(ReminderDefaults.offsetKey) private var offset = 3
+    @AppStorage(ReminderDefaults.hourKey) private var hour = 9
+    @AppStorage(ReminderDefaults.minuteKey) private var minute = 0
+
+    private var timeBinding: Binding<Date> {
+        Binding(
+            get: { Calendar.current.date(from: DateComponents(hour: hour, minute: minute)) ?? Date() },
+            set: {
+                let components = Calendar.current.dateComponents([.hour, .minute], from: $0)
+                hour = components.hour ?? 9
+                minute = components.minute ?? 0
+            }
+        )
+    }
+
+    var body: some View {
+        Form {
+            Section {
+                Picker("提前提醒", selection: $offset) {
+                    ForEach(0...10, id: \.self) { day in
+                        Text(day == 0 ? "当天" : "提前\(day)天").tag(day)
+                    }
+                }
+                .accessibilityIdentifier("defaultReminder.offset")
+                DatePicker("提醒时间", selection: timeBinding, displayedComponents: .hourAndMinute)
+                    .accessibilityIdentifier("defaultReminder.time")
+            } footer: {
+                Text("新建账单时默认使用这里的提醒设置，仍可在每笔账单里单独修改。")
+            }
+        }
+        .navigationTitle("默认提醒")
+        .navigationBarTitleDisplayMode(.inline)
     }
 }
 
