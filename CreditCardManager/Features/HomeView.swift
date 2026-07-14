@@ -2,6 +2,7 @@ import SwiftData
 import SwiftUI
 
 struct HomeView: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Query(sort: \Bill.dueDate) private var bills: [Bill]
 
     private var currentMonthBills: [Bill] {
@@ -42,19 +43,14 @@ struct HomeView: View {
                     List {
                         Section {
                             VStack(spacing: 12) {
-                                HStack(spacing: 12) {
-                                    SummaryCard(
-                                        title: "本月待还",
-                                        amount: outstandingTotal,
-                                        systemImage: "clock",
-                                        identifier: "home.total.outstanding"
-                                    )
-                                    SummaryCard(
-                                        title: "本月已还",
-                                        amount: paidTotal,
-                                        systemImage: "checkmark.circle",
-                                        identifier: "home.total.paid"
-                                    )
+                                if dynamicTypeSize.isAccessibilitySize {
+                                    VStack(spacing: 12) {
+                                        summaryCards
+                                    }
+                                } else {
+                                    HStack(spacing: 12) {
+                                        summaryCards
+                                    }
                                 }
                                 if let nextBill {
                                     Label(
@@ -84,6 +80,22 @@ struct HomeView: View {
         }
     }
 
+    @ViewBuilder
+    private var summaryCards: some View {
+        SummaryCard(
+            title: "本月待还",
+            amount: outstandingTotal,
+            systemImage: "clock",
+            identifier: "home.total.outstanding"
+        )
+        SummaryCard(
+            title: "本月已还",
+            amount: paidTotal,
+            systemImage: "checkmark.circle",
+            identifier: "home.total.paid"
+        )
+    }
+
     private func dueDescription(for bill: Bill) -> String {
         let calendar = Calendar.current
         let days = calendar.dateComponents(
@@ -109,6 +121,8 @@ private struct SummaryCard: View {
             Text(currency(amount))
                 .font(.title2.bold())
                 .minimumScaleFactor(0.7)
+                .lineLimit(2)
+                .accessibilityLabel("\(title)，\(spokenCurrency(amount))")
                 .accessibilityIdentifier(identifier)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -143,11 +157,13 @@ private struct HomeBillRow: View {
                 Text(status.title)
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(status.color)
+                    .accessibilityLabel("账单状态，\(status.title)")
                     .accessibilityIdentifier(status.identifier)
             }
             HStack {
                 Text("剩余 \(currency(remaining))")
                     .font(.subheadline)
+                    .accessibilityLabel("剩余金额，\(spokenCurrency(remaining))")
                     .accessibilityIdentifier("home.bill.remaining")
                 Spacer()
                 Text("应还日 \(bill.dueDate.formatted(.dateTime.month().day()))")
@@ -171,6 +187,10 @@ private func currency(_ amount: Decimal) -> String {
             .precision(.fractionLength(0...2))
             .locale(Locale(identifier: "zh_CN"))
     )
+}
+
+private func spokenCurrency(_ amount: Decimal) -> String {
+    "人民币 \(amount.formatted(.number.precision(.fractionLength(0...2)))) 元"
 }
 
 private extension BillStatus {

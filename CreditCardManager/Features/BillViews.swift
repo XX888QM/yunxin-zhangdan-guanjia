@@ -25,6 +25,7 @@ struct BillListView: View {
                         if !cards.isEmpty {
                             Button("添加账单") { showsAddBill = true }
                                 .buttonStyle(.borderedProminent)
+                                .controlSize(.large)
                                 .accessibilityIdentifier("bill.add")
                         }
                     }
@@ -51,6 +52,7 @@ struct BillListView: View {
                                         repaymentBill = bill
                                     }
                                     .buttonStyle(.bordered)
+                                    .frame(minHeight: 44)
                                     .accessibilityIdentifier("bill.repayment.open")
                                 }
                             }
@@ -160,11 +162,15 @@ private struct BillRow: View {
                 Text(status.title)
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(status.color)
+                    .accessibilityLabel("账单状态，\(status.title)")
                     .accessibilityIdentifier("bill.status")
             }
 
             Text(verbatim: "账单¥\(bill.amount) · 剩余¥\(remaining)")
                 .font(.subheadline)
+                .accessibilityLabel(
+                    "账单金额，\(spokenCurrency(bill.amount))，剩余金额，\(spokenCurrency(remaining))"
+                )
                 .accessibilityIdentifier("bill.remaining")
             Text("应还日 \(bill.dueDate.formatted(date: .numeric, time: .omitted))")
                 .font(.caption)
@@ -426,6 +432,7 @@ struct RepaymentSheet: View {
         Form {
             Section("还款信息") {
                 LabeledContent("待还金额", value: "¥\(remaining)")
+                    .accessibilityLabel("待还金额，\(spokenCurrency(remaining))")
                 TextField("本次还款金额", text: $amountText)
                     .keyboardType(.decimalPad)
                     .accessibilityIdentifier("bill.repayment.amount")
@@ -531,6 +538,10 @@ private func strictDecimal(_ text: String) -> Decimal? {
     scanner.locale = Locale.current
     guard !value.isEmpty, scanner.scanDecimal() != nil, scanner.isAtEnd else { return nil }
     return Decimal(string: value, locale: .current)
+}
+
+private func spokenCurrency(_ amount: Decimal) -> String {
+    "人民币 \(amount.formatted(.number.precision(.fractionLength(0...2)))) 元"
 }
 
 private extension BillStatus {

@@ -1,0 +1,197 @@
+# 信用卡管家开发文档
+
+## 1. 当前技术基线
+
+| 项目 | 当前值 |
+| --- | --- |
+| macOS 开发工具 | Xcode 26.6（17F113） |
+| 工程生成器 | XcodeGen 2.44.1 |
+| Swift | Swift 6 模式；当前工具链 6.3.3 |
+| 最低系统 | iOS 17.0 |
+| UI / 数据 | SwiftUI / SwiftData |
+| 系统能力 | UserNotifications / LocalAuthentication |
+| Bundle ID | `com.yunxin.creditcardmanager` |
+| 版本 | `1.0.0 (1)` |
+| 设备方向 | iPhone 竖屏 |
+
+除 Apple 系统框架外，项目没有第三方运行时或测试依赖。`project.yml` 是工程配置的事实来源，生成的 `CreditCardManager.xcodeproj` 一并纳入 Git，方便直接打开。
+
+## 2. 首次准备
+
+1. 安装并启动 Xcode 26.6，确认已安装可用的 iOS Simulator Runtime。
+2. 安装 XcodeGen 2.44.1：
+
+   ```bash
+   brew install xcodegen
+   xcodegen --version
+   ```
+
+3. 在项目根目录生成工程：
+
+   ```bash
+   xcodegen generate --spec project.yml
+   ```
+
+如果本机没有模拟器运行时，可在 Xcode 的 Settings > Components 安装，也可执行：
+
+```bash
+xcodebuild -downloadPlatform iOS
+```
+
+## 3. 构建与运行
+
+验证模拟器通用构建：
+
+```bash
+xcodebuild build \
+  -project CreditCardManager.xcodeproj \
+  -scheme CreditCardManager \
+  -destination "generic/platform=iOS Simulator"
+```
+
+列出可用模拟器：
+
+```bash
+xcrun simctl list devices available
+```
+
+选择列表中的设备名运行，例如：
+
+```bash
+xcodebuild build \
+  -project CreditCardManager.xcodeproj \
+  -scheme CreditCardManager \
+  -destination "platform=iOS Simulator,name=iPhone 17 Pro Max,OS=26.5"
+```
+
+日常调试推荐在 Xcode 中选择 `CreditCardManager` scheme 后运行。首次启动会请求通知权限；Face ID 仅在用户选择开启时触发身份验证。模拟器可测试界面和数据流程，Face ID、锁屏通知和后台交付应在真机复核。
+
+## 4. 自动化测试
+
+先查看可用模拟器并替换下列 `name` / `OS`，然后执行。
+
+全量单元测试和 UI 测试：
+
+```bash
+rm -rf /tmp/CreditCardManagerDerivedData
+xcodebuild test \
+  -project CreditCardManager.xcodeproj \
+  -scheme CreditCardManager \
+  -destination "platform=iOS Simulator,name=iPhone 17 Pro Max,OS=26.5" \
+  -derivedDataPath /tmp/CreditCardManagerDerivedData
+```
+
+仅运行单元测试：
+
+```bash
+xcodebuild test \
+  -project CreditCardManager.xcodeproj \
+  -scheme CreditCardManager \
+  -destination "platform=iOS Simulator,name=iPhone 17 Pro Max,OS=26.5" \
+  -only-testing:CreditCardManagerTests
+```
+
+仅运行 UI 测试：
+
+```bash
+xcodebuild test \
+  -project CreditCardManager.xcodeproj \
+  -scheme CreditCardManager \
+  -destination "platform=iOS Simulator,name=iPhone 17 Pro Max,OS=26.5" \
+  -only-testing:CreditCardManagerUITests
+```
+
+UI 测试使用内存数据库和本地测试替身，不弹出系统权限框，不会改动真实用户数据或通知。测试启动参数只在 `DEBUG` 编译中生效。
+
+## 5. Release 校验
+
+无需签名的 Release 编译检查：
+
+```bash
+rm -rf /tmp/CreditCardManagerRelease
+xcodebuild build \
+  -project CreditCardManager.xcodeproj \
+  -scheme CreditCardManager \
+  -configuration Release \
+  -destination "generic/platform=iOS" \
+  -derivedDataPath /tmp/CreditCardManagerRelease \
+  CODE_SIGNING_ALLOWED=NO
+```
+
+资源和隐私清单静态检查：
+
+```bash
+plutil -lint CreditCardManager/Resources/PrivacyInfo.xcprivacy
+jq empty CreditCardManager/Resources/Assets.xcassets/AppIcon.appiconset/Contents.json
+sips -g pixelWidth -g pixelHeight -g format -g hasAlpha -g space \
+  CreditCardManager/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png
+```
+
+图标必须是 `1024×1024`、PNG、RGB/RGBA 且完全不透明；`hasAlpha` 应为 `no`。
+
+## 6. 真机签名与运行
+
+项目当前使用 Automatic Signing，开发团队为 `GQ88TJ8DVY`。真机运行前：
+
+1. 用数据线或已配对的无线连接接入 iPhone，并在手机上信任此 Mac、开启开发者模式。
+2. 执行 `xcrun devicectl list devices`，确认目标设备状态为 `connected`。
+3. 在 Xcode 的 Signing & Capabilities 中确认开发团队和 Bundle ID 可用。
+4. 选择真机运行，或用设备标识构建：
+
+   ```bash
+   xcodebuild build \
+     -project CreditCardManager.xcodeproj \
+     -scheme CreditCardManager \
+     -destination "id=<DEVICE_IDENTIFIER>" \
+     -allowProvisioningUpdates
+   ```
+
+不要把个人证书、Provisioning Profile 或 Apple 账号凭据提交到仓库。App Store 归档应由有分发权限的账号在 Xcode 中执行 Product > Archive，并在提交前复核版本号、签名和隐私问卷。
+
+## 7. 目录结构
+
+```text
+CreditCardManager/
+  App/          App 入口、首次引导/锁定状态和四标签根界面
+  Domain/       金额、状态、日期和表单校验规则
+  Features/     首页、卡片、账单、还款、设置和隐私界面
+  Models/       SwiftData 模型
+  Resources/    App Icon、AccentColor 和 PrivacyInfo.xcprivacy
+  Services/     本地通知调度和 Face ID 应用锁
+CreditCardManagerTests/     规则、持久化、通知和会话单元测试
+CreditCardManagerUITests/   端到端 UI 流程测试
+docs/                      产品、开发、审核和测试文档
+project.yml                XcodeGen 工程定义
+```
+
+## 8. 数据、通知和权限约定
+
+- 金额统一使用 `Decimal`，首版仅按人民币汇总。
+- SwiftData 只保存用户手动录入的数据；状态由金额和日期实时计算。
+- 本地提醒标识遵循 `ccm.bill.<UUID>.day.<offset>`，只保留未来最近 60 条。
+- 通知权限只请求提醒和声音，不请求角标。
+- 通知拒绝不影响记账；用户可在设置页跳转系统设置。
+- Face ID 是可选应用锁，不用于支付或登录。
+- 删除账单、卡片或全部数据时，先成功保存数据库变更，再取消对应本地通知，避免数据丢失时提醒也被提前删除。
+
+## 9. 常见问题
+
+### 工程生成后出现非预期 diff
+
+确认使用 XcodeGen 2.44.1。生成后只应由 `project.yml` 决定工程设置。测试 target 必须保留 `GENERATE_INFOPLIST_FILE: YES`，单元测试必须保留中文产品路径对应的显式 `TEST_HOST`，主 target 必须保留英文 `PRODUCT_MODULE_NAME`。
+
+### 找不到模拟器目标
+
+先运行 `xcrun simctl list runtimes` 和 `xcrun simctl list devices available`。安装匹配 Runtime，或把命令中的设备名和系统版本替换为本机真实可用值。
+
+### 真机签名失败
+
+确认设备已连接、开发者模式已开启、团队证书有效且 Bundle ID 未冲突。必要时在 Xcode 账号设置刷新证书和 Profile，再重新生成工程并构建。
+
+### UI 测试残留状态
+
+UI 测试每次启动都会重置专用 UserDefaults suite，并使用内存数据库。若仍遇到模拟器系统状态异常，可先退出测试 App，再执行 `xcrun simctl shutdown <UDID>` 后重新启动模拟器。
+
+### 本地通知没有按预期显示
+
+先在设置页确认通知权限并发送 5 秒测试通知。专注模式、通知摘要、系统通知设置和用户修改系统时间都可能影响显示；本地通知属于 iOS 尽力交付，不应承诺绝对准时。

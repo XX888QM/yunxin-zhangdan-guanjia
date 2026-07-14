@@ -27,6 +27,7 @@ struct CardListView: View {
                             showsAddCard = true
                         }
                         .buttonStyle(.borderedProminent)
+                        .controlSize(.large)
                         .accessibilityIdentifier("card.add")
                     }
                     .accessibilityIdentifier("card.empty")

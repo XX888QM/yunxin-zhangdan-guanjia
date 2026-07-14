@@ -38,12 +38,14 @@ struct OnboardingView: View {
                         }
                     }
                     .buttonStyle(.borderedProminent)
+                    .frame(minHeight: 44)
                     .disabled(isEnablingFaceID)
                     .accessibilityIdentifier("onboarding.faceID.enable")
 
                     Button("暂不开启") {
                         session.completeOnboarding()
                     }
+                    .frame(minHeight: 44)
                     .disabled(isEnablingFaceID)
                     .accessibilityIdentifier("onboarding.faceID.skip")
                 }

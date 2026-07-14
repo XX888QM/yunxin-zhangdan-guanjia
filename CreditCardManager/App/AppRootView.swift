@@ -67,6 +67,7 @@ struct AppRootView: View {
                 startUnlock()
             }
             .buttonStyle(.borderedProminent)
+            .frame(minHeight: 44)
             .disabled(unlockRequestID != nil || appLock.isAuthenticating)
         }
     }
