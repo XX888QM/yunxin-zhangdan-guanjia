@@ -11,7 +11,7 @@
 | UI / 数据 | SwiftUI / SwiftData |
 | 系统能力 | UserNotifications / LocalAuthentication |
 | Bundle ID | `com.yunxin.creditcardmanager` |
-| 版本 | `1.0.0 (1)` |
+| 版本 | `1.0.1 (2)` |
 | 设备方向 | iPhone 竖屏 |
 
 除 Apple 系统框架外，项目没有第三方运行时或测试依赖。`project.yml` 是工程配置的事实来源，生成的 `CreditCardManager.xcodeproj` 一并纳入 Git，方便直接打开。
