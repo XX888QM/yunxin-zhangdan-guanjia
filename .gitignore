@@ -4,3 +4,7 @@ xcuserdata/
 .DS_Store
 *.xcresult
 .codebase-memory/
+
+# SQLite sidecars next to committed fixtures
+*.store-shm
+*.store-wal

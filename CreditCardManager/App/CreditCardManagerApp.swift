@@ -184,6 +184,28 @@ struct CreditCardManagerApp: App {
     }
 
 #if DEBUG
+    /// UI 测试种子：到期日用「今天 + N 天」但钳在当月内，避免月末跨月后
+    /// 「全部待还=7500 / 本月待还=7500」断言失败。
+    private static func seedDueDate(
+        offsetDays: Int,
+        from today: Date,
+        calendar: Calendar
+    ) -> Date {
+        let monthStart = calendar.date(
+            from: calendar.dateComponents([.year, .month], from: today)
+        ) ?? today
+        let monthEnd = calendar.date(
+            byAdding: DateComponents(month: 1, day: -1),
+            to: monthStart
+        ) ?? today
+        let candidate = calendar.date(byAdding: .day, value: offsetDays, to: today) ?? today
+        let clamped = min(
+            calendar.startOfDay(for: candidate),
+            calendar.startOfDay(for: monthEnd)
+        )
+        return max(clamped, calendar.startOfDay(for: monthStart))
+    }
+
     private static func seedDashboard(in container: ModelContainer) {
         let context = ModelContext(container)
         let card = CreditCard(
@@ -205,14 +227,14 @@ struct CreditCardManagerApp: App {
                 id: UUID(uuidString: "00000000-0000-0000-0000-000000000101")!,
                 billingMonth: billingMonth,
                 amount: 1_000,
-                dueDate: calendar.date(byAdding: .day, value: 5, to: today)!,
+                dueDate: seedDueDate(offsetDays: 5, from: today, calendar: calendar),
                 card: card
             ),
             Bill(
                 id: UUID(uuidString: "00000000-0000-0000-0000-000000000102")!,
                 billingMonth: billingMonth,
                 amount: 6_500,
-                dueDate: calendar.date(byAdding: .day, value: 8, to: today)!,
+                dueDate: seedDueDate(offsetDays: 8, from: today, calendar: calendar),
                 title: "房租",
                 category: .rent,
                 card: nil
@@ -221,7 +243,7 @@ struct CreditCardManagerApp: App {
                 id: UUID(uuidString: "00000000-0000-0000-0000-000000000103")!,
                 billingMonth: billingMonth,
                 amount: 0,
-                dueDate: calendar.date(byAdding: .day, value: 3, to: today)!,
+                dueDate: seedDueDate(offsetDays: 3, from: today, calendar: calendar),
                 title: "招行信用卡",
                 amountPending: true,
                 card: card
@@ -231,7 +253,7 @@ struct CreditCardManagerApp: App {
                 billingMonth: billingMonth,
                 amount: 200,
                 paidAmount: 200,
-                dueDate: calendar.date(byAdding: .day, value: 10, to: today)!,
+                dueDate: seedDueDate(offsetDays: 10, from: today, calendar: calendar),
                 card: card
             )
         ]

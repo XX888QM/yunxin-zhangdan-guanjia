@@ -1,0 +1,149 @@
+{
+  "exportedAt" : "2026-07-24T07:36:41Z",
+  "looseBills" : [
+    {
+      "amount" : 380,
+      "amountPending" : false,
+      "billingMonth" : "2026-07-01T07:00:00Z",
+      "categoryRaw" : "custom",
+      "dueDate" : "2026-07-30T07:00:00Z",
+      "id" : "9150779B-E074-44CA-97FD-D26735B34085",
+      "isEdited" : false,
+      "isSkipped" : false,
+      "note" : "年检 + 尾气",
+      "paidAmount" : 0,
+      "title" : "车辆年检"
+    }
+  ],
+  "plans" : [
+    {
+      "amountModeRaw" : "fixed",
+      "bills" : [
+        {
+          "amount" : 120,
+          "amountPending" : false,
+          "billingMonth" : "2026-03-01T08:00:00Z",
+          "categoryRaw" : "broadband",
+          "dueDate" : "2026-03-10T07:00:00Z",
+          "id" : "176D962D-8059-41E4-A759-10D8046D7795",
+          "isEdited" : false,
+          "isSkipped" : false,
+          "note" : "3 月宽带",
+          "paidAmount" : 120,
+          "title" : "宽带"
+        },
+        {
+          "amount" : 120,
+          "amountPending" : false,
+          "billingMonth" : "2026-04-01T07:00:00Z",
+          "categoryRaw" : "broadband",
+          "dueDate" : "2026-04-10T07:00:00Z",
+          "id" : "71FC7DE3-D74E-41FC-BFD1-5AC8AB823A16",
+          "isEdited" : false,
+          "isSkipped" : false,
+          "note" : "4 月宽带",
+          "paidAmount" : 0,
+          "title" : "宽带"
+        }
+      ],
+      "categoryRaw" : "broadband",
+      "fixedAmount" : 120,
+      "id" : "E91F436F-1D2E-422A-9191-FEED4783234B",
+      "isActive" : true,
+      "kindRaw" : "life",
+      "note" : "联通 1000M",
+      "recurrenceInterval" : 2,
+      "recurrenceUnitRaw" : "month",
+      "reminderHour" : 9,
+      "reminderMinute" : 0,
+      "reminderOffsetsRaw" : "7,3,1,0",
+      "startDate" : "2026-03-10T07:00:00Z",
+      "title" : "宽带"
+    },
+    {
+      "amountModeRaw" : "fixed",
+      "bills" : [
+        {
+          "amount" : 3500,
+          "amountPending" : false,
+          "billingMonth" : "2026-07-01T07:00:00Z",
+          "categoryRaw" : "rent",
+          "dueDate" : "2026-07-17T07:00:00Z",
+          "id" : "511833C7-5677-4DFB-BB58-71BE02663CD4",
+          "isEdited" : true,
+          "isSkipped" : false,
+          "note" : "7 月房租，房东同意延两天",
+          "paidAmount" : 0,
+          "title" : "房租"
+        },
+        {
+          "amount" : 3500,
+          "amountPending" : false,
+          "billingMonth" : "2026-06-01T07:00:00Z",
+          "categoryRaw" : "rent",
+          "dueDate" : "2026-06-15T07:00:00Z",
+          "id" : "3B6701B7-CAA7-4026-BBB8-05DEE9FD1D78",
+          "isEdited" : false,
+          "isSkipped" : false,
+          "note" : "6 月房租",
+          "paidAmount" : 0,
+          "title" : "房租"
+        },
+        {
+          "amount" : 3500,
+          "amountPending" : false,
+          "billingMonth" : "2026-05-01T07:00:00Z",
+          "categoryRaw" : "rent",
+          "dueDate" : "2026-05-15T07:00:00Z",
+          "id" : "9B6BA801-82D9-4B66-BBAF-25ED47FC78A5",
+          "isEdited" : false,
+          "isSkipped" : false,
+          "note" : "5 月房租，先付一半",
+          "paidAmount" : 1500,
+          "title" : "房租"
+        },
+        {
+          "amount" : 3500,
+          "amountPending" : false,
+          "billingMonth" : "2026-04-01T07:00:00Z",
+          "categoryRaw" : "rent",
+          "dueDate" : "2026-04-15T07:00:00Z",
+          "id" : "702BCADF-EDD1-42F8-B7F5-891498F3C86C",
+          "isEdited" : false,
+          "isSkipped" : false,
+          "note" : "4 月房租",
+          "paidAmount" : 3500,
+          "title" : "房租"
+        },
+        {
+          "amount" : 3500,
+          "amountPending" : false,
+          "billingMonth" : "2026-08-01T07:00:00Z",
+          "categoryRaw" : "rent",
+          "dueDate" : "2026-08-15T07:00:00Z",
+          "id" : "8E88CD70-C252-4668-9F24-CC069C297E8F",
+          "isEdited" : false,
+          "isSkipped" : false,
+          "note" : "8 月房租",
+          "paidAmount" : 0,
+          "title" : "房租"
+        }
+      ],
+      "categoryRaw" : "rent",
+      "fixedAmount" : 3500,
+      "id" : "E98A37FD-0342-478C-A729-69536CE2D429",
+      "isActive" : true,
+      "kindRaw" : "life",
+      "note" : "押一付三，月付",
+      "payeeName" : "房东王先生",
+      "recurrenceInterval" : 1,
+      "recurrenceUnitRaw" : "month",
+      "reminderHour" : 9,
+      "reminderMinute" : 0,
+      "reminderOffsetsRaw" : "7,3,1,0",
+      "startDate" : "2026-03-15T07:00:00Z",
+      "title" : "房租"
+    }
+  ],
+  "version" : 1
+}

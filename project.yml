@@ -40,7 +40,15 @@ targets:
     type: bundle.unit-test
     platform: iOS
     sources:
-      - CreditCardManagerTests
+      # 测试源码；Fixtures 不进编译，改走 resources buildPhase
+      - path: CreditCardManagerTests
+        excludes:
+          - Fixtures/**
+      # 真实迁移彩排 fixture：复制进测试 Bundle（禁止 #filePath 旁路）
+      - path: CreditCardManagerTests/Fixtures/pre-schema-v2-rehearsal.store
+        buildPhase: resources
+      - path: CreditCardManagerTests/Fixtures/rehearsal-v1-backup.json
+        buildPhase: resources
     settings:
       base:
         GENERATE_INFOPLIST_FILE: YES
