@@ -213,6 +213,119 @@ final class CreditCardManagerUITests: XCTestCase {
     }
 
     @MainActor
+    func testReminderSettingsOverdueFrequencyPrivacyPreviewAndPersistence() {
+        executionTimeAllowance = 120
+        let app = XCUIApplication()
+        app.launchArguments = ["-ui-testing", "-ui-notifications-authorized"]
+        app.launch()
+        completeOnboarding(in: app)
+
+        app.tabBars.buttons["我的"].tap()
+        let reminderEntry = app.descendants(matching: .any)["settings.defaultReminder"]
+        XCTAssertTrue(reminderEntry.waitForExistence(timeout: 5))
+        reminderEntry.tap()
+
+        XCTAssertTrue(app.navigationBars["提醒设置"].waitForExistence(timeout: 5))
+
+        // navigationLink Picker：点入列表选一项
+        selectNavigationPickerOption(
+            identifier: "notification.settings.overdueFrequency",
+            option: "每天一次",
+            in: app
+        )
+        selectNavigationPickerOption(
+            identifier: "notification.settings.privacyMode",
+            option: "隐藏名称和金额",
+            in: app
+        )
+
+        let preview = app.descendants(matching: .any)["notification.settings.preview"]
+        XCTAssertTrue(preview.waitForExistence(timeout: 5))
+        assertFullyPrivatePreview(preview.label)
+
+        let countLabel = app.descendants(matching: .any)["notification.settings.scheduledCount"]
+        XCTAssertTrue(countLabel.waitForExistence(timeout: 5))
+        XCTAssertTrue(countLabel.label.contains("最多 60 条"))
+
+        // 快速连续切换隐私模式，最终以最后一次为准
+        selectNavigationPickerOption(
+            identifier: "notification.settings.privacyMode",
+            option: "显示名称和金额",
+            in: app
+        )
+        selectNavigationPickerOption(
+            identifier: "notification.settings.privacyMode",
+            option: "显示名称，隐藏金额",
+            in: app
+        )
+        selectNavigationPickerOption(
+            identifier: "notification.settings.privacyMode",
+            option: "隐藏名称和金额",
+            in: app
+        )
+        assertFullyPrivatePreview(
+            app.descendants(matching: .any)["notification.settings.preview"].label
+        )
+
+        // 返回再进入，UserDefaults 保留
+        app.navigationBars.buttons.firstMatch.tap()
+        XCTAssertTrue(reminderEntry.waitForExistence(timeout: 5))
+        reminderEntry.tap()
+        XCTAssertTrue(app.navigationBars["提醒设置"].waitForExistence(timeout: 5))
+        let previewAgain = app.descendants(matching: .any)["notification.settings.preview"]
+        XCTAssertTrue(previewAgain.waitForExistence(timeout: 5))
+        assertFullyPrivatePreview(previewAgain.label)
+
+        app.navigationBars.buttons.firstMatch.tap()
+        let testButton = app.buttons["settings.notification.test"]
+        XCTAssertTrue(testButton.waitForExistence(timeout: 5))
+        XCTAssertTrue(testButton.isEnabled)
+    }
+
+    @MainActor
+    private func selectNavigationPickerOption(
+        identifier: String,
+        option: String,
+        in app: XCUIApplication
+    ) {
+        let picker = app.descendants(matching: .any)[identifier]
+        XCTAssertTrue(picker.waitForExistence(timeout: 5), "找不到 \(identifier)")
+        // 可能需要滚动才能看到下方 Picker
+        if !picker.isHittable {
+            app.swipeUp()
+        }
+        picker.tap()
+        let choice = app.buttons[option].firstMatch.exists
+            ? app.buttons[option].firstMatch
+            : app.staticTexts[option].firstMatch
+        XCTAssertTrue(choice.waitForExistence(timeout: 5), "找不到选项 \(option)")
+        choice.tap()
+        // navigationLink Picker 选中后有时仍停在选项页，手动返回
+        if !app.navigationBars["提醒设置"].waitForExistence(timeout: 2) {
+            let back = app.navigationBars.buttons.firstMatch
+            if back.waitForExistence(timeout: 2) {
+                back.tap()
+            }
+        }
+        XCTAssertTrue(
+            app.navigationBars["提醒设置"].waitForExistence(timeout: 5),
+            "选择 \(option) 后应回到提醒设置"
+        )
+    }
+
+    private func assertFullyPrivatePreview(_ label: String, file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertTrue(
+            label.contains("你有一笔账单即将到期") || label.contains("请打开 App 查看"),
+            "完全隐藏模式预览应显示通用文案，实际=\(label)",
+            file: file,
+            line: line
+        )
+        XCTAssertFalse(label.contains("房租"), "完全隐藏不得出现账单名称", file: file, line: line)
+        XCTAssertFalse(label.contains("¥"), "完全隐藏不得出现金额", file: file, line: line)
+        XCTAssertFalse(label.contains("6500"), file: file, line: line)
+    }
+
+    @MainActor
     func testPrivacyFaceIDAndConfirmedDeleteAllData() {
         let app = XCUIApplication()
         app.launchArguments = [

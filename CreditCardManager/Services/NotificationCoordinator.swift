@@ -7,14 +7,20 @@ struct NotificationCoordinator {
     let modelContext: ModelContext
     let scheduler: NotificationScheduler
 
-    func reconcile() async -> [Error] {
+    func reconcile() async -> NotificationReconcileReport {
         do {
             let snapshots = try modelContext.fetch(FetchDescriptor<Bill>())
                 .filter { !$0.isSkipped && ($0.amountPending || BillRules.remaining(amount: $0.amount, paid: $0.paidAmount) > 0) }
                 .map(BillReminderSnapshot.init(bill:))
             return await scheduler.reconcile(snapshots)
         } catch {
-            return [error]
+            var report = NotificationReconcileReport()
+            report.failures.append(NotificationReconcileFailure(
+                billID: UUID(),
+                identifier: "",
+                message: error.localizedDescription
+            ))
+            return report
         }
     }
 }

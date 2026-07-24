@@ -159,9 +159,9 @@ struct SettingsView: View {
             }
 
             NavigationLink {
-                DefaultReminderView()
+                ReminderSettingsView(notificationScheduler: notificationScheduler)
             } label: {
-                Label("默认提醒设置", systemImage: "bell.badge")
+                Label("提醒设置", systemImage: "bell.badge")
             }
             .accessibilityIdentifier("settings.defaultReminder")
 
@@ -367,10 +367,43 @@ enum ReminderDefaults {
     static var minute: Int { UserDefaults.standard.object(forKey: minuteKey) as? Int ?? 0 }
 }
 
-struct DefaultReminderView: View {
+/// 提醒设置：默认提前提醒 + 逾期频率 + 通知隐私 + 预览与已安排数量。
+struct ReminderSettingsView: View {
+    @Environment(\.modelContext) private var modelContext
+    let notificationScheduler: NotificationScheduler
+
     @AppStorage(ReminderDefaults.offsetKey) private var offset = 3
     @AppStorage(ReminderDefaults.hourKey) private var hour = 9
     @AppStorage(ReminderDefaults.minuteKey) private var minute = 0
+    @AppStorage(NotificationPreferences.overdueFrequencyKey) private var overdueFrequencyRaw =
+        OverdueReminderFrequency.dailyOnce.rawValue
+    @AppStorage(NotificationPreferences.privacyModeKey) private var privacyModeRaw =
+        NotificationPrivacyMode.hideAmount.rawValue
+
+    @State private var scheduledCount = 0
+    @State private var isUpdating = false
+    @State private var message: String?
+    @State private var updateGeneration = 0
+
+    private var overdueFrequency: Binding<OverdueReminderFrequency> {
+        Binding(
+            get: { OverdueReminderFrequency(rawValue: overdueFrequencyRaw) ?? .dailyOnce },
+            set: { newValue in
+                overdueFrequencyRaw = newValue.rawValue
+                schedulePreferenceReconcile()
+            }
+        )
+    }
+
+    private var privacyMode: Binding<NotificationPrivacyMode> {
+        Binding(
+            get: { NotificationPrivacyMode(rawValue: privacyModeRaw) ?? .hideAmount },
+            set: { newValue in
+                privacyModeRaw = newValue.rawValue
+                schedulePreferenceReconcile()
+            }
+        )
+    }
 
     private var timeBinding: Binding<Date> {
         Binding(
@@ -380,6 +413,12 @@ struct DefaultReminderView: View {
                 hour = components.hour ?? 9
                 minute = components.minute ?? 0
             }
+        )
+    }
+
+    private var preview: (title: String, body: String) {
+        NotificationContentFormatter.preview(
+            privacy: NotificationPrivacyMode(rawValue: privacyModeRaw) ?? .hideAmount
         )
     }
 
@@ -394,14 +433,102 @@ struct DefaultReminderView: View {
                 .accessibilityIdentifier("defaultReminder.offset")
                 DatePicker("提醒时间", selection: timeBinding, displayedComponents: .hourAndMinute)
                     .accessibilityIdentifier("defaultReminder.time")
+            } header: {
+                Text("默认提醒")
             } footer: {
-                Text("新建账单时默认使用这里的提醒设置，仍可在每笔账单里单独修改。")
+                Text("这两个值只作为新建账单的默认值，每笔计划仍可单独修改。")
+            }
+
+            Section {
+                Picker("逾期提醒频率", selection: overdueFrequency) {
+                    ForEach(OverdueReminderFrequency.allCases, id: \.self) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }
+                .pickerStyle(.navigationLink)
+                .accessibilityIdentifier("notification.settings.overdueFrequency")
+            } header: {
+                Text("逾期提醒")
+            } footer: {
+                Text("默认每天提醒一次；也可选择每两天一次、每天三次或关闭逾期重复提醒。到期前提醒不受影响。")
+            }
+
+            Section {
+                Picker("通知内容", selection: privacyMode) {
+                    ForEach(NotificationPrivacyMode.allCases, id: \.self) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }
+                .pickerStyle(.navigationLink)
+                .accessibilityIdentifier("notification.settings.privacyMode")
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(preview.title).font(.headline)
+                    Text(preview.body).font(.subheadline).foregroundStyle(.secondary)
+                }
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("notification.settings.preview")
+            } header: {
+                Text("通知内容隐私")
+            }
+
+            Section {
+                Text("当前已安排 \(scheduledCount) 条提醒（最多 60 条）")
+                    .accessibilityIdentifier("notification.settings.scheduledCount")
+                if isUpdating {
+                    HStack {
+                        ProgressView()
+                        Text("正在更新提醒…")
+                    }
+                    .accessibilityIdentifier("notification.settings.updating")
+                }
+            } header: {
+                Text("状态")
             }
         }
-        .navigationTitle("默认提醒")
+        .navigationTitle("提醒设置")
         .navigationBarTitleDisplayMode(.inline)
+        .task { await refreshScheduledCount() }
+        .alert(
+            "提示",
+            isPresented: Binding(
+                get: { message != nil },
+                set: { if !$0 { message = nil } }
+            )
+        ) {
+            Button("好", role: .cancel) {}
+        } message: {
+            Text(message ?? "")
+        }
+    }
+
+    private func schedulePreferenceReconcile() {
+        updateGeneration += 1
+        let generation = updateGeneration
+        isUpdating = true
+        Task {
+            // 快速连点：只让最后一次生效
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            guard generation == updateGeneration else { return }
+            let report = await NotificationCoordinator(
+                modelContext: modelContext,
+                scheduler: notificationScheduler
+            ).reconcile()
+            guard generation == updateGeneration else { return }
+            isUpdating = false
+            await refreshScheduledCount()
+            if !report.failures.isEmpty {
+                message = "部分提醒更新失败，请稍后重试。"
+            }
+        }
+    }
+
+    private func refreshScheduledCount() async {
+        scheduledCount = await notificationScheduler.scheduledBillReminderCount()
     }
 }
+
+/// 兼容旧类型名。
+typealias DefaultReminderView = ReminderSettingsView
 
 struct PrivacyPolicyView: View {
     var body: some View {
@@ -425,7 +552,9 @@ struct PrivacyPolicyView: View {
             }
 
             Section("本地通知") {
-                Text("还款提醒由 iOS 在本机安排，内容仅含账单名称、日期与待还金额，不含手机号、保单号等参考字段。专注模式、通知摘要或系统通知设置可能影响显示时间。")
+                Text("还款提醒由 iOS 在本机安排。默认每天提醒一次，可改为每两天一次、每天三次或关闭逾期重复提醒；默认隐藏金额，也可完全隐藏账单名称与金额。")
+                Text("通知不含手机号、卡号、宽带账号、保单号、收款人或自定义参考信息。设置改变后本地提醒会立即差量重排，最多保留 60 条待发提醒并按多账单公平分配。")
+                Text("专注模式、通知摘要或系统通知设置可能影响显示时间。")
             }
 
             Section("您的控制") {

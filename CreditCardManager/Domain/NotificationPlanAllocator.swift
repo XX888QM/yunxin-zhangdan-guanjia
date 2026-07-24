@@ -1,0 +1,142 @@
+import Foundation
+
+enum ReminderKind: String, Sendable, Equatable {
+    case preDue
+    case overdue
+}
+
+/// 单条可排提醒计划。
+struct ReminderPlan: Sendable, Equatable {
+    let billID: UUID
+    let kind: ReminderKind
+    let identifier: String
+    let fireDate: Date
+    let title: String
+    let body: String
+}
+
+/// 60 条待发通知的公平分配（纯逻辑、确定性）。
+enum NotificationPlanAllocator {
+    static let defaultLimit = 60
+
+    /// - 第一轮：每笔账单保证最近一条（优先到期前，否则逾期）
+    /// - 第二轮起：按账单轮询补到期前提醒
+    /// - 最后：轮询补逾期提醒
+    static func select(plans: [ReminderPlan], limit: Int = defaultLimit) -> [ReminderPlan] {
+        guard limit > 0, !plans.isEmpty else { return [] }
+
+        let byBill = Dictionary(grouping: plans, by: \.billID)
+        let billIDs = byBill.keys.sorted { a, b in
+            let aEarliest = byBill[a]!.map(\.fireDate).min()!
+            let bEarliest = byBill[b]!.map(\.fireDate).min()!
+            if aEarliest != bEarliest { return aEarliest < bEarliest }
+            return a.uuidString < b.uuidString
+        }
+
+        var selected: [ReminderPlan] = []
+        var selectedIDs = Set<String>()
+        var remainingByBill: [UUID: (preDue: [ReminderPlan], overdue: [ReminderPlan])] = [:]
+
+        for billID in billIDs {
+            let all = byBill[billID]!
+            let preDue = all.filter { $0.kind == .preDue }
+                .sorted { ($0.fireDate, $0.identifier) < ($1.fireDate, $1.identifier) }
+            let overdue = all.filter { $0.kind == .overdue }
+                .sorted { ($0.fireDate, $0.identifier) < ($1.fireDate, $1.identifier) }
+            remainingByBill[billID] = (preDue, overdue)
+        }
+
+        // 第一轮：每笔一条「首选」
+        var firstPicks: [(billID: UUID, plan: ReminderPlan)] = []
+        for billID in billIDs {
+            guard var buckets = remainingByBill[billID] else { continue }
+            let pick: ReminderPlan?
+            if let first = buckets.preDue.first {
+                pick = first
+                buckets.preDue.removeFirst()
+            } else if let first = buckets.overdue.first {
+                pick = first
+                buckets.overdue.removeFirst()
+            } else {
+                pick = nil
+            }
+            remainingByBill[billID] = buckets
+            if let pick {
+                firstPicks.append((billID, pick))
+            }
+        }
+
+        // 账单数 > limit：按首选 fireDate 取最早 limit 笔
+        let orderedFirst = firstPicks.sorted {
+            if $0.plan.fireDate != $1.plan.fireDate {
+                return $0.plan.fireDate < $1.plan.fireDate
+            }
+            return $0.plan.identifier < $1.plan.identifier
+        }
+        for item in orderedFirst.prefix(limit) {
+            append(item.plan, to: &selected, ids: &selectedIDs)
+        }
+        if selected.count >= limit { return selected }
+
+        // 第二轮及以后：轮询到期前提醒
+        roundRobin(
+            billOrder: billIDs,
+            remainingByBill: &remainingByBill,
+            pickPreDue: true,
+            selected: &selected,
+            selectedIDs: &selectedIDs,
+            limit: limit
+        )
+        if selected.count >= limit { return selected }
+
+        // 最后：轮询逾期
+        roundRobin(
+            billOrder: billIDs,
+            remainingByBill: &remainingByBill,
+            pickPreDue: false,
+            selected: &selected,
+            selectedIDs: &selectedIDs,
+            limit: limit
+        )
+        return selected
+    }
+
+    private static func append(
+        _ plan: ReminderPlan,
+        to selected: inout [ReminderPlan],
+        ids: inout Set<String>
+    ) {
+        guard !ids.contains(plan.identifier) else { return }
+        selected.append(plan)
+        ids.insert(plan.identifier)
+    }
+
+    private static func roundRobin(
+        billOrder: [UUID],
+        remainingByBill: inout [UUID: (preDue: [ReminderPlan], overdue: [ReminderPlan])],
+        pickPreDue: Bool,
+        selected: inout [ReminderPlan],
+        selectedIDs: inout Set<String>,
+        limit: Int
+    ) {
+        var progressed = true
+        while selected.count < limit, progressed {
+            progressed = false
+            for billID in billOrder {
+                guard selected.count < limit else { break }
+                guard var buckets = remainingByBill[billID] else { continue }
+                let next: ReminderPlan?
+                if pickPreDue {
+                    next = buckets.preDue.isEmpty ? nil : buckets.preDue.removeFirst()
+                } else {
+                    next = buckets.overdue.isEmpty ? nil : buckets.overdue.removeFirst()
+                }
+                remainingByBill[billID] = buckets
+                if let next {
+                    append(next, to: &selected, ids: &selectedIDs)
+                    progressed = true
+                }
+            }
+        }
+    }
+}

@@ -1114,12 +1114,17 @@ final class PersistenceTests: XCTestCase {
         XCTAssertTrue(center.pending.allSatisfy {
             $0.identifier.contains(remainingBill.id.uuidString)
         })
+        XCTAssertFalse(center.pending.contains {
+            $0.identifier.contains(skippedBill.id.uuidString)
+        })
         XCTAssertTrue(center.removedDeliveredIDs.contains {
             $0.contains(skippedBill.id.uuidString)
         })
-        XCTAssertFalse(center.removedDeliveredIDs.contains {
-            $0.contains(remainingBill.id.uuidString)
-        })
+        // 差量 reconcile 会清理成功账单的 stale delivered（含未入选的逾期槽位），
+        // 但不得清空其他账期的 pending。
+        XCTAssertFalse(center.pending.isEmpty)
+        XCTAssertFalse(center.events.contains("removeAllPending"))
+        XCTAssertFalse(center.events.contains("removeAllDelivered"))
     }
 }
 
