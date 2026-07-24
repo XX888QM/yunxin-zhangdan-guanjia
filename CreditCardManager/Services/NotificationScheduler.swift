@@ -427,13 +427,27 @@ final class NotificationScheduler {
         }
     }
 
-    func reconcile(_ snapshots: [BillReminderSnapshot]) async -> NotificationReconcileReport {
+    /// - Parameters:
+    ///   - snapshots: 仍需安排提醒的账期（参与 60 条分配与差量 upsert）
+    ///   - cleanupOnlyBillIDs: 已还清/已跳过等只需清理通知的账期；不参与分配。
+    ///     若某 id 同时出现在 snapshots 中，以 snapshots 为准，不清理。
+    func reconcile(
+        _ snapshots: [BillReminderSnapshot],
+        cleanupOnlyBillIDs: Set<UUID> = []
+    ) async -> NotificationReconcileReport {
         await enqueueMutation { [self] in
-            await performReconcile(snapshots)
+            await performReconcile(snapshots, cleanupOnlyBillIDs: cleanupOnlyBillIDs)
         }.value
     }
 
-    private func performReconcile(_ snapshots: [BillReminderSnapshot]) async -> NotificationReconcileReport {
+    private func performReconcile(
+        _ snapshots: [BillReminderSnapshot],
+        cleanupOnlyBillIDs: Set<UUID>
+    ) async -> NotificationReconcileReport {
+        let snapshotBillIDs = Set(snapshots.map(\.billID))
+        // snapshots 优先：同一 billID 不得在本轮被 cleanup 删掉新安排
+        let effectiveCleanup = cleanupOnlyBillIDs.subtracting(snapshotBillIDs)
+
         let preferences = preferencesProvider()
         let allPlans = snapshots.flatMap { plans(for: $0, preferences: preferences) }
         let selectedPlans = NotificationPlanAllocator.select(plans: allPlans)
@@ -536,16 +550,13 @@ final class NotificationScheduler {
 
         // delivered：成功账单清 stale + 成功 upsert 的同 id 旧内容；
         // snapshots 中 target=0 的账单也要清（如逾期关闭后仅剩历史 overdue）
-        let snapshotBillIDs = Set(snapshots.map(\.billID))
         let successfulSnapshotBills = snapshotBillIDs.subtracting(failedBillIDs)
-        // 成功且不在 snapshot 中的“仅 stale”账单通过 stale pending 已处理；delivered 全量 id 清理
         var deliveredCleanup = Set(staleIDs)
         for billID in successfulSnapshotBills {
             for id in Self.allPossibleIdentifiers(for: billID) where !targetIDs.contains(id) {
                 deliveredCleanup.insert(id)
             }
         }
-        // 成功 upsert 的 identifier：清掉通知中心同 id 旧 delivered
         let successfulUpsertIDs = committedUpsertIDs.filter { id in
             guard let billID = Self.billID(fromIdentifier: id) else { return false }
             return !failedBillIDs.contains(billID)
@@ -558,6 +569,19 @@ final class NotificationScheduler {
         }
         if !deliveredCleanup.isEmpty {
             center.removeDelivered(ids: Array(deliveredCleanup))
+        }
+
+        // 已还清 / 已跳过：清全部 pending + delivered（含仅存在于通知中心、不在 pending 的）
+        // 不碰 ccm.test；不碰仍在 snapshots 中的账单
+        // pending 若已在 stale 阶段删除，removedCount 不再重复累计
+        for billID in effectiveCleanup {
+            let ids = Self.allPossibleIdentifiers(for: billID)
+            let notYetCountedPending = existing.filter {
+                ids.contains($0.identifier) && !staleIDs.contains($0.identifier)
+            }.count
+            report.removedCount += notYetCountedPending
+            center.removePending(ids: ids)
+            center.removeDelivered(ids: ids)
         }
 
         return report

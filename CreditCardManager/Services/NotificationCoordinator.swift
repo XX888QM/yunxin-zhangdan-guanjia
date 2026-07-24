@@ -9,10 +9,18 @@ struct NotificationCoordinator {
 
     func reconcile() async -> NotificationReconcileReport {
         do {
-            let snapshots = try modelContext.fetch(FetchDescriptor<Bill>())
-                .filter { !$0.isSkipped && ($0.amountPending || BillRules.remaining(amount: $0.amount, paid: $0.paidAmount) > 0) }
-                .map(BillReminderSnapshot.init(bill:))
-            return await scheduler.reconcile(snapshots)
+            let allBills = try modelContext.fetch(FetchDescriptor<Bill>())
+            var snapshots: [BillReminderSnapshot] = []
+            var cleanupOnlyBillIDs = Set<UUID>()
+            for bill in allBills {
+                if Self.needsReminder(bill) {
+                    snapshots.append(BillReminderSnapshot(bill: bill))
+                } else {
+                    // 已跳过或已还清：只清理，不参与 60 条分配
+                    cleanupOnlyBillIDs.insert(bill.id)
+                }
+            }
+            return await scheduler.reconcile(snapshots, cleanupOnlyBillIDs: cleanupOnlyBillIDs)
         } catch {
             var report = NotificationReconcileReport()
             report.failures.append(NotificationReconcileFailure(
@@ -23,6 +31,13 @@ struct NotificationCoordinator {
             ))
             return report
         }
+    }
+
+    /// 未跳过且（金额待填或仍有待还）→ 需要安排提醒。
+    static func needsReminder(_ bill: Bill) -> Bool {
+        guard !bill.isSkipped else { return false }
+        if bill.amountPending { return true }
+        return BillRules.remaining(amount: bill.amount, paid: bill.paidAmount) > 0
     }
 }
 
