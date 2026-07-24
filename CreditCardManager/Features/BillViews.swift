@@ -255,6 +255,7 @@ struct RepaymentSheet: View {
             Section("还款信息") {
                 LabeledContent("待还金额", value: "¥\(remaining)")
                     .accessibilityLabel("待还金额，\(spokenCurrency(remaining))")
+                    .accessibilityIdentifier("bill.repayment.remaining")
                 TextField("本次还款金额", text: $amountText)
                     .keyboardType(.decimalPad)
                     .accessibilityIdentifier("bill.repayment.amount")
@@ -265,6 +266,21 @@ struct RepaymentSheet: View {
                         .accessibilityIdentifier("bill.repayment.error")
                 }
             }
+#if DEBUG
+            if ProcessInfo.processInfo.arguments.contains("-ui-testing"),
+               ProcessInfo.processInfo.arguments.contains("-ui-enable-window-shield-test-trigger")
+                || ProcessInfo.processInfo.arguments.contains("-ui-show-privacy-shield") {
+                Section {
+                    Button("测试：显示窗口隐私遮罩") {
+                        NotificationCenter.default.post(
+                            name: PrivacyShieldTestTrigger.showNotification,
+                            object: nil
+                        )
+                    }
+                    .accessibilityIdentifier("ui.trigger.windowShield")
+                }
+            }
+#endif
             if isSaving {
                 Section {
                     ProgressView("正在同步还款提醒…")
@@ -274,6 +290,7 @@ struct RepaymentSheet: View {
         }
         .navigationTitle("记录还款")
         .navigationBarTitleDisplayMode(.inline)
+        .accessibilityIdentifier("repayment.sheet")
         .toolbar {
             ToolbarItem(placement: .cancellationAction) {
                 Button("取消") { dismiss() }
@@ -732,8 +749,13 @@ struct BillPlanFormView: View {
                         .multilineTextAlignment(.trailing)
                         .accessibilityIdentifier("plan.form.bankCard")
                         .onChange(of: bankCardNumber) { _, newValue in
-                            if let maxDigits = field1.maxDigits, newValue.count > maxDigits {
-                                bankCardNumber = String(newValue.prefix(maxDigits))
+                            // 仅数字字段实时剥除非 ASCII 数字；宽带/保险/自定义保留中间空格
+                            let sanitized = SensitiveReferenceFormatter.sanitizeLiveInput(
+                                newValue,
+                                category: category
+                            )
+                            if sanitized != newValue {
+                                bankCardNumber = sanitized
                             }
                         }
                 }
@@ -746,12 +768,12 @@ struct BillPlanFormView: View {
                 }
             }
             fieldRow("备注信息") {
-                TextField("备注不超过20个字", text: $note)
-                    .multilineTextAlignment(.trailing)
-                    .accessibilityIdentifier("plan.form.note")
-                    .onChange(of: note) { _, newValue in
-                        if newValue.count > 20 { note = String(newValue.prefix(20)) }
-                    }
+                TextField(
+                    "备注不超过\(SensitiveReferenceFormatter.noteMaxLength)个字",
+                    text: $note
+                )
+                .multilineTextAlignment(.trailing)
+                .accessibilityIdentifier("plan.form.note")
             }
         }
     }
@@ -803,8 +825,15 @@ struct BillPlanFormView: View {
             ).validated()
 
             let card = values.cardID.flatMap { id in cards.first { $0.id == id } }
-            let cleanCard = bankCardNumber.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
-            let cleanPayee = payeeName.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+            let resolvedCategory = values.category
+            let cleanCard = try SensitiveReferenceFormatter.validateReference(
+                bankCardNumber,
+                category: resolvedCategory
+            )
+            let cleanPayee = try SensitiveReferenceFormatter.validatePayee(
+                payeeName,
+                category: resolvedCategory
+            )
             // 编辑：字段改动不在这里预改，交给 coordinator 在快照之后、单次 save 之前套用；
             // 失败时整体回滚并把计划字段还原到编辑前，避免半成品状态或残留的内存改动被 autosave 写盘。
             let applyEditedFields: (BillPlan) -> Void = { plan in
@@ -881,6 +910,8 @@ struct BillPlanFormView: View {
             }
         } catch let error as ValidationError {
             errorMessage = error.planMessage
+        } catch let error as SensitiveReferenceError {
+            errorMessage = error.errorDescription ?? "输入不符合要求"
         } catch {
             modelContext.rollback()
             errorMessage = "保存失败，输入内容仍保留，请稍后重试。"
@@ -901,7 +932,7 @@ struct CategoryFormConfig {
         let label: String
         let placeholder: String
         let numeric: Bool
-        /// 仅允许输入这么多位数字（卡号只留后四位时用）；nil 表示不限制
+        /// 输入框建议上限；超长不静默截断业务值，由校验报错
         var maxDigits: Int? = nil
     }
     let defaultName: String
@@ -913,37 +944,76 @@ struct CategoryFormConfig {
 private extension BillCategory {
     static let lifeCategories: [BillCategory] = [.phone, .broadband, .rent, .property, .insurance, .custom]
 
-    /// 各类账单点开后的专属默认值与高级字段，让每种账单是「对应的页面」而非同一张表单。
+    /// 各类账单点开后的专属默认值与高级字段；参考字段标题统一走 SensitiveReferenceFormatter。
     var formConfig: CategoryFormConfig {
+        let refLabel = SensitiveReferenceFormatter.fieldLabel(for: self)
+        let refPlaceholder = SensitiveReferenceFormatter.fieldPlaceholder(for: self)
+        let refNumeric = SensitiveReferenceFormatter.isNumericInput(for: self)
+        let refMax = SensitiveReferenceFormatter.maxInputLength(for: self)
+        let field1 = CategoryFormConfig.FieldSpec(
+            label: refLabel,
+            placeholder: refPlaceholder,
+            numeric: refNumeric,
+            maxDigits: refMax
+        )
+        let payee: CategoryFormConfig.FieldSpec? = SensitiveReferenceFormatter.payeeLabel(for: self).map {
+            .init(
+                label: $0,
+                placeholder: SensitiveReferenceFormatter.payeePlaceholder(for: self),
+                numeric: false,
+                maxDigits: SensitiveReferenceFormatter.payeeMaxLength
+            )
+        }
         switch self {
         case .creditCard:
-            CategoryFormConfig(defaultName: "", recurrence: .month,
-                field1: .init(label: "卡号后四位", placeholder: "输入后四位", numeric: true, maxDigits: 4),
-                field2: .init(label: "持卡人", placeholder: "请输入姓名", numeric: false))
+            return CategoryFormConfig(
+                defaultName: "",
+                recurrence: .month,
+                field1: field1,
+                field2: payee
+            )
         case .phone:
-            CategoryFormConfig(defaultName: "手机话费", recurrence: .month,
-                field1: .init(label: "手机号", placeholder: "输入手机号", numeric: true),
-                field2: nil)
+            return CategoryFormConfig(
+                defaultName: "手机话费",
+                recurrence: .month,
+                field1: field1,
+                field2: nil
+            )
         case .broadband:
-            CategoryFormConfig(defaultName: "宽带费", recurrence: .year,
-                field1: .init(label: "宽带账号", placeholder: "输入宽带账号", numeric: false),
-                field2: nil)
+            return CategoryFormConfig(
+                defaultName: "宽带费",
+                recurrence: .year,
+                field1: field1,
+                field2: nil
+            )
         case .rent:
-            CategoryFormConfig(defaultName: "房租", recurrence: .month,
-                field1: .init(label: "到账卡号后四位", placeholder: "输入后四位", numeric: true, maxDigits: 4),
-                field2: .init(label: "收款人", placeholder: "请输入姓名", numeric: false))
+            return CategoryFormConfig(
+                defaultName: "房租",
+                recurrence: .month,
+                field1: field1,
+                field2: payee
+            )
         case .property:
-            CategoryFormConfig(defaultName: "物业费", recurrence: .month,
-                field1: .init(label: "到账卡号后四位", placeholder: "输入后四位", numeric: true, maxDigits: 4),
-                field2: nil)
+            return CategoryFormConfig(
+                defaultName: "物业费",
+                recurrence: .month,
+                field1: field1,
+                field2: nil
+            )
         case .insurance:
-            CategoryFormConfig(defaultName: "保险费", recurrence: .year,
-                field1: .init(label: "保单号", placeholder: "输入保单号", numeric: false),
-                field2: nil)
+            return CategoryFormConfig(
+                defaultName: "保险费",
+                recurrence: .year,
+                field1: field1,
+                field2: nil
+            )
         case .custom:
-            CategoryFormConfig(defaultName: "", recurrence: .month,
-                field1: .init(label: "卡号后四位", placeholder: "输入后四位", numeric: true, maxDigits: 4),
-                field2: .init(label: "持卡人", placeholder: "请输入姓名", numeric: false))
+            return CategoryFormConfig(
+                defaultName: "",
+                recurrence: .month,
+                field1: field1,
+                field2: payee
+            )
         }
     }
 
@@ -1021,12 +1091,28 @@ struct BillAmountEditSheet: View {
                     TextField("备注（可选）", text: $note, axis: .vertical)
                         .accessibilityIdentifier("bill.edit.note")
                 }
+#if DEBUG
+                if ProcessInfo.processInfo.arguments.contains("-ui-testing"),
+                   ProcessInfo.processInfo.arguments.contains("-ui-enable-window-shield-test-trigger")
+                    || ProcessInfo.processInfo.arguments.contains("-ui-show-privacy-shield") {
+                    Section {
+                        Button("测试：显示窗口隐私遮罩") {
+                            NotificationCenter.default.post(
+                                name: PrivacyShieldTestTrigger.showNotification,
+                                object: nil
+                            )
+                        }
+                        .accessibilityIdentifier("ui.trigger.windowShield")
+                    }
+                }
+#endif
                 if let errorMessage {
                     Text(errorMessage).font(.footnote).foregroundStyle(.red)
                 }
             }
             .navigationTitle("修改账单")
             .navigationBarTitleDisplayMode(.inline)
+            .accessibilityIdentifier("amount.edit.sheet")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { dismiss() }
@@ -1167,7 +1253,20 @@ struct BillPlanDetailView: View {
         VStack(alignment: .leading, spacing: 18) {
             Button { editPlan = true } label: {
                 HStack(spacing: 6) {
-                    Text(plan.bankCardNumber?.nilIfEmpty.map { "卡号 ****\($0)" } ?? "卡号后四位（选填）")
+                    Text(
+                        SensitiveReferenceFormatter.displayText(
+                            plan.bankCardNumber,
+                            category: plan.category
+                        )
+                    )
+                    // 与可见文案一致（已脱敏）；避免 accessibilityLabel 与 UI 测试读到不同字符串
+                    .accessibilityLabel(
+                        SensitiveReferenceFormatter.displayText(
+                            plan.bankCardNumber,
+                            category: plan.category
+                        )
+                    )
+                    .accessibilityIdentifier("plan.detail.reference")
                     Image(systemName: "square.and.pencil")
                 }
                 .font(.subheadline)

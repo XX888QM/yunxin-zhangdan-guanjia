@@ -93,6 +93,7 @@ struct CreditCardManagerApp: App {
 
     private let notificationScheduler: NotificationScheduler
     private let requestsSystemPermission: Bool
+    private let enableWindowShieldTestTrigger: Bool
 
     init() {
         NotificationScheduler.installForegroundPresentation()
@@ -100,9 +101,24 @@ struct CreditCardManagerApp: App {
         let arguments = ProcessInfo.processInfo.arguments
 #if DEBUG
         let isUITesting = arguments.contains("-ui-testing")
+        // 旧参数 -ui-show-privacy-shield 映射为「启用测试触发」，不再启动即盖死
+        let enableShieldTrigger = isUITesting && (
+            arguments.contains("-ui-enable-window-shield-test-trigger")
+                || arguments.contains("-ui-show-privacy-shield")
+        )
+        let startLocked = isUITesting && (
+            arguments.contains("-ui-app-lock")
+                || arguments.contains("-ui-auth-sequence-cancel-success")
+        )
+        let cancelThenSuccess = isUITesting
+            && arguments.contains("-ui-auth-sequence-cancel-success")
 #else
         let isUITesting = false
+        let enableShieldTrigger = false
+        let startLocked = false
+        let cancelThenSuccess = false
 #endif
+        enableWindowShieldTestTrigger = enableShieldTrigger
         let configuration = ModelConfiguration(isStoredInMemoryOnly: isUITesting)
         var failsFirstLoad = isUITesting && arguments.contains("-ui-fail-store-once")
         let dataStore = AppDataStore {
@@ -140,7 +156,27 @@ struct CreditCardManagerApp: App {
             let suiteName = "com.yunxin.creditcardmanager.ui-testing"
             defaults = UserDefaults(suiteName: suiteName)!
             defaults.removePersistentDomain(forName: suiteName)
-            authentication = UITestAuthenticationClient()
+            if startLocked || enableShieldTrigger {
+                defaults.set(true, forKey: AppSession.hasCompletedOnboardingKey)
+            }
+            if startLocked {
+                defaults.set(true, forKey: AppSession.faceIDEnabledKey)
+            }
+            if cancelThenSuccess {
+                // 第一次 cancelled，手动重试后 success；禁止自动连弹第二次
+                authentication = UITestAuthenticationClient(
+                    alwaysSucceed: false,
+                    sequence: [
+                        .cancelled,
+                        .success
+                    ]
+                )
+            } else if startLocked {
+                // -ui-app-lock：保持锁定以测锁屏文案
+                authentication = UITestAuthenticationClient(alwaysSucceed: false)
+            } else {
+                authentication = UITestAuthenticationClient(alwaysSucceed: true)
+            }
         } else {
             defaults = .standard
             authentication = SystemAuthenticationClient()
@@ -165,6 +201,11 @@ struct CreditCardManagerApp: App {
            let container = dataStore.container {
             Self.seedMultipleOccurrences(in: container)
         }
+        if isUITesting,
+           arguments.contains("-ui-seed-sensitive-plan"),
+           let container = dataStore.container {
+            Self.seedSensitivePlan(in: container)
+        }
 #endif
     }
 
@@ -174,7 +215,8 @@ struct CreditCardManagerApp: App {
                 AppRootView(
                     session: session,
                     notificationScheduler: notificationScheduler,
-                    requestsSystemPermission: requestsSystemPermission
+                    requestsSystemPermission: requestsSystemPermission,
+                    enableWindowShieldTestTrigger: enableWindowShieldTestTrigger
                 )
                 .modelContainer(container)
             } else {
@@ -318,6 +360,48 @@ struct CreditCardManagerApp: App {
         } catch {
             Logger.persistence.error(
                 "UI 测试多账期种子保存失败: \(String(describing: error), privacy: .public)"
+            )
+        }
+    }
+
+    /// 含手机号/保单号的计划，供 UI 测脱敏展示（完整号不得出现在界面上）。
+    private static func seedSensitivePlan(in container: ModelContainer) {
+        let context = ModelContext(container)
+        let calendar = Calendar.current
+        let today = calendar.startOfDay(for: Date())
+        let phonePlan = BillPlan(
+            id: UUID(uuidString: "00000000-0000-0000-0000-0000000000B1")!,
+            title: "手机话费",
+            kind: .life,
+            category: .phone,
+            amountMode: .fixed,
+            fixedAmount: 99,
+            startDate: today,
+            recurrenceUnit: .month,
+            recurrenceInterval: 1,
+            isActive: true,
+            bankCardNumber: "13812348000"
+        )
+        let policyPlan = BillPlan(
+            id: UUID(uuidString: "00000000-0000-0000-0000-0000000000B2")!,
+            title: "保险费",
+            kind: .life,
+            category: .insurance,
+            amountMode: .fixed,
+            fixedAmount: 1_200,
+            startDate: today,
+            recurrenceUnit: .year,
+            recurrenceInterval: 1,
+            isActive: true,
+            bankCardNumber: "POL-9988776655"
+        )
+        context.insert(phonePlan)
+        context.insert(policyPlan)
+        do {
+            try context.save()
+        } catch {
+            Logger.persistence.error(
+                "UI 测试敏感字段种子保存失败: \(String(describing: error), privacy: .public)"
             )
         }
     }

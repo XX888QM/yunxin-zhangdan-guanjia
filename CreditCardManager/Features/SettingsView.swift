@@ -202,13 +202,17 @@ struct SettingsView: View {
     }
 
     private var securitySection: some View {
-        Section("安全") {
-            Toggle("Face ID 应用锁", isOn: Binding(
+        Section {
+            Toggle("应用锁", isOn: Binding(
                 get: { session.faceIDEnabled },
                 set: { updateFaceID(enabled: $0) }
             ))
             .disabled(isUpdatingFaceID)
             .accessibilityIdentifier("settings.faceID")
+        } header: {
+            Text("安全")
+        } footer: {
+            Text("使用系统设备身份验证，支持 Face ID、Touch ID 或设备密码。关闭后回到前台不再要求解锁。")
         }
     }
 
@@ -317,8 +321,16 @@ struct SettingsView: View {
         isUpdatingFaceID = true
         Task {
             defer { isUpdatingFaceID = false }
-            if !(await session.enableFaceID()) {
-                message = "未能开启 Face ID，设置未保存。"
+            let result = await session.enableAppLock()
+            if !result.isSuccess {
+                switch result {
+                case .cancelled:
+                    message = "已取消，应用锁未开启。"
+                case .failed(let text), .unavailable(let text):
+                    message = text
+                case .success:
+                    break
+                }
             }
         }
     }
@@ -395,18 +407,34 @@ struct PrivacyPolicyView: View {
     var body: some View {
         List {
             Section("数据处理") {
-                Text("不需要注册账号")
-                Text("不连接服务器，也不会上传、分享或销售数据")
-                Text("仅保存您主动输入的卡号后四位，不保存完整卡号、CVV 或密码")
-                Text("所有信用卡和生活账单仅保存在本机，您可以随时在设置中清空全部数据")
+                Text("不需要注册账号，无服务器。")
+                Text("所有数据由您主动输入。App 可能保存：账单名称、金额、已还金额、日期、备注、手机号、宽带账号、保单号、收款人、账户尾号、自定义参考信息。")
+                Text("App 默认将数据保存在设备本地（SwiftData），不主动上传、分享或销售数据。")
+                Text("不连接银行、邮箱或短信；不自动抓取账单。")
+                Text("不执行支付、还款或转账。")
+                Text("不保存完整银行卡号、CVV、密码或验证码。界面展示会对手机号、宽带账号、保单号等参考信息脱敏。")
+            }
+
+            Section("备份文件") {
+                Text("导出的 JSON 备份可能包含您输入的上述信息。")
+                Text("若您将备份保存到 iCloud Drive、邮件或其他位置，该文件由相应服务管理，不由本 App 上传或同步。")
+            }
+
+            Section("应用锁") {
+                Text("可选应用锁使用系统设备身份验证，支持 Face ID、Touch ID 或设备密码；生物识别不可用或失败时可由系统提供设备密码。应用锁不用于支付或联网登录。")
             }
 
             Section("本地通知") {
-                Text("还款提醒由 iOS 在本机安排。专注模式、通知摘要或系统通知设置可能影响显示时间。")
+                Text("还款提醒由 iOS 在本机安排，内容仅含账单名称、日期与待还金额，不含手机号、保单号等参考字段。专注模式、通知摘要或系统通知设置可能影响显示时间。")
+            }
+
+            Section("您的控制") {
+                Text("可在「我的」中关闭应用锁、导出/导入本地备份，或清空全部本地数据。")
             }
         }
         .navigationTitle("隐私政策")
         .navigationBarTitleDisplayMode(.inline)
+        .accessibilityIdentifier("privacy.policy")
     }
 }
 

@@ -40,7 +40,7 @@ struct OnboardingView: View {
             .disabled(isStarting)
             .accessibilityIdentifier("onboarding.start")
 
-            Text("如需 Face ID 应用锁，可随时在“我的”页面开启。")
+            Text("如需应用锁，可随时在「我的」中开启系统设备身份验证（Face ID、Touch ID 或设备密码）。")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)

@@ -1,5 +1,6 @@
 import SwiftData
 import SwiftUI
+import UIKit
 
 enum AppTheme: Int, CaseIterable {
     case system = 0, light, dark
@@ -23,11 +24,20 @@ enum AppTheme: Int, CaseIterable {
     }
 }
 
+/// 测试专用：请求显示/隐藏窗口级隐私遮罩（仅 DEBUG + UI Testing）。
+enum PrivacyShieldTestTrigger {
+    static let showNotification = Notification.Name("ccm.ui.showWindowPrivacyShield")
+    static let hideNotification = Notification.Name("ccm.ui.hideWindowPrivacyShield")
+}
+
 struct AppRootView: View {
     @Environment(\.modelContext) private var modelContext
     @Environment(\.scenePhase) private var scenePhase
     @State private var unlockTask: Task<Void, Never>?
     @State private var unlockRequestID: UUID?
+    @State private var unlockPrompt = UnlockPromptPolicy()
+    @StateObject private var privacyWindow = PrivacyShieldWindowController()
+    @State private var hostWindowScene: UIWindowScene?
     @ObservedObject private var session: AppSession
     @ObservedObject private var appLock: AppLockService
 
@@ -35,16 +45,37 @@ struct AppRootView: View {
 
     private let notificationScheduler: NotificationScheduler
     private let requestsSystemPermission: Bool
+    /// DEBUG：允许测试触发按钮；启动时不强制显示遮罩。
+    private let enableWindowShieldTestTrigger: Bool
 
     init(
         session: AppSession,
         notificationScheduler: NotificationScheduler,
-        requestsSystemPermission: Bool
+        requestsSystemPermission: Bool,
+        forcePrivacyShield: Bool = false,
+        enableWindowShieldTestTrigger: Bool = false
     ) {
         self.session = session
         appLock = session.appLock
         self.notificationScheduler = notificationScheduler
         self.requestsSystemPermission = requestsSystemPermission
+        // forcePrivacyShield 保留参数兼容旧启动项：改为启用测试触发，不在启动时盖死界面
+        self.enableWindowShieldTestTrigger = enableWindowShieldTestTrigger || forcePrivacyShield
+        if session.faceIDEnabled && !session.appLock.isUnlocked {
+            _unlockPrompt = State(initialValue: UnlockPromptPolicy(autoPromptArmed: true))
+        }
+    }
+
+    /// 视图级后备：窗口已接管时永远 false，禁止两层同时显示。
+    private var showsViewLevelPrivacyShield: Bool {
+        if privacyWindow.isShowing { return false }
+        return PrivacyShieldPolicy.shouldShowShield(
+            scenePhase: scenePhase,
+            hasCompletedOnboarding: session.hasCompletedOnboarding,
+            appLockEnabled: session.faceIDEnabled,
+            isUnlocked: appLock.isUnlocked,
+            isAuthenticating: appLock.isAuthenticating
+        )
     }
 
     var body: some View {
@@ -66,56 +97,160 @@ struct AppRootView: View {
         }
         .environment(\.locale, Locale(identifier: "zh-Hans-CN"))
         .preferredColorScheme(AppTheme(rawValue: appTheme)?.colorScheme ?? nil)
+        .background {
+            WindowSceneReader { scene in
+                handleResolvedScene(scene)
+            }
+        }
+        .overlay {
+            if showsViewLevelPrivacyShield {
+                PrivacyShieldView(identifier: "privacy.view.shield")
+            }
+        }
         .onChange(of: scenePhase, initial: true) { _, newPhase in
-            switch newPhase {
-            case .active:
-                Task {
-                    await NotificationLifecycle.reconcileIfActive(
-                        newPhase,
-                        modelContext: modelContext,
-                        scheduler: notificationScheduler
-                    )
-                }
-                if session.hasCompletedOnboarding {
-                    startUnlock()
-                }
-            case .inactive:
-                guard !appLock.isAuthenticating else { break }
+            handleScenePhase(newPhase)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: PrivacyShieldTestTrigger.showNotification)) { _ in
+            guard enableWindowShieldTestTrigger else { return }
+            presentWindowShieldIfPossible()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: PrivacyShieldTestTrigger.hideNotification)) { _ in
+            guard enableWindowShieldTestTrigger else { return }
+            privacyWindow.hide()
+        }
+    }
+
+    private func handleResolvedScene(_ scene: UIWindowScene?) {
+        if let scene {
+            if hostWindowScene !== scene {
+                hostWindowScene = scene
+            }
+            if shouldShowWindowShield(for: scenePhase) {
+                privacyWindow.show(on: scene)
+            }
+        } else {
+            privacyWindow.hide()
+            hostWindowScene = nil
+        }
+    }
+
+    private func shouldShowWindowShield(for phase: ScenePhase) -> Bool {
+        guard session.hasCompletedOnboarding else { return false }
+        switch phase {
+        case .inactive, .background: return true
+        case .active: return false
+        @unknown default: return true
+        }
+    }
+
+    private func handleScenePhase(_ newPhase: ScenePhase) {
+        switch newPhase {
+        case .active:
+            privacyWindow.hide()
+            Task {
+                await NotificationLifecycle.reconcileIfActive(
+                    newPhase,
+                    modelContext: modelContext,
+                    scheduler: notificationScheduler
+                )
+            }
+            if session.hasCompletedOnboarding,
+               unlockPrompt.shouldAutoPrompt(
+                appLockEnabled: session.faceIDEnabled,
+                isUnlocked: appLock.isUnlocked
+               ) {
+                unlockPrompt.consumeAutoPrompt()
+                startUnlock(manual: false)
+            }
+        case .inactive:
+            presentWindowShieldIfPossible()
+            if appLock.isAuthenticating {
+                unlockPrompt.noteLockedDueToLifecycle(isAuthenticationPanel: true)
+            } else {
                 cancelUnlock()
                 session.sceneDidBecomeInactive()
-            case .background:
-                cancelUnlock()
-                session.sceneDidEnterBackground()
-            @unknown default:
-                break
+                unlockPrompt.noteLockedDueToLifecycle(isAuthenticationPanel: false)
             }
+        case .background:
+            presentWindowShieldIfPossible()
+            cancelUnlock()
+            session.sceneDidEnterBackground()
+            unlockPrompt.noteLockedDueToLifecycle(isAuthenticationPanel: false)
+        @unknown default:
+            break
+        }
+    }
+
+    private func presentWindowShieldIfPossible() {
+        if let scene = hostWindowScene {
+            privacyWindow.show(on: scene)
         }
     }
 
     private var lockView: some View {
-        ContentUnavailableView {
-            Label("已锁定", systemImage: "lock.fill")
-        } description: {
-            Text("使用 Face ID 解锁后查看账单")
-        } actions: {
-            Button("使用 Face ID 解锁") {
-                startUnlock()
+        VStack(spacing: 20) {
+            Spacer()
+            Image(systemName: "lock.fill")
+                .font(.system(size: 44))
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+            Text("已锁定")
+                .font(.title2.bold())
+            Text("使用设备身份验证解锁后查看账单")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 24)
+            if let message = appLock.lockErrorMessage {
+                Text(message)
+                    .font(.footnote)
+                    .foregroundStyle(.red)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 24)
+                    .accessibilityIdentifier("lock.error")
+            }
+            Button("使用设备身份验证解锁") {
+                startUnlock(manual: true)
             }
             .buttonStyle(.borderedProminent)
             .frame(minHeight: 44)
             .disabled(unlockRequestID != nil || appLock.isAuthenticating)
+            .accessibilityIdentifier("lock.unlock")
+            Spacer()
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("lock.screen")
     }
 
-    private func startUnlock() {
+    private func startUnlock(manual: Bool) {
+        guard scenePhase == .active else { return }
+        if manual {
+            guard unlockPrompt.allowsManualRetry(
+                appLockEnabled: session.faceIDEnabled,
+                isUnlocked: appLock.isUnlocked
+            ) else { return }
+        }
         guard unlockRequestID == nil else { return }
         let requestID = UUID()
         unlockRequestID = requestID
-        unlockTask = Task {
-            _ = await session.unlockIfNeeded()
+        let attemptID = unlockPrompt.beginAuthenticationAttempt()
+        unlockTask = Task { @MainActor in
+            defer {
+                if unlockRequestID == requestID {
+                    unlockRequestID = nil
+                    unlockTask = nil
+                }
+            }
+            guard !Task.isCancelled else { return }
+            guard scenePhase == .active else { return }
             guard unlockRequestID == requestID else { return }
-            unlockRequestID = nil
-            unlockTask = nil
+            let result = await session.unlockIfNeededResult()
+            // 旧请求 / 已取消 / 已非 active：不得改 UnlockPromptPolicy
+            guard !Task.isCancelled else { return }
+            guard unlockRequestID == requestID else { return }
+            guard scenePhase == .active else { return }
+            _ = unlockPrompt.noteAuthenticationFinished(result, attemptID: attemptID)
         }
     }
 
@@ -123,6 +258,34 @@ struct AppRootView: View {
         unlockTask?.cancel()
         unlockTask = nil
         unlockRequestID = nil
+    }
+}
+
+/// 隐私遮罩内容；identifier 区分窗口级 / 视图级。
+struct PrivacyShieldView: View {
+    var identifier: String = "privacy.view.shield"
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            VStack(spacing: 16) {
+                Image(systemName: "lock.shield.fill")
+                    .font(.system(size: 44))
+                    .foregroundStyle(.white.opacity(0.85))
+                    .accessibilityHidden(true)
+                Text(AppIdentity.displayName)
+                    .font(.title2.bold())
+                    .foregroundStyle(.white)
+                Text("账单内容已隐藏")
+                    .font(.subheadline)
+                    .foregroundStyle(.white.opacity(0.8))
+            }
+            .padding(32)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(AppIdentity.displayName)，账单内容已隐藏")
+        .accessibilityIdentifier(identifier)
     }
 }
 

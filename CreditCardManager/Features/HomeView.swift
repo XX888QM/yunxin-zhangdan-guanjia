@@ -153,6 +153,7 @@ struct HomeView: View {
                 NavigationStack {
                     RepaymentSheet(bill: bill, notificationScheduler: notificationScheduler)
                 }
+                .accessibilityIdentifier("repayment.sheet")
             }
             .alert(
                 "记录还款",
@@ -173,7 +174,25 @@ struct HomeView: View {
             }
             .sheet(item: $editAmountBill) { bill in
                 BillAmountEditSheet(bill: bill, notificationScheduler: notificationScheduler)
+                    .accessibilityIdentifier("amount.edit.sheet")
             }
+#if DEBUG
+            .onAppear {
+                // UI 测试：自动弹出含金额的 Sheet，配合窗口级隐私遮罩验证覆盖
+                let args = ProcessInfo.processInfo.arguments
+                guard args.contains("-ui-testing") else { return }
+                if args.contains("-ui-auto-present-repay-sheet"),
+                   repaymentBill == nil,
+                   let bill = sortedDashboardBills.first {
+                    repaymentBill = bill
+                }
+                if args.contains("-ui-auto-present-amount-sheet"),
+                   editAmountBill == nil,
+                   let bill = sortedDashboardBills.first {
+                    editAmountBill = bill
+                }
+            }
+#endif
             .alert(
                 "处理账单",
                 isPresented: Binding(

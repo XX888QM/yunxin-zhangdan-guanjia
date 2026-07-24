@@ -7,6 +7,7 @@ final class AppSession: ObservableObject {
     static let faceIDEnabledKey = "faceIDEnabled"
 
     @Published private(set) var hasCompletedOnboarding: Bool
+    /// 历史键名 faceIDEnabled；语义为「应用锁」（设备身份验证，含 Face ID + 设备密码）。
     @Published private(set) var faceIDEnabled: Bool
 
     let appLock: AppLockService
@@ -25,14 +26,29 @@ final class AppSession: ObservableObject {
     }
 
     var canShowProtectedContent: Bool {
-        !faceIDEnabled || appLock.isUnlocked
+        PrivacyShieldPolicy.canRevealSensitiveContent(
+            appLockEnabled: faceIDEnabled,
+            isUnlocked: appLock.isUnlocked
+        )
     }
 
+    @discardableResult
     func enableFaceID() async -> Bool {
-        guard await appLock.enable() else { return false }
+        let result = await appLock.enable()
+        guard result.isSuccess else { return false }
         faceIDEnabled = true
         defaults.set(true, forKey: Self.faceIDEnabledKey)
         return true
+    }
+
+    /// 开启应用锁并返回完整结果（供设置页展示错误文案）。
+    func enableAppLock() async -> AppAuthenticationResult {
+        let result = await appLock.enable()
+        if result.isSuccess {
+            faceIDEnabled = true
+            defaults.set(true, forKey: Self.faceIDEnabledKey)
+        }
+        return result
     }
 
     func disableFaceID() {
@@ -45,6 +61,7 @@ final class AppSession: ObservableObject {
         defaults.set(true, forKey: Self.hasCompletedOnboardingKey)
     }
 
+    /// 进入 inactive：认证进行中不得加锁（系统 Face ID/密码面板会短暂 inactive）。
     func sceneDidBecomeInactive() {
         guard !appLock.isAuthenticating else { return }
         appLock.lock()
@@ -54,8 +71,14 @@ final class AppSession: ObservableObject {
         appLock.lock()
     }
 
+    @discardableResult
     func unlockIfNeeded() async -> Bool {
         guard faceIDEnabled else { return true }
+        return (await appLock.unlock()).isSuccess
+    }
+
+    func unlockIfNeededResult() async -> AppAuthenticationResult {
+        guard faceIDEnabled else { return .success }
         return await appLock.unlock()
     }
 }

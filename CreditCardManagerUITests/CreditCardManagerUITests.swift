@@ -234,8 +234,8 @@ final class CreditCardManagerUITests: XCTestCase {
         let privacyButton = app.buttons["settings.privacy"]
         scrollToExistence(of: privacyButton, in: app)
         privacyButton.tap()
-        XCTAssertTrue(app.staticTexts["不需要注册账号"].waitForExistence(timeout: 5))
-        XCTAssertTrue(app.staticTexts["不连接服务器，也不会上传、分享或销售数据"].exists)
+        XCTAssertTrue(app.staticTexts["不需要注册账号，无服务器。"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "设备本地")).firstMatch.exists)
         app.navigationBars.buttons.firstMatch.tap()
 
         let clearButton = app.buttons["settings.clearData"]
@@ -258,6 +258,154 @@ final class CreditCardManagerUITests: XCTestCase {
 
         app.tabBars.buttons["账单"].tap()
         XCTAssertTrue(app.staticTexts["home.empty"].waitForExistence(timeout: 5))
+    }
+
+    @MainActor
+    func testLockScreenShowsDeviceAuthenticationCopy() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-ui-testing", "-ui-app-lock"]
+        app.launch()
+
+        // active 锁屏：不得有窗口级/视图级遮罩盖住可点按钮
+        XCTAssertFalse(app.descendants(matching: .any)["privacy.window.shield"].exists)
+        XCTAssertFalse(app.descendants(matching: .any)["privacy.view.shield"].exists)
+        XCTAssertTrue(app.descendants(matching: .any)["lock.screen"].waitForExistence(timeout: 5)
+            || app.staticTexts["已锁定"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["使用设备身份验证解锁后查看账单"].waitForExistence(timeout: 5))
+        let unlock = app.buttons["lock.unlock"].firstMatch
+        XCTAssertTrue(unlock.waitForExistence(timeout: 5))
+        XCTAssertTrue(unlock.isHittable, "解锁按钮必须可点，不能被遮罩挡住")
+        XCTAssertFalse(app.buttons["使用 Face ID 解锁"].exists)
+
+        unlock.tap()
+        let error = app.staticTexts["lock.error"].firstMatch
+        XCTAssertTrue(error.waitForExistence(timeout: 5), "认证失败应显示 lock.error")
+        XCTAssertTrue(unlock.waitForExistence(timeout: 2))
+        XCTAssertTrue(unlock.isHittable)
+        unlock.tap()
+        XCTAssertTrue(error.waitForExistence(timeout: 5))
+        XCTAssertTrue(unlock.isHittable)
+    }
+
+    @MainActor
+    func testWindowPrivacyShieldCoversOpenRepaySheet() {
+        let app = XCUIApplication()
+        app.launchArguments = [
+            "-ui-testing",
+            "-ui-seed-dashboard",
+            "-ui-notifications-authorized",
+            "-ui-auto-present-repay-sheet",
+            "-ui-enable-window-shield-test-trigger"
+        ]
+        app.launch()
+
+        let sheet = app.descendants(matching: .any)["repayment.sheet"].firstMatch
+        XCTAssertTrue(sheet.waitForExistence(timeout: 8), "repayment.sheet 必须已打开")
+        let remaining = app.descendants(matching: .any)["bill.repayment.remaining"].firstMatch
+        XCTAssertTrue(remaining.waitForExistence(timeout: 5), "还款 Sheet 金额必须存在")
+
+        let trigger = app.buttons["ui.trigger.windowShield"].firstMatch
+        XCTAssertTrue(trigger.waitForExistence(timeout: 5), "测试触发按钮必须存在")
+        trigger.tap()
+
+        let windowShield = app.descendants(matching: .any)["privacy.window.shield"].firstMatch
+        XCTAssertTrue(windowShield.waitForExistence(timeout: 5), "privacy.window.shield 必须存在")
+        XCTAssertFalse(
+            app.descendants(matching: .any)["privacy.view.shield"].exists,
+            "窗口级遮罩显示时不得同时有 privacy.view.shield"
+        )
+    }
+
+    @MainActor
+    func testWindowPrivacyShieldCoversOpenAmountEditSheet() {
+        let app = XCUIApplication()
+        app.launchArguments = [
+            "-ui-testing",
+            "-ui-seed-dashboard",
+            "-ui-notifications-authorized",
+            "-ui-auto-present-amount-sheet",
+            "-ui-enable-window-shield-test-trigger"
+        ]
+        app.launch()
+
+        let sheet = app.descendants(matching: .any)["amount.edit.sheet"].firstMatch
+        XCTAssertTrue(sheet.waitForExistence(timeout: 8), "amount.edit.sheet 必须已打开")
+        let amountField = app.textFields["bill.edit.amount"].firstMatch
+        XCTAssertTrue(amountField.waitForExistence(timeout: 5), "金额编辑字段必须存在")
+
+        let trigger = app.buttons["ui.trigger.windowShield"].firstMatch
+        XCTAssertTrue(trigger.waitForExistence(timeout: 5))
+        trigger.tap()
+
+        let windowShield = app.descendants(matching: .any)["privacy.window.shield"].firstMatch
+        XCTAssertTrue(windowShield.waitForExistence(timeout: 5), "privacy.window.shield 必须存在")
+        XCTAssertFalse(
+            app.descendants(matching: .any)["privacy.view.shield"].exists,
+            "窗口级遮罩显示时不得同时有 privacy.view.shield"
+        )
+    }
+
+    @MainActor
+    func testCancelAuthenticationDoesNotAutoRepromptThenManualSucceeds() {
+        let app = XCUIApplication()
+        app.launchArguments = [
+            "-ui-testing",
+            "-ui-auth-sequence-cancel-success"
+        ]
+        app.launch()
+
+        let error = app.staticTexts["lock.error"].firstMatch
+        XCTAssertTrue(error.waitForExistence(timeout: 8), "取消后应显示 lock.error")
+        XCTAssertTrue(app.buttons["lock.unlock"].waitForExistence(timeout: 3))
+        XCTAssertTrue(app.buttons["lock.unlock"].isHittable)
+
+        let billsTab = app.tabBars.buttons["账单"]
+        XCTAssertFalse(billsTab.waitForExistence(timeout: 2), "取消后不得自动再弹认证并进入 App")
+
+        app.buttons["lock.unlock"].tap()
+        XCTAssertTrue(billsTab.waitForExistence(timeout: 8), "手动重试成功后应进入账单页")
+    }
+
+    @MainActor
+    func testSensitivePlanDetailShowsMaskedValuesOnly() {
+        let app = XCUIApplication()
+        app.launchArguments = [
+            "-ui-testing",
+            "-ui-seed-sensitive-plan",
+            "-ui-notifications-authorized"
+        ]
+        app.launch()
+        completeOnboarding(in: app)
+
+        app.tabBars.buttons["我的"].tap()
+        let plansEntry = app.descendants(matching: .any)["settings.plans"]
+        XCTAssertTrue(plansEntry.waitForExistence(timeout: 5))
+        plansEntry.tap()
+
+        // 手机计划详情
+        let phone = app.staticTexts["手机话费"].firstMatch
+        XCTAssertTrue(phone.waitForExistence(timeout: 8))
+        phone.tap()
+
+        let phoneRef = app.descendants(matching: .any)["plan.detail.reference"].firstMatch
+        XCTAssertTrue(phoneRef.waitForExistence(timeout: 5))
+        let phoneLabel = phoneRef.label
+        XCTAssertEqual(phoneLabel, "手机号 138****8000", "phone=\(phoneLabel)")
+        XCTAssertFalse(phoneLabel.contains("13812348000"))
+        XCTAssertFalse(app.staticTexts["13812348000"].exists)
+
+        app.navigationBars.buttons.firstMatch.tap()
+
+        // 保险计划详情
+        let policy = app.staticTexts["保险费"].firstMatch
+        XCTAssertTrue(policy.waitForExistence(timeout: 5))
+        policy.tap()
+        let policyRef = app.descendants(matching: .any)["plan.detail.reference"].firstMatch
+        XCTAssertTrue(policyRef.waitForExistence(timeout: 5))
+        let policyLabel = policyRef.label
+        XCTAssertEqual(policyLabel, "保单号 ****6655", "policy=\(policyLabel)")
+        XCTAssertFalse(policyLabel.contains("POL-9988776655"))
+        XCTAssertFalse(app.staticTexts["POL-9988776655"].exists)
     }
 
     @MainActor

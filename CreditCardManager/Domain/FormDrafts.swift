@@ -84,8 +84,7 @@ struct BillPlanDraft {
     var note: String
 
     func validated() throws -> BillPlanValues {
-        let cleanTitle = title.trimmed
-        guard !cleanTitle.isEmpty else { throw ValidationError.emptyBillName }
+        let cleanTitle = try SensitiveReferenceFormatter.validateTitle(title)
         guard let interval = Int(intervalText.trimmed), (1...999).contains(interval) else {
             throw ValidationError.invalidRecurrenceInterval
         }
@@ -96,6 +95,7 @@ struct BillPlanDraft {
             throw ValidationError.invalidReminderTime
         }
         let offsets = reminderOffsets.filter { (0...10).contains($0) }.sorted(by: >)
+        let cleanNote = try SensitiveReferenceFormatter.validateNote(note)
         return BillPlanValues(
             title: cleanTitle,
             kind: kind,
@@ -109,7 +109,7 @@ struct BillPlanDraft {
             reminderHour: reminderHour,
             reminderMinute: reminderMinute,
             cardID: cardID,
-            note: note.trimmed.nilIfEmpty
+            note: cleanNote
         )
     }
 }
