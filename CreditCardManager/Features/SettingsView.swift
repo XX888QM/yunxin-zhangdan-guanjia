@@ -282,7 +282,7 @@ struct SettingsView: View {
                     modelContext: modelContext,
                     scheduler: notificationScheduler
                 ).reconcile()
-                if reminderErrors.isEmpty {
+                if reminderErrors.isSuccessful {
                     message = added > 0 ? "已导入 \(added) 条记录。" : "没有新记录可导入（可能已存在）。"
                 } else {
                     message = "已导入 \(added) 条记录，但提醒未生效，请稍后重试。"
@@ -362,9 +362,12 @@ enum ReminderDefaults {
     static let hourKey = "defaultReminderHour"
     static let minuteKey = "defaultReminderMinute"
 
-    static var offset: Int { UserDefaults.standard.object(forKey: offsetKey) as? Int ?? 3 }
-    static var hour: Int { UserDefaults.standard.object(forKey: hourKey) as? Int ?? 9 }
-    static var minute: Int { UserDefaults.standard.object(forKey: minuteKey) as? Int ?? 0 }
+    /// UI 测试可切到专用 suite；生产为 `.standard`。
+    nonisolated(unsafe) static var store: UserDefaults = .standard
+
+    static var offset: Int { store.object(forKey: offsetKey) as? Int ?? 3 }
+    static var hour: Int { store.object(forKey: hourKey) as? Int ?? 9 }
+    static var minute: Int { store.object(forKey: minuteKey) as? Int ?? 0 }
 }
 
 /// 提醒设置：默认提前提醒 + 逾期频率 + 通知隐私 + 预览与已安排数量。
@@ -447,6 +450,9 @@ struct ReminderSettingsView: View {
                 }
                 .pickerStyle(.navigationLink)
                 .accessibilityIdentifier("notification.settings.overdueFrequency")
+                .accessibilityValue(
+                    (OverdueReminderFrequency(rawValue: overdueFrequencyRaw) ?? .dailyOnce).title
+                )
             } header: {
                 Text("逾期提醒")
             } footer: {
@@ -461,6 +467,9 @@ struct ReminderSettingsView: View {
                 }
                 .pickerStyle(.navigationLink)
                 .accessibilityIdentifier("notification.settings.privacyMode")
+                .accessibilityValue(
+                    (NotificationPrivacyMode(rawValue: privacyModeRaw) ?? .hideAmount).title
+                )
                 VStack(alignment: .leading, spacing: 6) {
                     Text(preview.title).font(.headline)
                     Text(preview.body).font(.subheadline).foregroundStyle(.secondary)
@@ -516,7 +525,7 @@ struct ReminderSettingsView: View {
             guard generation == updateGeneration else { return }
             isUpdating = false
             await refreshScheduledCount()
-            if !report.failures.isEmpty {
+            if !report.isSuccessful {
                 message = "部分提醒更新失败，请稍后重试。"
             }
         }

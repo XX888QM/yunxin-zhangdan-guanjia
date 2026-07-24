@@ -220,7 +220,7 @@ struct BillFormView: View {
                 let reminderSucceeded = await NotificationCoordinator(
                     modelContext: modelContext,
                     scheduler: notificationScheduler
-                ).reconcile().isEmpty
+                ).reconcile().isSuccessful
                 isSaving = false
                 if reminderSucceeded {
                     dismiss()
@@ -349,7 +349,7 @@ struct RepaymentSheet: View {
                 let reminderSucceeded = await NotificationCoordinator(
                     modelContext: modelContext,
                     scheduler: notificationScheduler
-                ).reconcile().isEmpty
+                ).reconcile().isSuccessful
                 isSaving = false
                 if reminderSucceeded {
                     dismiss()
@@ -902,7 +902,7 @@ struct BillPlanFormView: View {
                     scheduler: notificationScheduler
                 ).reconcile()
                 isSaving = false
-                guard reminderErrors.isEmpty else {
+                guard reminderErrors.isSuccessful else {
                     postSaveWarning = "计划已保存，但提醒未生效，请稍后重试。"
                     return
                 }
@@ -1153,7 +1153,7 @@ struct BillAmountEditSheet: View {
                     modelContext: modelContext,
                     scheduler: notificationScheduler
                 ).reconcile()
-                guard reminderErrors.isEmpty else {
+                guard reminderErrors.isSuccessful else {
                     errorMessage = "已保存，但提醒未生效，请稍后重试。"
                     return
                 }
@@ -1504,7 +1504,7 @@ struct BillPlanDetailView: View {
                     modelContext: modelContext,
                     scheduler: notificationScheduler
                 ).reconcile()
-                if !reminderErrors.isEmpty {
+                if !reminderErrors.isSuccessful {
                     message = "已保存，但提醒未生效，请稍后重试。"
                 }
             }

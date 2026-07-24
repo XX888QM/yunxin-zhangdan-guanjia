@@ -55,9 +55,16 @@ struct BillReminderSnapshot: Sendable {
     }
 }
 
+enum NotificationReconcileFailureStage: String, Sendable, Equatable {
+    case fetch
+    case add
+    case rollback
+}
+
 struct NotificationReconcileFailure: Sendable, Equatable {
-    let billID: UUID
-    let identifier: String
+    let billID: UUID?
+    let identifier: String?
+    let stage: NotificationReconcileFailureStage
     let message: String
 }
 
@@ -69,7 +76,7 @@ struct NotificationReconcileReport: Sendable, Equatable {
     var removedCount = 0
     var failures: [NotificationReconcileFailure] = []
 
-    var isEmpty: Bool { failures.isEmpty }
+    var isSuccessful: Bool { failures.isEmpty }
 }
 
 /// 差量比较签名。
@@ -187,11 +194,13 @@ final class NotificationScheduler {
         await center.authorizationStatus()
     }
 
-    /// 当前已安排的 `ccm.bill.` 前缀待发通知数量。
+    /// 当前已安排的 `ccm.bill.` 前缀待发通知数量（串行于 reconcile/cancel 之后）。
     func scheduledBillReminderCount() async -> Int {
-        await center.pendingRequests()
-            .filter { $0.identifier.hasPrefix(Self.identifierPrefix) }
-            .count
+        await enqueueMutation { [self] in
+            await center.pendingRequests()
+                .filter { $0.identifier.hasPrefix(Self.identifierPrefix) }
+                .count
+        }.value
     }
 
     func plans(
@@ -253,77 +262,136 @@ final class NotificationScheduler {
         case .off:
             return []
         case .dailyOnce:
-            return rollingOverdue(
+            return spacedOverdue(
                 snapshot: snapshot,
                 dueDayStart: dueDayStart,
                 currentDate: currentDate,
                 dayStride: 1,
-                hours: [snapshot.reminderHour],
-                minutes: [snapshot.reminderMinute],
+                hour: snapshot.reminderHour,
+                minute: snapshot.reminderMinute,
                 token: OverdueReminderFrequency.dailyOnce.identifierToken,
                 privacy: preferences.privacyMode
             )
         case .everyOtherDay:
-            return rollingOverdue(
+            return spacedOverdue(
                 snapshot: snapshot,
                 dueDayStart: dueDayStart,
                 currentDate: currentDate,
                 dayStride: 2,
-                hours: [snapshot.reminderHour],
-                minutes: [snapshot.reminderMinute],
+                hour: snapshot.reminderHour,
+                minute: snapshot.reminderMinute,
                 token: OverdueReminderFrequency.everyOtherDay.identifierToken,
                 privacy: preferences.privacyMode
             )
         case .threeTimesDaily:
-            return rollingOverdue(
+            return threeTimesOverdue(
                 snapshot: snapshot,
                 dueDayStart: dueDayStart,
                 currentDate: currentDate,
-                dayStride: 1,
-                hours: Self.threeTimesHours,
-                minutes: [0, 0, 0],
-                token: OverdueReminderFrequency.threeTimesDaily.identifierToken,
                 privacy: preferences.privacyMode
             )
         }
     }
 
-    private func rollingOverdue(
+    /// 每天一次 / 每两天一次：先定第一个可安排日，再按步长排满 7 次。
+    private func spacedOverdue(
         snapshot: BillReminderSnapshot,
         dueDayStart: Date,
         currentDate: Date,
         dayStride: Int,
-        hours: [Int],
-        minutes: [Int],
+        hour: Int,
+        minute: Int,
         token: String,
         privacy: NotificationPrivacyMode
     ) -> [ReminderPlan] {
         guard let firstOverdueDay = calendar.date(byAdding: .day, value: 1, to: dueDayStart) else {
             return []
         }
-        let windowStart = max(firstOverdueDay, calendar.startOfDay(for: currentDate))
+        let todayStart = calendar.startOfDay(for: currentDate)
+        let candidateDay = max(firstOverdueDay, todayStart)
+        guard let candidateFire = calendar.date(
+            bySettingHour: hour,
+            minute: minute,
+            second: 0,
+            of: candidateDay
+        ) else { return [] }
+
+        let firstDay: Date
+        if candidateFire > currentDate {
+            firstDay = candidateDay
+        } else if let tomorrow = calendar.date(byAdding: .day, value: 1, to: candidateDay) {
+            firstDay = tomorrow
+        } else {
+            return []
+        }
+
         var plans: [ReminderPlan] = []
-        // 每天三次：7 天 × 3；其余模式最多 7 次
-        let maxOccurrences = hours.count > 1
-            ? Self.overdueHorizonDays * hours.count
-            : Self.overdueHorizonDays
-        var dayIndex = 0
-        var dayOffset = 0
-        while plans.count < maxOccurrences {
-            guard let day = calendar.date(byAdding: .day, value: dayOffset, to: windowStart) else {
-                break
-            }
-            let overdueDays = calendar.dateComponents([.day], from: dueDayStart, to: day).day ?? (dayOffset + 1)
-            for (index, hour) in hours.enumerated() {
-                guard plans.count < maxOccurrences else { break }
-                let minute = minutes.indices.contains(index) ? minutes[index] : 0
-                guard let fireDate = calendar.date(
+        for slot in 1...Self.overdueHorizonDays {
+            let dayOffset = (slot - 1) * dayStride
+            guard let day = calendar.date(byAdding: .day, value: dayOffset, to: firstDay),
+                  let fireDate = calendar.date(
                     bySettingHour: hour,
                     minute: minute,
                     second: 0,
                     of: day
+                  ),
+                  fireDate > currentDate else { continue }
+            let overdueDays = calendar.dateComponents([.day], from: dueDayStart, to: day).day ?? slot
+            let content = NotificationContentFormatter.content(
+                billName: snapshot.cardName,
+                remainingAmount: snapshot.remainingAmount,
+                amountPending: snapshot.amountPending,
+                occasion: .overdue(days: overdueDays),
+                privacy: privacy
+            )
+            plans.append(ReminderPlan(
+                billID: snapshot.billID,
+                kind: .overdue,
+                identifier: Self.identifier(for: snapshot.billID, suffix: "\(token).\(slot)"),
+                fireDate: fireDate,
+                title: content.title,
+                body: content.body
+            ))
+        }
+        return plans
+    }
+
+    /// 每天三次：严格 7 个自然日窗口；已过时刻跳过，不往后多排第 8 天凑数。
+    private func threeTimesOverdue(
+        snapshot: BillReminderSnapshot,
+        dueDayStart: Date,
+        currentDate: Date,
+        privacy: NotificationPrivacyMode
+    ) -> [ReminderPlan] {
+        guard let firstOverdueDay = calendar.date(byAdding: .day, value: 1, to: dueDayStart) else {
+            return []
+        }
+        let todayStart = calendar.startOfDay(for: currentDate)
+        let candidateDay = max(firstOverdueDay, todayStart)
+        let windowStart: Date
+        if hasFutureSlot(on: candidateDay, hours: Self.threeTimesHours, currentDate: currentDate) {
+            windowStart = candidateDay
+        } else if let next = calendar.date(byAdding: .day, value: 1, to: candidateDay) {
+            windowStart = next
+        } else {
+            return []
+        }
+
+        var plans: [ReminderPlan] = []
+        let token = OverdueReminderFrequency.threeTimesDaily.identifierToken
+        for dayOffset in 0..<Self.overdueHorizonDays {
+            guard let day = calendar.date(byAdding: .day, value: dayOffset, to: windowStart) else {
+                break
+            }
+            let overdueDays = calendar.dateComponents([.day], from: dueDayStart, to: day).day
+                ?? (dayOffset + 1)
+            for hour in Self.threeTimesHours {
+                guard let fireDate = calendar.date(
+                    bySettingHour: hour,
+                    minute: 0,
+                    second: 0,
+                    of: day
                 ), fireDate > currentDate else { continue }
-                let slot = plans.count + 1
                 let content = NotificationContentFormatter.content(
                     billName: snapshot.cardName,
                     remainingAmount: snapshot.remainingAmount,
@@ -331,28 +399,32 @@ final class NotificationScheduler {
                     occasion: .overdue(days: overdueDays),
                     privacy: privacy
                 )
-                let suffix: String
-                if hours.count > 1 {
-                    // od3.<dayIndex>.<hour> 稳定可解析
-                    suffix = "\(token).\(dayIndex + 1).\(hour)"
-                } else {
-                    suffix = "\(token).\(slot)"
-                }
                 plans.append(ReminderPlan(
                     billID: snapshot.billID,
                     kind: .overdue,
-                    identifier: Self.identifier(for: snapshot.billID, suffix: suffix),
+                    identifier: Self.identifier(
+                        for: snapshot.billID,
+                        suffix: "\(token).\(dayOffset + 1).\(hour)"
+                    ),
                     fireDate: fireDate,
                     title: content.title,
                     body: content.body
                 ))
             }
-            dayIndex += 1
-            dayOffset += dayStride
-            // 该日全部时刻已过且未加入任何：仍前进，避免死循环
-            if dayOffset > Self.overdueHorizonDays * dayStride + 14 { break }
         }
         return plans
+    }
+
+    private func hasFutureSlot(on day: Date, hours: [Int], currentDate: Date) -> Bool {
+        hours.contains { hour in
+            guard let fire = calendar.date(
+                bySettingHour: hour,
+                minute: 0,
+                second: 0,
+                of: day
+            ) else { return false }
+            return fire > currentDate
+        }
     }
 
     func reconcile(_ snapshots: [BillReminderSnapshot]) async -> NotificationReconcileReport {
@@ -370,6 +442,8 @@ final class NotificationScheduler {
         let existing = await center.pendingRequests()
             .filter { $0.identifier.hasPrefix(Self.identifierPrefix) }
         let existingByID = Dictionary(uniqueKeysWithValues: existing.map { ($0.identifier, $0) })
+        let targetByID = Dictionary(uniqueKeysWithValues: selectedPlans.map { ($0.identifier, $0) })
+        let targetIDs = Set(targetByID.keys)
 
         var toUpsert: [ReminderPlan] = []
         for plan in selectedPlans {
@@ -378,55 +452,112 @@ final class NotificationScheduler {
                 report.unchangedCount += 1
             } else {
                 toUpsert.append(plan)
-                if existingByID[plan.identifier] != nil {
-                    report.updatedCount += 1
-                } else {
-                    report.addedCount += 1
+            }
+        }
+
+        // 按账单分组处理；失败账单完整回滚到修改前 pending
+        let upsertByBill = Dictionary(grouping: toUpsert, by: \.billID)
+        let billOrder = upsertByBill.keys.sorted { $0.uuidString < $1.uuidString }
+        var failedBillIDs = Set<UUID>()
+        var committedUpsertIDs = Set<String>()
+
+        for billID in billOrder {
+            let plansForBill = upsertByBill[billID] ?? []
+            let originalPending = existing.filter { Self.billID(fromIdentifier: $0.identifier) == billID }
+            let originalIDs = Set(originalPending.map(\.identifier))
+            var newlyIntroducedIDs: [String] = []
+            var billAdded = 0
+            var billUpdated = 0
+            var failedIdentifier: String?
+            var failedMessage: String?
+
+            for plan in plansForBill {
+                let isUpdate = originalIDs.contains(plan.identifier) || existingByID[plan.identifier] != nil
+                do {
+                    try await center.add(request(for: plan))
+                    if isUpdate {
+                        billUpdated += 1
+                    } else {
+                        billAdded += 1
+                        newlyIntroducedIDs.append(plan.identifier)
+                    }
+                    committedUpsertIDs.insert(plan.identifier)
+                } catch {
+                    failedIdentifier = plan.identifier
+                    failedMessage = error.localizedDescription
+                    break
                 }
             }
-        }
 
-        // billID → 是否有任何 add 失败
-        var failedBillIDs = Set<UUID>()
-        for plan in toUpsert {
-            do {
-                try await center.add(request(for: plan))
-            } catch {
-                failedBillIDs.insert(plan.billID)
+            if let failedIdentifier {
+                failedBillIDs.insert(billID)
                 report.failures.append(NotificationReconcileFailure(
-                    billID: plan.billID,
-                    identifier: plan.identifier,
-                    message: error.localizedDescription
+                    billID: billID,
+                    identifier: failedIdentifier,
+                    stage: .add,
+                    message: failedMessage ?? "add failed"
                 ))
+                // 去掉本轮新引入、原 pending 没有的 identifier
+                if !newlyIntroducedIDs.isEmpty {
+                    center.removePending(ids: newlyIntroducedIDs)
+                }
+                committedUpsertIDs.subtract(plansForBill.map(\.identifier))
+                // 恢复该账单全部原始 pending（含被同 id 覆盖的内容）
+                for original in originalPending {
+                    do {
+                        try await center.add(original)
+                    } catch {
+                        report.failures.append(NotificationReconcileFailure(
+                            billID: billID,
+                            identifier: original.identifier,
+                            stage: .rollback,
+                            message: error.localizedDescription
+                        ))
+                    }
+                }
+            } else {
+                report.addedCount += billAdded
+                report.updatedCount += billUpdated
             }
         }
 
-        // stale：现有有、目标无；失败账单保留其全部旧通知（含 stale）
-        let targetIDs = Set(selectedPlans.map(\.identifier))
+        // 全部账单 add/rollback 结束后，再删成功账单的 stale pending
         let staleIDs = existing
             .map(\.identifier)
             .filter { !targetIDs.contains($0) }
             .filter { id in
-                // 解析 billID；失败账单不删
                 guard let billID = Self.billID(fromIdentifier: id) else { return true }
                 return !failedBillIDs.contains(billID)
             }
-
         if !staleIDs.isEmpty {
             center.removePending(ids: staleIDs)
-            center.removeDelivered(ids: staleIDs)
             report.removedCount = staleIDs.count
         }
 
-        // delivered 清理：仅成功账单
-        let successfulBillIDs = Set(selectedPlans.map(\.billID)).subtracting(failedBillIDs)
-        let deliveredCleanupIDs = successfulBillIDs.flatMap { Self.allPossibleIdentifiers(for: $0) }
-        if !deliveredCleanupIDs.isEmpty {
-            // 只清 delivered，不碰 pending 成功项；用成功账单全量 ID 安全
-            let deliveredStale = deliveredCleanupIDs.filter { !targetIDs.contains($0) }
-            if !deliveredStale.isEmpty {
-                center.removeDelivered(ids: deliveredStale)
+        // delivered：成功账单清 stale + 成功 upsert 的同 id 旧内容；
+        // snapshots 中 target=0 的账单也要清（如逾期关闭后仅剩历史 overdue）
+        let snapshotBillIDs = Set(snapshots.map(\.billID))
+        let successfulSnapshotBills = snapshotBillIDs.subtracting(failedBillIDs)
+        // 成功且不在 snapshot 中的“仅 stale”账单通过 stale pending 已处理；delivered 全量 id 清理
+        var deliveredCleanup = Set(staleIDs)
+        for billID in successfulSnapshotBills {
+            for id in Self.allPossibleIdentifiers(for: billID) where !targetIDs.contains(id) {
+                deliveredCleanup.insert(id)
             }
+        }
+        // 成功 upsert 的 identifier：清掉通知中心同 id 旧 delivered
+        let successfulUpsertIDs = committedUpsertIDs.filter { id in
+            guard let billID = Self.billID(fromIdentifier: id) else { return false }
+            return !failedBillIDs.contains(billID)
+        }
+        deliveredCleanup.formUnion(successfulUpsertIDs)
+        // 失败账单：任何 delivered 都不删
+        deliveredCleanup = deliveredCleanup.filter { id in
+            guard let billID = Self.billID(fromIdentifier: id) else { return true }
+            return !failedBillIDs.contains(billID)
+        }
+        if !deliveredCleanup.isEmpty {
+            center.removeDelivered(ids: Array(deliveredCleanup))
         }
 
         return report
@@ -445,7 +576,6 @@ final class NotificationScheduler {
 
     @discardableResult
     func cancelAll() -> Task<Void, Never> {
-        // 清空本 App 全部待发/已送达（含测试通知），仅在清空数据时使用
         center.removeAllPending()
         center.removeAllDelivered()
         return enqueueMutation { [center] in
@@ -564,13 +694,11 @@ final class NotificationScheduler {
     /// 所有历史/当前模式可能用到的标识（cancel 与 delivered 清理用）。
     static func allPossibleIdentifiers(for billID: UUID) -> [String] {
         var list = (0...maxLeadDays).map { identifier(for: billID, suffix: "day.\($0)") }
-        // 旧 three-times 风格 od.<slot>.<hour>
         for day in 1...overdueHorizonDays {
             for hour in threeTimesHours {
                 list.append(identifier(for: billID, suffix: "od.\(day).\(hour)"))
             }
         }
-        // 新模式 od1 / od2 / od3
         for slot in 1...overdueHorizonDays {
             list.append(identifier(for: billID, suffix: "od1.\(slot)"))
             list.append(identifier(for: billID, suffix: "od2.\(slot)"))

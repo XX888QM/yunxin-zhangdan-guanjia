@@ -213,6 +213,41 @@ final class CreditCardManagerUITests: XCTestCase {
     }
 
     @MainActor
+    func testReminderSettingsStartWithDefaultFrequencyAndPrivacy() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-ui-testing", "-ui-notifications-authorized"]
+        app.launch()
+        completeOnboarding(in: app)
+
+        app.tabBars.buttons["我的"].tap()
+        let reminderEntry = app.descendants(matching: .any)["settings.defaultReminder"]
+        XCTAssertTrue(reminderEntry.waitForExistence(timeout: 5))
+        reminderEntry.tap()
+        XCTAssertTrue(app.navigationBars["提醒设置"].waitForExistence(timeout: 5))
+
+        // 新启动 suite 清空后默认每天一次 + 隐藏金额（accessibilityValue + 预览）
+        let overdue = app.descendants(matching: .any)["notification.settings.overdueFrequency"]
+        XCTAssertTrue(overdue.waitForExistence(timeout: 5))
+        let overdueValue = overdue.value as? String ?? ""
+        XCTAssertTrue(
+            overdueValue.contains("每天一次") || overdue.label.contains("每天一次"),
+            "默认逾期频率应为每天一次，value=\(overdueValue) label=\(overdue.label)"
+        )
+        let privacy = app.descendants(matching: .any)["notification.settings.privacyMode"]
+        XCTAssertTrue(privacy.waitForExistence(timeout: 5))
+        let privacyValue = privacy.value as? String ?? ""
+        XCTAssertTrue(
+            privacyValue.contains("隐藏金额") || privacy.label.contains("隐藏金额"),
+            "默认隐私应为隐藏金额，value=\(privacyValue) label=\(privacy.label)"
+        )
+        let preview = app.descendants(matching: .any)["notification.settings.preview"]
+        XCTAssertTrue(preview.waitForExistence(timeout: 5))
+        XCTAssertTrue(preview.label.contains("房租"), "默认隐藏金额预览应含账单名")
+        XCTAssertFalse(preview.label.contains("¥"), "默认隐藏金额预览不应含金额符号")
+        XCTAssertFalse(preview.label.contains("6500"))
+    }
+
+    @MainActor
     func testReminderSettingsOverdueFrequencyPrivacyPreviewAndPersistence() {
         executionTimeAllowance = 120
         let app = XCUIApplication()

@@ -16,8 +16,9 @@ struct NotificationCoordinator {
         } catch {
             var report = NotificationReconcileReport()
             report.failures.append(NotificationReconcileFailure(
-                billID: UUID(),
-                identifier: "",
+                billID: nil,
+                identifier: nil,
+                stage: .fetch,
                 message: error.localizedDescription
             ))
             return report

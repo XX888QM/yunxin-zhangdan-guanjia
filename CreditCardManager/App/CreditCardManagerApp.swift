@@ -94,6 +94,8 @@ struct CreditCardManagerApp: App {
     private let notificationScheduler: NotificationScheduler
     private let requestsSystemPermission: Bool
     private let enableWindowShieldTestTrigger: Bool
+    /// 与 AppSession / @AppStorage / 通知偏好共用；UI 测试为独立 suite。
+    private let appStorageDefaults: UserDefaults
 
     init() {
         NotificationScheduler.installForegroundPresentation()
@@ -119,6 +121,46 @@ struct CreditCardManagerApp: App {
         let cancelThenSuccess = false
 #endif
         enableWindowShieldTestTrigger = enableShieldTrigger
+
+        let defaults: UserDefaults
+        let authentication: any AuthenticationClient
+#if DEBUG
+        if isUITesting {
+            let suiteName = "com.yunxin.creditcardmanager.ui-testing"
+            defaults = UserDefaults(suiteName: suiteName)!
+            defaults.removePersistentDomain(forName: suiteName)
+            ReminderDefaults.store = defaults
+            if startLocked || enableShieldTrigger {
+                defaults.set(true, forKey: AppSession.hasCompletedOnboardingKey)
+            }
+            if startLocked {
+                defaults.set(true, forKey: AppSession.faceIDEnabledKey)
+            }
+            if cancelThenSuccess {
+                authentication = UITestAuthenticationClient(
+                    alwaysSucceed: false,
+                    sequence: [
+                        .cancelled,
+                        .success
+                    ]
+                )
+            } else if startLocked {
+                authentication = UITestAuthenticationClient(alwaysSucceed: false)
+            } else {
+                authentication = UITestAuthenticationClient(alwaysSucceed: true)
+            }
+        } else {
+            defaults = .standard
+            ReminderDefaults.store = .standard
+            authentication = SystemAuthenticationClient()
+        }
+#else
+        defaults = .standard
+        ReminderDefaults.store = .standard
+        authentication = SystemAuthenticationClient()
+#endif
+        appStorageDefaults = defaults
+
         let configuration = ModelConfiguration(isStoredInMemoryOnly: isUITesting)
         var failsFirstLoad = isUITesting && arguments.contains("-ui-fail-store-once")
         let dataStore = AppDataStore {
@@ -133,58 +175,31 @@ struct CreditCardManagerApp: App {
             )
         }
         _dataStore = StateObject(wrappedValue: dataStore)
+
+        let preferencesProvider: () -> NotificationPreferences = {
+            NotificationPreferences.load(from: defaults)
+        }
 #if DEBUG
         if isUITesting {
             let status: UNAuthorizationStatus = arguments.contains(
                 "-ui-notifications-authorized"
             ) ? .authorized : .denied
             notificationScheduler = NotificationScheduler(
-                center: UITestNotificationCenterClient(status: status)
+                center: UITestNotificationCenterClient(status: status),
+                preferencesProvider: preferencesProvider
             )
         } else {
-            notificationScheduler = NotificationScheduler()
+            notificationScheduler = NotificationScheduler(
+                preferencesProvider: preferencesProvider
+            )
         }
 #else
-        notificationScheduler = NotificationScheduler()
+        notificationScheduler = NotificationScheduler(
+            preferencesProvider: preferencesProvider
+        )
 #endif
         requestsSystemPermission = !isUITesting
 
-        let defaults: UserDefaults
-        let authentication: any AuthenticationClient
-#if DEBUG
-        if isUITesting {
-            let suiteName = "com.yunxin.creditcardmanager.ui-testing"
-            defaults = UserDefaults(suiteName: suiteName)!
-            defaults.removePersistentDomain(forName: suiteName)
-            if startLocked || enableShieldTrigger {
-                defaults.set(true, forKey: AppSession.hasCompletedOnboardingKey)
-            }
-            if startLocked {
-                defaults.set(true, forKey: AppSession.faceIDEnabledKey)
-            }
-            if cancelThenSuccess {
-                // 第一次 cancelled，手动重试后 success；禁止自动连弹第二次
-                authentication = UITestAuthenticationClient(
-                    alwaysSucceed: false,
-                    sequence: [
-                        .cancelled,
-                        .success
-                    ]
-                )
-            } else if startLocked {
-                // -ui-app-lock：保持锁定以测锁屏文案
-                authentication = UITestAuthenticationClient(alwaysSucceed: false)
-            } else {
-                authentication = UITestAuthenticationClient(alwaysSucceed: true)
-            }
-        } else {
-            defaults = .standard
-            authentication = SystemAuthenticationClient()
-        }
-#else
-        defaults = .standard
-        authentication = SystemAuthenticationClient()
-#endif
         _session = StateObject(wrappedValue: AppSession(
             defaults: defaults,
             appLock: AppLockService(authentication: authentication)
@@ -211,17 +226,20 @@ struct CreditCardManagerApp: App {
 
     var body: some Scene {
         WindowGroup {
-            if let container = dataStore.container {
-                AppRootView(
-                    session: session,
-                    notificationScheduler: notificationScheduler,
-                    requestsSystemPermission: requestsSystemPermission,
-                    enableWindowShieldTestTrigger: enableWindowShieldTestTrigger
-                )
-                .modelContainer(container)
-            } else {
-                DataStoreFailureView(failure: dataStore.failure, retry: dataStore.retry)
+            Group {
+                if let container = dataStore.container {
+                    AppRootView(
+                        session: session,
+                        notificationScheduler: notificationScheduler,
+                        requestsSystemPermission: requestsSystemPermission,
+                        enableWindowShieldTestTrigger: enableWindowShieldTestTrigger
+                    )
+                    .modelContainer(container)
+                } else {
+                    DataStoreFailureView(failure: dataStore.failure, retry: dataStore.retry)
+                }
             }
+            .defaultAppStorage(appStorageDefaults)
         }
     }
 
