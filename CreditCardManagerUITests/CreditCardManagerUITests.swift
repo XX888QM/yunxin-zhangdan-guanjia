@@ -140,6 +140,33 @@ final class CreditCardManagerUITests: XCTestCase {
     }
 
     @MainActor
+    func testDashboardShowsMultipleOccurrencesOfSamePlan() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-ui-testing", "-ui-seed-multiple-occurrences"]
+        app.launch()
+        completeOnboarding(in: app)
+
+        let overdue = app.staticTexts["dashboard.overdue"]
+        XCTAssertTrue(overdue.waitForExistence(timeout: 5))
+        // 已逾期 = 各逾期期剩余金额之和：6500 + 4500 + 6500 = 17500
+        XCTAssertTrue(overdue.label.contains("17,500"), "已逾期应为各期剩余金额总和，实际 \(overdue.label)")
+        // 全部待还 = 逾期 + 当前未还：17500 + 6500 = 24000
+        let outstanding = app.staticTexts["dashboard.outstanding"]
+        XCTAssertTrue(outstanding.label.contains("24,000"), "全部待还金额应正确，实际 \(outstanding.label)")
+
+        // 首页同时反映同一计划的多个账期
+        let rentCards = app.staticTexts.matching(NSPredicate(format: "label == %@", "房租"))
+        XCTAssertTrue(rentCards.element(boundBy: 0).waitForExistence(timeout: 5))
+        XCTAssertGreaterThanOrEqual(rentCards.count, 2, "首页应同时显示同一计划的多个账期")
+
+        // 进入计划详情看到多个账期
+        rentCards.element(boundBy: 0).tap()
+        let instances = app.buttons.matching(identifier: "plan.detail.instance")
+        XCTAssertTrue(instances.element(boundBy: 0).waitForExistence(timeout: 5))
+        XCTAssertGreaterThanOrEqual(instances.count, 4, "计划详情应展示多个账期")
+    }
+
+    @MainActor
     func testDeniedNotificationsShowSettingsRecoveryAndDisableTestNotification() {
         let app = XCUIApplication()
         app.launchArguments = ["-ui-testing", "-ui-notifications-denied"]

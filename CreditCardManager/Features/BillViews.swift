@@ -202,6 +202,7 @@ struct BillFormView: View {
                 bill.dueDate = value.dueDate
                 bill.note = value.note
                 bill.isEdited = true
+                bill.updatedAt = Date()
                 if bill.amountPending, value.amount > 0 { bill.amountPending = false }
             } else {
                 modelContext.insert(Bill(
@@ -315,6 +316,7 @@ struct RepaymentSheet: View {
         }
 
         bill.paidAmount += payment
+        bill.updatedAt = Date()
         do {
             try modelContext.save()
             isSaving = true
@@ -803,7 +805,9 @@ struct BillPlanFormView: View {
             let card = values.cardID.flatMap { id in cards.first { $0.id == id } }
             let cleanCard = bankCardNumber.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
             let cleanPayee = payeeName.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
-            if let plan {
+            // 编辑：字段改动不在这里预改，交给 coordinator 在快照之后、单次 save 之前套用；
+            // 失败时整体回滚并把计划字段还原到编辑前，避免半成品状态或残留的内存改动被 autosave 写盘。
+            let applyEditedFields: (BillPlan) -> Void = { plan in
                 plan.title = values.title
                 plan.kind = values.kind
                 plan.category = values.category
@@ -819,8 +823,10 @@ struct BillPlanFormView: View {
                 plan.bankCardNumber = cleanCard
                 plan.payeeName = cleanPayee
                 plan.card = card
-            } else {
-                modelContext.insert(BillPlan(
+            }
+            let createdPlan: BillPlan?
+            if plan == nil {
+                let created = BillPlan(
                     title: values.title,
                     kind: values.kind,
                     category: values.category,
@@ -836,23 +842,30 @@ struct BillPlanFormView: View {
                     bankCardNumber: cleanCard,
                     payeeName: cleanPayee,
                     card: card
-                ))
+                )
+                modelContext.insert(created)
+                createdPlan = created
+            } else {
+                createdPlan = nil
             }
-            try modelContext.save()
             isSaving = true
             let editedPlan = plan
             Task {
                 let coordinator = BillPlanCoordinator(modelContext: modelContext)
                 do {
                     if let editedPlan {
-                        try coordinator.replaceFutureInstances(for: editedPlan, from: Date())
-                    } else {
-                        try coordinator.reconcile()
+                        try coordinator.replaceFutureInstances(
+                            for: editedPlan,
+                            from: Date(),
+                            applyFields: applyEditedFields
+                        )
+                    } else if let createdPlan {
+                        try coordinator.installNewPlan(createdPlan, asOf: Date())
                     }
                 } catch {
-                    // 计划本身已存库，只是后续账单生成失败——如实告知，别假装保存成功
+                    // 单次 save 失败：coordinator 已整体回滚，计划字段与账期都恢复；输入仍在表单里
                     isSaving = false
-                    postSaveWarning = "计划已保存，但账单生成失败，请重开 App 后再试。"
+                    errorMessage = "保存失败，输入内容仍保留，请稍后重试。"
                     return
                 }
                 let reminderErrors = await NotificationCoordinator(
@@ -1040,6 +1053,7 @@ struct BillAmountEditSheet: View {
         bill.amountPending = false
         bill.isEdited = true
         bill.note = note.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        bill.updatedAt = Date()
         do {
             try modelContext.save()
             Task {
@@ -1211,6 +1225,7 @@ struct BillPlanDetailView: View {
                     periodRow(bill)
                 }
                 .buttonStyle(.plain)
+                .accessibilityIdentifier("plan.detail.instance")
                 Divider().padding(.leading, 20)
             }
         }
@@ -1237,7 +1252,6 @@ struct BillPlanDetailView: View {
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 16)
-        .accessibilityIdentifier("plan.detail.instance")
     }
 
     @ViewBuilder
@@ -1372,6 +1386,7 @@ struct BillPlanDetailView: View {
         bill.amountPending = false
         bill.paidAmount = bill.amount
         bill.isEdited = true
+        bill.updatedAt = Date()
         persist("标记失败，请稍后重试。")
     }
 

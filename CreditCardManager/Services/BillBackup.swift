@@ -17,6 +17,11 @@ struct BillBackupRecord: Codable {
     var amountPending: Bool
     var isEdited: Bool
     var isSkipped: Bool
+    var occurrenceIndex: Int?
+    var scheduledDueDate: Date?
+    var occurrenceKey: String?
+    var createdAt: Date?
+    var updatedAt: Date?
 }
 
 struct PlanBackupRecord: Codable {
@@ -36,6 +41,8 @@ struct PlanBackupRecord: Codable {
     var note: String?
     var bankCardNumber: String?
     var payeeName: String?
+    var scheduleEffectiveDate: Date?
+    var scheduleBaseIndex: Int?
     var bills: [BillBackupRecord]
 }
 
@@ -61,7 +68,7 @@ enum BackupError: LocalizedError {
 
 @MainActor
 enum BillBackupService {
-    static let currentVersion = 1
+    static let currentVersion = 2
     static func exportData(modelContext: ModelContext, now: Date) throws -> Data {
         let plans = try modelContext.fetch(FetchDescriptor<BillPlan>())
         let bills = try modelContext.fetch(FetchDescriptor<Bill>())
@@ -84,13 +91,15 @@ enum BillBackupService {
                 note: plan.note,
                 bankCardNumber: plan.bankCardNumber,
                 payeeName: plan.payeeName,
+                scheduleEffectiveDate: plan.scheduleEffectiveDate,
+                scheduleBaseIndex: plan.scheduleBaseIndex,
                 bills: bills.filter { $0.plan?.id == plan.id }.map(record(for:))
             )
         }
         let loose = bills.filter { $0.plan == nil }.map(record(for:))
 
         let document = BillBackupDocumentModel(
-            version: 1,
+            version: currentVersion,
             exportedAt: now,
             plans: planRecords,
             looseBills: loose
@@ -106,7 +115,7 @@ enum BillBackupService {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         let document = try decoder.decode(BillBackupDocumentModel.self, from: data)
-        guard document.version == currentVersion else {
+        guard (1...currentVersion).contains(document.version) else {
             throw BackupError.unsupportedVersion(document.version)
         }
         return document
@@ -114,33 +123,67 @@ enum BillBackupService {
 
     /// 合并导入：按 id 补齐缺失的计划与账单（不覆盖已有），返回新增条数。
     /// 保存失败时整体回滚，避免半截数据残留在 ModelContext。
+    ///
+    /// v1 备份记录没有账期身份（occurrenceIndex/occurrenceKey/scheduledDueDate 及计划的
+    /// scheduleBaseIndex/scheduleEffectiveDate），导入时按与 SwiftData 迁移**相同**的 legacy
+    /// segment 规则补上，避免落到 reconcile 里用当前规则猜测导致历史账单占用当前 index、后续漏生成。
     @discardableResult
     static func restore(_ document: BillBackupDocumentModel, modelContext: ModelContext) throws -> Int {
+        let calendar = Calendar.current
+        let isLegacyDocument = document.version < currentVersion
         let existingPlans = try modelContext.fetch(FetchDescriptor<BillPlan>())
         var planByID = Dictionary(existingPlans.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        var existingBillIDs = Set(try modelContext.fetch(FetchDescriptor<Bill>()).map(\.id))
+        let existingBills = try modelContext.fetch(FetchDescriptor<Bill>())
+        var existingBillIDs = Set(existingBills.map(\.id))
+        var existingOccurrenceKeys = Set(existingBills.map(\.occurrenceKey))
+        // 各计划已有 V2 账单的最小 occurrenceIndex：导入到已存在计划时，负 index 段从它之下继续。
+        var existingIndexFloorByPlan: [UUID: Int] = [:]
+        for bill in existingBills {
+            guard let planID = bill.plan?.id else { continue }
+            existingIndexFloorByPlan[planID] = min(existingIndexFloorByPlan[planID] ?? 0, bill.occurrenceIndex)
+        }
         var added = 0
 
         for record in document.plans {
             let plan: BillPlan
+            let planIsNew: Bool
             if let existing = planByID[record.id] {
                 plan = existing
+                planIsNew = false
             } else {
                 plan = makePlan(from: record)
                 modelContext.insert(plan)
                 planByID[record.id] = plan
+                planIsNew = true
                 added += 1
             }
-            for billRecord in record.bills where !existingBillIDs.contains(billRecord.id) {
-                modelContext.insert(makeBill(from: billRecord, plan: plan))
+            var imported: [Bill] = []
+            for billRecord in record.bills where !existingBillIDs.contains(billRecord.id)
+                && billRecord.occurrenceKey.map({ !existingOccurrenceKeys.contains($0) }) != false {
+                let bill = makeBill(from: billRecord, plan: plan)
+                modelContext.insert(bill)
                 existingBillIDs.insert(billRecord.id)
+                if let key = billRecord.occurrenceKey { existingOccurrenceKeys.insert(key) }
+                imported.append(bill)
                 added += 1
+            }
+            if isLegacyDocument, !imported.isEmpty {
+                normalizeLegacyImport(
+                    imported,
+                    plan: plan,
+                    planIsNew: planIsNew,
+                    existingIndexFloor: existingIndexFloorByPlan[record.id] ?? 0,
+                    calendar: calendar,
+                    existingOccurrenceKeys: &existingOccurrenceKeys
+                )
             }
         }
 
-        for billRecord in document.looseBills where !existingBillIDs.contains(billRecord.id) {
+        for billRecord in document.looseBills where !existingBillIDs.contains(billRecord.id)
+            && billRecord.occurrenceKey.map({ !existingOccurrenceKeys.contains($0) }) != false {
             modelContext.insert(makeBill(from: billRecord, plan: nil))
             existingBillIDs.insert(billRecord.id)
+            if let key = billRecord.occurrenceKey { existingOccurrenceKeys.insert(key) }
             added += 1
         }
 
@@ -153,6 +196,45 @@ enum BillBackupService {
             }
         }
         return added
+    }
+
+    /// 给本次导入的 v1 账单套用 legacy segment 身份。全新计划建立正式 segment；导入到已存在
+    /// V2 计划的记录用不阻塞的负 index 身份，且不改动该计划已有的 schedule segment。
+    private static func normalizeLegacyImport(
+        _ bills: [Bill],
+        plan: BillPlan,
+        planIsNew: Bool,
+        existingIndexFloor: Int,
+        calendar: Calendar,
+        existingOccurrenceKeys: inout Set<String>
+    ) {
+        let assignments: [LegacyScheduleSegment.Assignment]
+        if planIsNew {
+            let segment = LegacyScheduleSegment.freshSegment(
+                planID: plan.id,
+                planStartDate: plan.startDate,
+                bills: bills.map { ($0.id, $0.dueDate) },
+                calendar: calendar
+            )
+            assignments = segment.assignments
+            plan.scheduleBaseIndex = segment.baseIndex
+            plan.scheduleEffectiveDate = segment.effectiveDate
+        } else {
+            assignments = LegacyScheduleSegment.nonBlockingIdentities(
+                planID: plan.id,
+                bills: bills.map { ($0.id, $0.dueDate) },
+                existingIndexFloor: existingIndexFloor,
+                calendar: calendar
+            )
+        }
+        let identityByID = Dictionary(uniqueKeysWithValues: assignments.map { ($0.id, $0.identity) })
+        for bill in bills {
+            guard let identity = identityByID[bill.id] else { continue }
+            bill.occurrenceIndex = identity.occurrenceIndex
+            bill.scheduledDueDate = identity.scheduledDueDate
+            bill.occurrenceKey = identity.occurrenceKey
+            existingOccurrenceKeys.insert(identity.occurrenceKey)
+        }
     }
 
     private static func record(for bill: Bill) -> BillBackupRecord {
@@ -170,7 +252,12 @@ enum BillBackupService {
             categoryRaw: bill.categoryRaw,
             amountPending: bill.amountPending,
             isEdited: bill.isEdited,
-            isSkipped: bill.isSkipped
+            isSkipped: bill.isSkipped,
+            occurrenceIndex: bill.occurrenceIndex,
+            scheduledDueDate: bill.scheduledDueDate,
+            occurrenceKey: bill.occurrenceKey,
+            createdAt: bill.createdAt,
+            updatedAt: bill.updatedAt
         )
     }
 
@@ -194,7 +281,9 @@ enum BillBackupService {
             isActive: record.isActive,
             note: record.note,
             bankCardNumber: record.bankCardNumber,
-            payeeName: record.payeeName
+            payeeName: record.payeeName,
+            scheduleEffectiveDate: record.scheduleEffectiveDate,
+            scheduleBaseIndex: record.scheduleBaseIndex ?? 0
         )
     }
 
@@ -211,6 +300,11 @@ enum BillBackupService {
             amountPending: record.amountPending,
             isEdited: record.isEdited,
             isSkipped: record.isSkipped,
+            occurrenceIndex: record.occurrenceIndex ?? -1,
+            scheduledDueDate: record.scheduledDueDate,
+            occurrenceKey: record.occurrenceKey,
+            createdAt: record.createdAt ?? Date(),
+            updatedAt: record.updatedAt,
             plan: plan,
             card: nil
         )

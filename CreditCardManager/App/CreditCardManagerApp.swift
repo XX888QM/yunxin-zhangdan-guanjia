@@ -1,3 +1,4 @@
+import OSLog
 import SwiftUI
 import SwiftData
 import UserNotifications
@@ -6,9 +7,63 @@ enum AppIdentity {
     static let displayName = "云鑫账单管家"
 }
 
+enum DataStoreFailureKind: Equatable {
+    case migrationFailed
+    case insufficientStorage
+    case unknownDatabase
+}
+
+struct DataStoreFailure: Equatable {
+    let kind: DataStoreFailureKind
+    let underlyingDomain: String
+    let underlyingCode: Int
+
+    static func classify(_ error: Error) -> DataStoreFailure {
+        let errors = underlyingErrors(from: error)
+        if let storageError = errors.first(where: {
+            ($0.domain == NSCocoaErrorDomain
+                && $0.code == CocoaError.Code.fileWriteOutOfSpace.rawValue)
+                || ($0.domain == "NSSQLiteErrorDomain" && $0.code == 13)
+        }) {
+            return DataStoreFailure(
+                kind: .insufficientStorage,
+                underlyingDomain: storageError.domain,
+                underlyingCode: storageError.code
+            )
+        }
+        if let migrationError = errors.first(where: {
+            ($0.domain == NSCocoaErrorDomain && (134_100...134_190).contains($0.code))
+                || $0.localizedDescription.localizedCaseInsensitiveContains("migration")
+        }) {
+            return DataStoreFailure(
+                kind: .migrationFailed,
+                underlyingDomain: migrationError.domain,
+                underlyingCode: migrationError.code
+            )
+        }
+        let error = errors.first ?? error as NSError
+        return DataStoreFailure(
+            kind: .unknownDatabase,
+            underlyingDomain: error.domain,
+            underlyingCode: error.code
+        )
+    }
+
+    private static func underlyingErrors(from error: Error) -> [NSError] {
+        var result: [NSError] = []
+        var current: NSError? = error as NSError
+        while let error = current, !result.contains(where: { $0 === error }) {
+            result.append(error)
+            current = error.userInfo[NSUnderlyingErrorKey] as? NSError
+        }
+        return result
+    }
+}
+
 @MainActor
 final class AppDataStore: ObservableObject {
     @Published private(set) var container: ModelContainer?
+    @Published private(set) var failure: DataStoreFailure?
 
     private let loadContainer: () throws -> ModelContainer
 
@@ -20,8 +75,13 @@ final class AppDataStore: ObservableObject {
     func retry() {
         do {
             container = try loadContainer()
+            failure = nil
         } catch {
             container = nil
+            failure = DataStoreFailure.classify(error)
+            Logger.persistence.error(
+                "SwiftData 开库失败 domain=\(self.failure?.underlyingDomain ?? "unknown", privacy: .public) code=\(self.failure?.underlyingCode ?? -1) error=\(String(describing: error), privacy: .public)"
+            )
         }
     }
 }
@@ -51,10 +111,9 @@ struct CreditCardManagerApp: App {
                 throw CocoaError(.fileReadUnknown)
             }
             return try ModelContainer(
-                for: CreditCard.self,
-                Bill.self,
-                BillPlan.self,
-                configurations: configuration
+                for: Schema(versionedSchema: AppSchemaV2.self),
+                migrationPlan: AppSchemaMigrationPlan.self,
+                configurations: [configuration]
             )
         }
         _dataStore = StateObject(wrappedValue: dataStore)
@@ -101,6 +160,11 @@ struct CreditCardManagerApp: App {
            let container = dataStore.container {
             Self.seedDashboard(in: container)
         }
+        if isUITesting,
+           arguments.contains("-ui-seed-multiple-occurrences"),
+           let container = dataStore.container {
+            Self.seedMultipleOccurrences(in: container)
+        }
 #endif
     }
 
@@ -114,7 +178,7 @@ struct CreditCardManagerApp: App {
                 )
                 .modelContainer(container)
             } else {
-                DataStoreFailureView(retry: dataStore.retry)
+                DataStoreFailureView(failure: dataStore.failure, retry: dataStore.retry)
             }
         }
     }
@@ -173,12 +237,73 @@ struct CreditCardManagerApp: App {
         ]
         context.insert(card)
         bills.forEach(context.insert)
-        try! context.save()
+        do {
+            try context.save()
+        } catch {
+            Logger.persistence.error(
+                "UI 测试种子数据保存失败: \(String(describing: error), privacy: .public)"
+            )
+        }
+    }
+
+    /// 同一房租计划的多个未还/部分已还账期。计划设为 isActive=false 冻结 reconcile，
+    /// 保证 4 笔账期与总额对 UI 断言确定：逾期合计 17,500、全部待还 24,000。
+    private static func seedMultipleOccurrences(in container: ModelContainer) {
+        let context = ModelContext(container)
+        let calendar = Calendar.current
+        let today = calendar.startOfDay(for: Date())
+        let planID = UUID(uuidString: "00000000-0000-0000-0000-0000000000A0")!
+        let plan = BillPlan(
+            id: planID,
+            title: "房租",
+            kind: .life,
+            category: .rent,
+            amountMode: .fixed,
+            fixedAmount: 6_500,
+            startDate: calendar.date(byAdding: .day, value: -90, to: today)!,
+            recurrenceUnit: .month,
+            recurrenceInterval: 1,
+            isActive: false
+        )
+        context.insert(plan)
+
+        func occurrence(index: Int, dayOffset: Int, paid: Decimal) -> Bill {
+            let due = calendar.date(byAdding: .day, value: dayOffset, to: today)!
+            let month = calendar.date(from: calendar.dateComponents([.year, .month], from: due)) ?? due
+            return Bill(
+                billingMonth: month,
+                amount: 6_500,
+                paidAmount: paid,
+                dueDate: due,
+                title: "房租",
+                category: .rent,
+                occurrenceIndex: index,
+                scheduledDueDate: due,
+                occurrenceKey: Bill.occurrenceKey(planID: planID, index: index),
+                plan: plan,
+                card: nil
+            )
+        }
+        let bills = [
+            occurrence(index: 0, dayOffset: -90, paid: 0),      // 逾期，剩 6,500
+            occurrence(index: 1, dayOffset: -60, paid: 2_000),  // 逾期部分，剩 4,500
+            occurrence(index: 2, dayOffset: -30, paid: 0),      // 逾期，剩 6,500
+            occurrence(index: 3, dayOffset: 5, paid: 0)         // 当前未还，剩 6,500
+        ]
+        bills.forEach(context.insert)
+        do {
+            try context.save()
+        } catch {
+            Logger.persistence.error(
+                "UI 测试多账期种子保存失败: \(String(describing: error), privacy: .public)"
+            )
+        }
     }
 #endif
 }
 
 private struct DataStoreFailureView: View {
+    let failure: DataStoreFailure?
     let retry: () -> Void
 
     var body: some View {
@@ -186,12 +311,30 @@ private struct DataStoreFailureView: View {
             Label("无法打开本地数据", systemImage: "externaldrive.badge.exclamationmark")
                 .accessibilityIdentifier("store.failure.title")
         } description: {
-            Text("您的数据没有被删除。请确认设备储存空间充足后重试。")
+            Text(message)
                 .accessibilityIdentifier("store.failure.message")
         } actions: {
             Button("重试", action: retry)
                 .buttonStyle(.borderedProminent)
-                .accessibilityIdentifier("store.failure.retry")
+            .accessibilityIdentifier("store.failure.retry")
         }
     }
+
+    private var message: String {
+        switch failure?.kind {
+        case .migrationFailed:
+            "本地数据升级失败，原数据没有被删除。请保留 App 并重试。"
+        case .insufficientStorage:
+            "设备储存空间不足，原数据没有被删除。请释放空间后重试。"
+        case .unknownDatabase, nil:
+            "本地数据库暂时无法打开，原数据没有被删除。请稍后重试。"
+        }
+    }
+}
+
+private extension Logger {
+    static let persistence = Logger(
+        subsystem: "com.yunxin.creditcardmanager",
+        category: "Persistence"
+    )
 }

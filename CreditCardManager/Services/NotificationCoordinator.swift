@@ -1,5 +1,6 @@
 import SwiftData
 import SwiftUI
+import OSLog
 
 @MainActor
 struct NotificationCoordinator {
@@ -18,82 +19,249 @@ struct NotificationCoordinator {
     }
 }
 
+/// 计划字段快照：在套用编辑前捕获，失败时把内存对象还原到编辑前（rollback 只清磁盘，不还原属性编辑）。
+@MainActor
+private struct PlanFieldSnapshot {
+    let title: String
+    let kindRaw: String
+    let categoryRaw: String
+    let amountModeRaw: String
+    let fixedAmount: Decimal?
+    let startDate: Date
+    let recurrenceUnitRaw: String
+    let recurrenceInterval: Int
+    let reminderOffsetsRaw: String
+    let reminderHour: Int
+    let reminderMinute: Int
+    let isActive: Bool
+    let note: String?
+    let bankCardNumber: String?
+    let payeeName: String?
+    let scheduleEffectiveDate: Date
+    let scheduleBaseIndex: Int
+    let card: CreditCard?
+
+    init(_ plan: BillPlan) {
+        title = plan.title
+        kindRaw = plan.kindRaw
+        categoryRaw = plan.categoryRaw
+        amountModeRaw = plan.amountModeRaw
+        fixedAmount = plan.fixedAmount
+        startDate = plan.startDate
+        recurrenceUnitRaw = plan.recurrenceUnitRaw
+        recurrenceInterval = plan.recurrenceInterval
+        reminderOffsetsRaw = plan.reminderOffsetsRaw
+        reminderHour = plan.reminderHour
+        reminderMinute = plan.reminderMinute
+        isActive = plan.isActive
+        note = plan.note
+        bankCardNumber = plan.bankCardNumber
+        payeeName = plan.payeeName
+        scheduleEffectiveDate = plan.scheduleEffectiveDate
+        scheduleBaseIndex = plan.scheduleBaseIndex
+        card = plan.card
+    }
+
+    func restore(to plan: BillPlan) {
+        plan.title = title
+        plan.kindRaw = kindRaw
+        plan.categoryRaw = categoryRaw
+        plan.amountModeRaw = amountModeRaw
+        plan.fixedAmount = fixedAmount
+        plan.startDate = startDate
+        plan.recurrenceUnitRaw = recurrenceUnitRaw
+        plan.recurrenceInterval = recurrenceInterval
+        plan.reminderOffsetsRaw = reminderOffsetsRaw
+        plan.reminderHour = reminderHour
+        plan.reminderMinute = reminderMinute
+        plan.isActive = isActive
+        plan.note = note
+        plan.bankCardNumber = bankCardNumber
+        plan.payeeName = payeeName
+        plan.scheduleEffectiveDate = scheduleEffectiveDate
+        plan.scheduleBaseIndex = scheduleBaseIndex
+        plan.card = card
+    }
+}
+
 @MainActor
 struct BillPlanCoordinator {
     let modelContext: ModelContext
     var calendar: Calendar = .current
     var now: () -> Date = Date.init
 
-    /// 自愈式对账：每次都重新定位每个计划的「当前期」，并保证只有这一期的实例存在。
-    /// 当前期 = 从计划开始日起、跳过「已结清且已过去」的期后的第一期：
-    /// - 过去且未结清 → 显示逾期（不会被跳过）；
-    /// - 当期已结清（含提前还清） → 保留显示「本期已还清」，不提前滚到下一期；
-    /// - 已结清且已过期 → 跳过，滚动到下一期。
-    /// 非当前期的「未编辑、未还」自动实例一律删除（自动纠正错期/提前生成）；已结清历史保留。
-    func reconcile() throws {
+    /// 补齐从规则生效日到今天的全部账期，并额外保留最近一个未来账期。
+    /// occurrenceKey 是幂等边界；任何已存在账期（含逾期、已还、部分还款、编辑、跳过）都不会删除，
+    /// 也不会改写其身份——reconcile 只插入缺失账期。save 失败整体 rollback，不给 autosave 留脏 insert。
+    /// `save` 便于测试注入失败。
+    func reconcile(save: (() throws -> Void)? = nil) throws {
         let plans = try modelContext.fetch(FetchDescriptor<BillPlan>()).filter(\.isActive)
         let existing = try modelContext.fetch(FetchDescriptor<Bill>())
+        // 一次按 planID 分组，避免每个计划各自 filter 全部账单（O(P×B)）——账期历史增长后前台会卡。
+        var billsByPlan: [UUID: [Bill]] = [:]
+        for bill in existing {
+            guard let planID = bill.plan?.id else { continue }
+            billsByPlan[planID, default: []].append(bill)
+        }
         let today = calendar.startOfDay(for: now())
         var changed = false
 
-        func isSettled(_ bill: Bill) -> Bool {
-            !bill.amountPending && BillRules.remaining(amount: bill.amount, paid: bill.paidAmount) == 0
-        }
-
         for plan in plans {
-            var planBills = existing.filter { $0.plan?.id == plan.id && !$0.isSkipped }
-            let settledDues = Set(planBills.filter(isSettled).map { calendar.startOfDay(for: $0.dueDate) })
-
-            // 定位当前期
-            let start = calendar.startOfDay(for: plan.startDate)
-            let upper = calendar.date(byAdding: .year, value: 5, to: max(today, start))!
-            let occurrences = RecurrenceCalculator.occurrences(
-                rule: plan.recurrenceRule,
-                onOrAfter: start,
-                through: upper,
-                limit: 1000,
-                calendar: calendar
-            )
-            var currentDue: Date?
-            for date in occurrences {
-                let day = calendar.startOfDay(for: date)
-                if settledDues.contains(day) && day < today { continue }
-                currentDue = day
-                break
-            }
-
-            // 删除「未来多生成」的自动实例（纠正提前生成）；已结清历史、已编辑、以及今天及以前的
-            // 任何账单一律保留——过去的未还就是逾期欠款，绝不能因为对账把它删掉。
-            for bill in planBills where !calendar.isDate(bill.dueDate, inSameDayAs: currentDue ?? .distantPast) {
-                let billDay = calendar.startOfDay(for: bill.dueDate)
-                if billDay > today, !isSettled(bill), !bill.isEdited, bill.paidAmount == 0 {
-                    modelContext.delete(bill)
-                    planBills.removeAll { $0.id == bill.id }
-                    changed = true
-                }
-            }
-
-            // 当前期缺失则生成
-            if let currentDue,
-               !planBills.contains(where: { calendar.isDate($0.dueDate, inSameDayAs: currentDue) }) {
-                modelContext.insert(Bill.makeOccurrence(plan: plan, dueDate: currentDue, calendar: calendar))
-                changed = true
-            }
+            changed = try ensureOccurrences(
+                for: plan,
+                existing: billsByPlan[plan.id] ?? [],
+                today: today
+            ) || changed
         }
-        if changed { try modelContext.save() }
+        guard changed else { return }
+        do {
+            if let save { try save() } else { try modelContext.save() }
+        } catch {
+            modelContext.rollback()
+            throw error
+        }
     }
 
-    func replaceFutureInstances(for plan: BillPlan, from effectiveDate: Date) throws {
-        let start = calendar.startOfDay(for: effectiveDate)
-        let bills = try modelContext.fetch(FetchDescriptor<Bill>()).filter {
+    /// 编辑计划后在**单次 save 边界**内替换未来账期：套用字段改动、删纯净未来账期、更新 schedule
+    /// segment、生成新未来账期，最后只 save 一次。任一步失败整体回滚。
+    /// 字段改动通过 `applyFields` 传入而非调用方预先改好——这样能在改动**之前**快照，失败时既
+    /// `rollback()`（清干净磁盘），又显式还原计划字段（SwiftData 的 rollback 不会还原已材质化对象
+    /// 的属性编辑，只靠 rollback 会把改坏的字段留在内存里，日后被 autosave 写盘）。
+    /// `save` 便于测试注入失败以验证回滚；生产传 nil 走 `modelContext.save()`。
+    func replaceFutureInstances(
+        for plan: BillPlan,
+        from effectiveDate: Date,
+        applyFields: ((BillPlan) -> Void)? = nil,
+        save: (() throws -> Void)? = nil
+    ) throws {
+        let snapshot = applyFields.map { _ in PlanFieldSnapshot(plan) }
+        applyFields?(plan)
+        do {
+            try applyFutureReplacement(for: plan, from: effectiveDate)
+            if let save { try save() } else { try modelContext.save() }
+        } catch {
+            modelContext.rollback()
+            snapshot?.restore(to: plan)
+            throw error
+        }
+    }
+
+    /// 新建计划后在单次 save 边界内补齐账期；失败整体回滚（含新计划本身）。
+    func installNewPlan(_ plan: BillPlan, asOf date: Date, save: (() throws -> Void)? = nil) throws {
+        let today = calendar.startOfDay(for: date)
+        do {
+            _ = try ensureOccurrences(for: plan, existing: [], today: today)
+            if let save { try save() } else { try modelContext.save() }
+        } catch {
+            modelContext.rollback()
+            throw error
+        }
+    }
+
+    /// 只做内存改动、不 save：删纯净未来账期、重排 segment、生成新账期。供单次 save 边界包裹。
+    private func applyFutureReplacement(for plan: BillPlan, from effectiveDate: Date) throws {
+        let today = calendar.startOfDay(for: effectiveDate)
+        let tomorrow = calendar.date(byAdding: .day, value: 1, to: today) ?? effectiveDate
+        let planBills = try modelContext.fetch(FetchDescriptor<Bill>()).filter {
             $0.plan?.id == plan.id
-                && calendar.startOfDay(for: $0.dueDate) >= start
+        }
+        // 编辑边界只处理身份合法的计划账单；迁移/备份导入已赋予身份，非法即数据异常，明确报错而非猜测。
+        guard hasLegalOccurrenceIdentity(planBills, plan: plan) else {
+            throw ScheduleIntegrityError.illegalOccurrenceIdentity(planID: plan.id)
+        }
+        let cleanFuture = planBills.filter {
+            calendar.startOfDay(for: $0.scheduledDueDate) > today
                 && !$0.isEdited
+                && !$0.isSkipped
                 && $0.paidAmount == 0
         }
-        bills.forEach(modelContext.delete)
-        try modelContext.save()
-        try reconcile()
+        let removedIDs = Set(cleanFuture.map(\.id))
+        cleanFuture.forEach(modelContext.delete)
+        let preserved = planBills.filter { !removedIDs.contains($0.id) }
+        plan.scheduleBaseIndex = (preserved.map(\.occurrenceIndex).filter { $0 >= 0 }.max() ?? -1) + 1
+        // 一次性计划没有「过去 vs 未来」规则网格，只有唯一账期：从 startDate 生效，
+        // 这样把日期改到今天/过去也能重新生成那一个账期（否则会删旧的又不生成新的）。
+        plan.scheduleEffectiveDate = plan.recurrenceUnit == .none ? plan.startDate : tomorrow
+        _ = try ensureOccurrences(for: plan, existing: preserved, today: today)
+    }
+
+    private func ensureOccurrences(
+        for plan: BillPlan,
+        existing: [Bill],
+        today: Date
+    ) throws -> Bool {
+        // reconcile 只校验身份 + 插入缺失账期，不再按当前规则猜测修复历史账单（那会让改过规则的
+        // 历史账单占用当前 index、后续漏生成）。发现非法身份就记录明确错误并跳过该计划，绝不静默改写。
+        guard hasLegalOccurrenceIdentity(existing, plan: plan) else {
+            Logger.persistence.error(
+                "计划 \(plan.id.uuidString, privacy: .public) 存在非法账期身份，跳过账期生成——迁移/备份导入应已赋予身份，请核查数据。"
+            )
+            return false
+        }
+        let timestamp = now()
+        var changed = false
+        let lowerBound = max(plan.startDate, plan.scheduleEffectiveDate)
+        guard let firstSourceIndex = RecurrenceCalculator.firstOccurrenceIndex(
+            rule: plan.recurrenceRule,
+            onOrAfter: lowerBound,
+            calendar: calendar
+        ) else { return changed }
+
+        let sourceIndexes: ClosedRange<Int>
+        if plan.recurrenceUnit == .none {
+            // 一次性计划任何时刻恰好一个账期：已存在就不再生成第二个（幂等 + 保护已还/已编辑账期）。
+            guard existing.isEmpty else { return changed }
+            sourceIndexes = firstSourceIndex...firstSourceIndex
+        } else {
+            let tomorrow = calendar.date(byAdding: .day, value: 1, to: today) ?? today
+            guard let nextFutureIndex = RecurrenceCalculator.firstOccurrenceIndex(
+                rule: plan.recurrenceRule,
+                onOrAfter: tomorrow,
+                calendar: calendar
+            ) else { return changed }
+            sourceIndexes = firstSourceIndex...max(firstSourceIndex, nextFutureIndex)
+        }
+
+        var existingIndexes = Set(existing.map(\.occurrenceIndex))
+        for sourceIndex in sourceIndexes {
+            let occurrenceIndex = plan.scheduleBaseIndex + sourceIndex - firstSourceIndex
+            guard !existingIndexes.contains(occurrenceIndex),
+                  let sourceOccurrence = RecurrenceCalculator.occurrence(
+                    rule: plan.recurrenceRule,
+                    index: sourceIndex,
+                    calendar: calendar
+                  ) else { continue }
+            let occurrence = RecurrenceOccurrence(
+                index: occurrenceIndex,
+                scheduledDate: sourceOccurrence.scheduledDate
+            )
+            modelContext.insert(Bill.makeOccurrence(
+                plan: plan,
+                occurrence: occurrence,
+                calendar: calendar,
+                now: timestamp
+            ))
+            existingIndexes.insert(occurrenceIndex)
+            changed = true
+        }
+        return changed
+    }
+
+    /// 合法的计划账期身份：occurrenceKey 必须等于 `<planID>:<occurrenceIndex>`。
+    /// 迁移与 v1 备份导入已统一赋予该身份（含导入到已存在计划的负 index 段），因此运行期只需校验。
+    private func hasLegalOccurrenceIdentity(_ bills: [Bill], plan: BillPlan) -> Bool {
+        bills.allSatisfy { $0.occurrenceKey == Bill.occurrenceKey(planID: plan.id, index: $0.occurrenceIndex) }
+    }
+}
+
+enum ScheduleIntegrityError: LocalizedError {
+    case illegalOccurrenceIdentity(planID: UUID)
+
+    var errorDescription: String? {
+        switch self {
+        case .illegalOccurrenceIdentity:
+            "账期身份异常，无法安全重排，请稍后重试或从备份恢复。"
+        }
     }
 }
 
@@ -105,12 +273,25 @@ enum NotificationLifecycle {
         scheduler: NotificationScheduler
     ) async {
         guard scenePhase == .active else { return }
-        try? BillPlanCoordinator(modelContext: modelContext).reconcile()
+        do {
+            try BillPlanCoordinator(modelContext: modelContext).reconcile()
+        } catch {
+            Logger.persistence.error(
+                "周期账期对账失败: \(String(describing: error), privacy: .public)"
+            )
+        }
         _ = await NotificationCoordinator(
             modelContext: modelContext,
             scheduler: scheduler
         ).reconcile()
     }
+}
+
+private extension Logger {
+    static let persistence = Logger(
+        subsystem: "com.yunxin.creditcardmanager",
+        category: "Persistence"
+    )
 }
 
 @MainActor
@@ -123,6 +304,36 @@ enum BillDeletion {
     ) async throws {
         let billID = bill.id
         modelContext.delete(bill)
+        do {
+            if let save {
+                try save()
+            } else {
+                try modelContext.save()
+            }
+        } catch {
+            modelContext.rollback()
+            throw error
+        }
+
+        await notificationScheduler.cancel(billIDs: [billID]).value
+        _ = await NotificationCoordinator(
+            modelContext: modelContext,
+            scheduler: notificationScheduler
+        ).reconcile()
+    }
+}
+
+@MainActor
+enum BillOccurrenceSkipping {
+    static func skip(
+        _ bill: Bill,
+        modelContext: ModelContext,
+        notificationScheduler: NotificationScheduler,
+        save: (() throws -> Void)? = nil
+    ) async throws {
+        let billID = bill.id
+        bill.isSkipped = true
+        bill.updatedAt = Date()
         do {
             if let save {
                 try save()

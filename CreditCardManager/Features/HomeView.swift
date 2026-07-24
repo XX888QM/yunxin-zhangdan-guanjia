@@ -22,41 +22,35 @@ struct HomeView: View {
     @State private var navigateBill: Bill?
     @State private var actionMessage: String?
 
-    /// 首页每个计划只显示「当期一张卡」：优先取未结清那期，否则取最新一期（刚还清、还没滚动到下一期）。
-    /// 无计划的一次性账单各自单独显示。历史期数只在详情页看，不在首页堆。
+    /// 每个未结清账期都是独立债务；同一计划多期未还时逐期展示。
     private var dashboardBills: [Bill] {
-        let active = bills.filter { !$0.isSkipped }
-        var result = active.filter { $0.plan == nil && isOpen($0) }
-        let grouped = Dictionary(grouping: active.filter { $0.plan != nil }) { $0.plan!.id }
-        for group in grouped.values {
-            if let open = group.filter(isOpen).min(by: { $0.dueDate < $1.dueDate }) {
-                result.append(open)
-            } else if let latest = group.max(by: { $0.dueDate < $1.dueDate }),
-                      latest.plan?.recurrenceUnit != RecurrenceUnit.none {
-                // 已结清的当期只在「周期账单」上短暂显示（次日会滚到下一期）；
-                // 一次性账单结清后没有下一期，直接从首页收起，避免长期堆积。
-                result.append(latest)
-            }
-        }
-        return result
+        bills.filter { !$0.isSkipped && isOpen($0) }
     }
 
-    /// 本期待还：本月到期账单的剩余应还（已还清则为 0）。
+    private var dashboardSummary: DashboardSummary {
+        BillRules.dashboardSummary(
+            snapshots: bills.map {
+                DashboardBillSnapshot(
+                    amount: $0.amount,
+                    paid: $0.paidAmount,
+                    dueDate: $0.dueDate,
+                    amountPending: $0.amountPending,
+                    skipped: $0.isSkipped
+                )
+            },
+            now: Date(),
+            calendar: .current
+        )
+    }
+
+    /// 本月待还：本月所有未跳过账期的剩余金额。
     private var currentOutstanding: Decimal {
-        dashboardBills.reduce(Decimal.zero) { total, bill in
-            guard !bill.amountPending,
-                  Calendar.current.isDate(bill.dueDate, equalTo: Date(), toGranularity: .month)
-            else { return total }
-            return total + BillRules.remaining(amount: bill.amount, paid: bill.paidAmount)
-        }
+        dashboardSummary.currentMonthOutstanding
     }
 
-    /// 全部待还：各计划每期应还金额之和（代表总的每期义务，不随本期还清而清零）。
+    /// 全部待还：所有未还账期的剩余金额。
     private var allOutstanding: Decimal {
-        dashboardBills.reduce(Decimal.zero) { total, bill in
-            guard !bill.amountPending else { return total }
-            return total + bill.amount
-        }
+        dashboardSummary.allOutstanding
     }
 
     private var nextBill: Bill? {
@@ -96,6 +90,8 @@ struct HomeView: View {
                     DashboardSummaryHeader(
                         allOutstanding: allOutstanding,
                         currentOutstanding: currentOutstanding,
+                        overdueOutstanding: dashboardSummary.overdueOutstanding,
+                        pendingAmountCount: dashboardSummary.pendingAmountCount,
                         nextBill: nextBill
                     )
                     if notificationStatus == .denied {
@@ -120,10 +116,14 @@ struct HomeView: View {
                         .listRowSeparator(.hidden)
                         .listRowBackground(Color.clear)
                         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                            Button(role: .destructive) {
-                                pendingDeleteBill = bill
-                            } label: {
-                                Label("删除", systemImage: "trash")
+                            // 计划账单目前没有可恢复的「跳过本期」，先只给一次性账单删除入口，
+                            // 等历史/恢复功能完成后再开放跳过。
+                            if bill.plan == nil {
+                                Button(role: .destructive) {
+                                    pendingDeleteBill = bill
+                                } label: {
+                                    Label("删除", systemImage: "trash")
+                                }
                             }
                             Button {
                                 editBill(bill)
@@ -175,17 +175,19 @@ struct HomeView: View {
                 BillAmountEditSheet(bill: bill, notificationScheduler: notificationScheduler)
             }
             .alert(
-                "删除账单",
+                "处理账单",
                 isPresented: Binding(
                     get: { pendingDeleteBill != nil },
                     set: { if !$0 { pendingDeleteBill = nil } }
                 ),
                 presenting: pendingDeleteBill
             ) { bill in
-                Button("删除", role: .destructive) { deleteBill(bill) }
+                Button("删除", role: .destructive) {
+                    deleteBill(bill)
+                }
                 Button("取消", role: .cancel) {}
             } message: { _ in
-                Text("将删除该账单及其全部记录，无法恢复")
+                Text("将删除这笔账单，无法恢复")
             }
             .alert(
                 "提示",
@@ -247,39 +249,16 @@ struct HomeView: View {
     }
 
     private func deleteBill(_ bill: Bill) {
-        guard let plan = bill.plan else {
-            Task {
-                do {
-                    try await BillDeletion.delete(
-                        bill,
-                        modelContext: modelContext,
-                        notificationScheduler: notificationScheduler
-                    )
-                } catch {
-                    actionMessage = "删除失败，请稍后重试。"
-                }
-            }
-            return
-        }
-        // 删除整个账单计划及其全部账单实例；硬约束：先存库成功，再取消通知
-        let billIDs = plan.bills.map(\.id)
-        plan.bills.forEach(modelContext.delete)
-        modelContext.delete(plan)
-        do {
-            try modelContext.save()
-        } catch {
-            modelContext.rollback()
-            actionMessage = "删除失败，请稍后重试。"
-            return
-        }
+        // 只有一次性账单（plan == nil）会走到这里；计划账单的「跳过本期」入口已暂时下线。
         Task {
-            await notificationScheduler.cancel(billIDs: billIDs).value
-            let reminderErrors = await NotificationCoordinator(
-                modelContext: modelContext,
-                scheduler: notificationScheduler
-            ).reconcile()
-            if !reminderErrors.isEmpty, actionMessage == nil {
-                actionMessage = "还款已记录，但提醒未生效，请稍后重试。"
+            do {
+                try await BillDeletion.delete(
+                    bill,
+                    modelContext: modelContext,
+                    notificationScheduler: notificationScheduler
+                )
+            } catch {
+                actionMessage = "删除失败，请稍后重试。"
             }
         }
     }
@@ -288,6 +267,7 @@ struct HomeView: View {
         bill.amountPending = false
         bill.paidAmount = bill.amount
         bill.isEdited = true
+        bill.updatedAt = Date()
         do {
             try modelContext.save()
         } catch {
@@ -356,6 +336,8 @@ struct HomeView: View {
 private struct DashboardSummaryHeader: View {
     let allOutstanding: Decimal
     let currentOutstanding: Decimal
+    let overdueOutstanding: Decimal
+    let pendingAmountCount: Int
     let nextBill: Bill?
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
@@ -365,6 +347,18 @@ private struct DashboardSummaryHeader: View {
                 VStack(alignment: .leading, spacing: 16) { amounts }
             } else {
                 HStack(alignment: .top, spacing: 16) { amounts }
+            }
+            HStack(spacing: 20) {
+                compactSummary(
+                    "已逾期",
+                    value: currency(overdueOutstanding),
+                    identifier: "dashboard.overdue"
+                )
+                compactSummary(
+                    "待补金额",
+                    value: "\(pendingAmountCount) 笔",
+                    identifier: "dashboard.pending"
+                )
             }
             if let nextBill {
                 Label(nextDueText(nextBill), systemImage: "calendar.badge.clock")
@@ -391,7 +385,7 @@ private struct DashboardSummaryHeader: View {
     @ViewBuilder
     private var amounts: some View {
         amountBlock("全部待还", allOutstanding, "dashboard.outstanding")
-        amountBlock("本期待还", currentOutstanding, "dashboard.current")
+        amountBlock("本月待还", currentOutstanding, "dashboard.current")
     }
 
     private func amountBlock(_ title: String, _ amount: Decimal, _ identifier: String) -> some View {
@@ -410,6 +404,20 @@ private struct DashboardSummaryHeader: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    private func compactSummary(_ title: String, value: String, identifier: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title)
+                .font(.caption)
+                .foregroundStyle(.white.opacity(0.72))
+            Text(value)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.white)
+                .accessibilityLabel("\(title)，\(value)")
+                .accessibilityIdentifier(identifier)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
     private func nextDueText(_ bill: Bill) -> String {
         let days = Calendar.current.dateComponents(
             [.day],
@@ -417,7 +425,7 @@ private struct DashboardSummaryHeader: View {
             to: Calendar.current.startOfDay(for: bill.dueDate)
         ).day ?? 0
         let countdown = days <= 0 ? "今天还款" : "还有 \(days) 天还款"
-        return "下一笔 · \(bill.displayName) \(countdown)"
+        return "最近到期 · \(bill.displayName) \(countdown)"
     }
 }
 

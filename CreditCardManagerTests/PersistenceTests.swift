@@ -74,9 +74,9 @@ final class PersistenceTests: XCTestCase {
         )
         let context = container.mainContext
 
-        // 自愈式对账下每个计划最多一条未还账单，currentDue 落在它身上（此处连续 history → 当前期=逾期那条）。
+        // 多账期对账会保留全部历史和逾期债务，并额外生成最近一个未来账期。
         // 契约：编辑计划（从「今天」生效重排）时——已还历史、已手动编辑、以及今天及以前的账单一律保留；
-        // 只有「未来多生成」的纯净未还实例才被清掉。
+        // 只有失效的纯净未来账期才被清掉。
         let planStart = Date(timeIntervalSince1970: 1_775_001_600)      // 2026-04-01 计划开始
         let today = Date(timeIntervalSince1970: 1_778_803_200)         // 2026-05-15（当前）
         let paidAprDue = Date(timeIntervalSince1970: 1_775_001_600)    // 2026-04-01 已还（历史）
@@ -91,21 +91,26 @@ final class PersistenceTests: XCTestCase {
         )
         context.insert(plan)
 
+        // 月计划从 2026-04-01 起：Apr=0、May=1、Jul=3、Aug=4；账单已有合法账期身份（迁移/导入赋予）。
         let paidApr = Bill(
             billingMonth: paidAprDue, amount: 6500, paidAmount: 6500,
-            dueDate: paidAprDue, plan: plan, card: nil
+            dueDate: paidAprDue, occurrenceIndex: 0, scheduledDueDate: paidAprDue,
+            occurrenceKey: Bill.occurrenceKey(planID: plan.id, index: 0), plan: plan, card: nil
         )
         let overdueBill = Bill(
             billingMonth: overdueDue, amount: 6500, dueDate: overdueDue,
-            plan: plan, card: nil
+            occurrenceIndex: 1, scheduledDueDate: overdueDue,
+            occurrenceKey: Bill.occurrenceKey(planID: plan.id, index: 1), plan: plan, card: nil
         )
         let editedBill = Bill(
             billingMonth: editedFutureDue, amount: 7000, dueDate: editedFutureDue,
-            isEdited: true, plan: plan, card: nil
+            isEdited: true, occurrenceIndex: 3, scheduledDueDate: editedFutureDue,
+            occurrenceKey: Bill.occurrenceKey(planID: plan.id, index: 3), plan: plan, card: nil
         )
         let strayBill = Bill(
             billingMonth: strayFutureDue, amount: 6500, dueDate: strayFutureDue,
-            plan: plan, card: nil
+            occurrenceIndex: 4, scheduledDueDate: strayFutureDue,
+            occurrenceKey: Bill.occurrenceKey(planID: plan.id, index: 4), plan: plan, card: nil
         )
         [paidApr, overdueBill, editedBill, strayBill].forEach(context.insert)
         try context.save()
@@ -199,6 +204,366 @@ final class PersistenceTests: XCTestCase {
         XCTAssertEqual(restored.displayName, "旧版日常卡")
         XCTAssertEqual(restored.category, .creditCard)
         XCTAssertEqual(restored.kind, .creditCard)
+    }
+
+    @MainActor
+    func testBackupRoundTripPreservesEditedPlanScheduleIdentity() throws {
+        let source = try ModelContainer(
+            for: CreditCard.self, Bill.self, BillPlan.self,
+            configurations: ModelConfiguration(isStoredInMemoryOnly: true)
+        )
+        let sourceContext = source.mainContext
+        let start = Date(timeIntervalSince1970: 1_767_139_200)
+        let effective = Date(timeIntervalSince1970: 1_774_051_200)
+        let scheduled = Date(timeIntervalSince1970: 1_776_729_600)
+        let plan = BillPlan(
+            title: "编辑后的房租",
+            kind: .life,
+            category: .rent,
+            amountMode: .fixed,
+            fixedAmount: 6_500,
+            startDate: start,
+            recurrenceUnit: .month,
+            recurrenceInterval: 1,
+            scheduleEffectiveDate: effective,
+            scheduleBaseIndex: 4
+        )
+        let bill = Bill(
+            billingMonth: scheduled,
+            amount: 6_500,
+            dueDate: scheduled,
+            occurrenceIndex: 4,
+            scheduledDueDate: scheduled,
+            occurrenceKey: Bill.occurrenceKey(planID: plan.id, index: 4),
+            plan: plan,
+            card: nil
+        )
+        sourceContext.insert(plan)
+        sourceContext.insert(bill)
+        try sourceContext.save()
+
+        let data = try BillBackupService.exportData(modelContext: sourceContext, now: Date())
+        let document = try BillBackupService.decode(data)
+        let target = try ModelContainer(
+            for: CreditCard.self, Bill.self, BillPlan.self,
+            configurations: ModelConfiguration(isStoredInMemoryOnly: true)
+        )
+        XCTAssertEqual(
+            try BillBackupService.restore(document, modelContext: target.mainContext),
+            2
+        )
+
+        let restoredPlan = try XCTUnwrap(
+            try target.mainContext.fetch(FetchDescriptor<BillPlan>()).first
+        )
+        let restoredBill = try XCTUnwrap(
+            try target.mainContext.fetch(FetchDescriptor<Bill>()).first
+        )
+        XCTAssertEqual(restoredPlan.scheduleEffectiveDate, effective)
+        XCTAssertEqual(restoredPlan.scheduleBaseIndex, 4)
+        XCTAssertEqual(restoredBill.occurrenceIndex, 4)
+        XCTAssertEqual(
+            restoredBill.occurrenceKey,
+            Bill.occurrenceKey(planID: restoredPlan.id, index: 4)
+        )
+    }
+
+    /// 单次 save 边界：编辑计划时若最终 save 失败，计划字段与账期改动必须整体回滚，磁盘也不留半成品。
+    @MainActor
+    func testPlanEditSaveFailureRollsBackPlanFieldsAndOccurrences() throws {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(secondsFromGMT: 0)!
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let storeURL = directory.appendingPathComponent("CreditCardManager.store")
+
+        let originalStart = cal.date(from: DateComponents(year: 2026, month: 1, day: 10))!
+        let today = cal.date(from: DateComponents(year: 2026, month: 3, day: 20))!
+
+        do {
+            let container = try ModelContainer(
+                for: Schema(versionedSchema: AppSchemaV2.self),
+                configurations: [ModelConfiguration(url: storeURL)]
+            )
+            let context = container.mainContext
+            let plan = BillPlan(
+                title: "房租", kind: .life, category: .rent, amountMode: .fixed,
+                fixedAmount: 6500, startDate: originalStart, recurrenceUnit: .month,
+                recurrenceInterval: 1
+            )
+            context.insert(plan)
+            try context.save()
+            try BillPlanCoordinator(modelContext: context, calendar: cal, now: { today }).reconcile()
+        }
+
+        let container = try ModelContainer(
+            for: Schema(versionedSchema: AppSchemaV2.self),
+            configurations: [ModelConfiguration(url: storeURL)]
+        )
+        let context = container.mainContext
+        let plan = try XCTUnwrap(try context.fetch(FetchDescriptor<BillPlan>()).first)
+        let beforeIDs = Set(try context.fetch(FetchDescriptor<Bill>()).map(\.id))
+        XCTAssertTrue(try context.fetch(FetchDescriptor<Bill>()).contains {
+            cal.startOfDay(for: $0.scheduledDueDate) > cal.startOfDay(for: today)
+        }, "编辑前应存在纯净未来账期")
+
+        let editedStart = cal.date(from: DateComponents(year: 2026, month: 1, day: 15))!
+        let coordinator = BillPlanCoordinator(modelContext: context, calendar: cal, now: { today })
+        XCTAssertThrowsError(try coordinator.replaceFutureInstances(
+            for: plan,
+            from: today,
+            applyFields: { p in
+                p.title = "改成别的名字"
+                p.startDate = editedStart
+            },
+            save: { throw PersistenceTestError.saveFailed }
+        ))
+
+        XCTAssertEqual(plan.title, "房租", "计划名回滚")
+        XCTAssertEqual(plan.startDate, originalStart, "计划开始日回滚")
+        XCTAssertEqual(
+            Set(try context.fetch(FetchDescriptor<Bill>()).map(\.id)),
+            beforeIDs,
+            "回滚后账期集合与编辑前一致：未来账期没被删、也没有新增残留"
+        )
+
+        let reopened = try ModelContainer(
+            for: Schema(versionedSchema: AppSchemaV2.self),
+            configurations: [ModelConfiguration(url: storeURL)]
+        )
+        let rc = reopened.mainContext
+        let reopenedPlan = try XCTUnwrap(try rc.fetch(FetchDescriptor<BillPlan>()).first)
+        XCTAssertEqual(reopenedPlan.title, "房租")
+        XCTAssertEqual(reopenedPlan.startDate, originalStart)
+        XCTAssertEqual(Set(try rc.fetch(FetchDescriptor<Bill>()).map(\.id)), beforeIDs)
+    }
+
+    // MARK: - v1 备份导入 legacy segment 规范化
+
+    /// v1 JSON 计划当前规则已改（每 2 个月），含两笔旧 closest 会撞到同一 index 的历史账单；
+    /// 导入后历史日期不变、当前规则账期全部生成、occurrenceKey 全局唯一，磁盘重开仍正确。
+    @MainActor
+    func testV1BackupWithEditedRuleRestoresLegacySegmentAndReconciles() throws {
+        let cal = gregorianUTC()
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let storeURL = directory.appendingPathComponent("CreditCardManager.store")
+
+        let planID = UUID()
+        let billAID = UUID()   // 2026-01-05
+        let billBID = UUID()   // 2026-02-05（旧 closest 会和 A 撞同一 index）
+        let currentStart = ymd(cal, 2026, 1, 15)   // 已改过：每 2 个月 → 1/15, 3/15, 5/15, 7/15, 9/15…
+        let billADue = ymd(cal, 2026, 1, 5)
+        let billBDue = ymd(cal, 2026, 2, 5)
+
+        let document = v1PlanDocument(
+            planID: planID, startDate: currentStart, interval: 2,
+            bills: [
+                v1BillRecord(id: billAID, dueDate: billADue, amount: 1_000, paid: 200, title: "一月房租"),
+                v1BillRecord(id: billBID, dueDate: billBDue, amount: 1_000, paid: 0, title: "二月房租")
+            ]
+        )
+
+        let container = try ModelContainer(
+            for: Schema(versionedSchema: AppSchemaV2.self),
+            configurations: [ModelConfiguration(url: storeURL)]
+        )
+        let context = container.mainContext
+        let added = try BillBackupService.restore(document, modelContext: context)
+        XCTAssertEqual(added, 3)
+
+        let bills = try context.fetch(FetchDescriptor<Bill>())
+        let a = try XCTUnwrap(bills.first { $0.id == billAID })
+        let b = try XCTUnwrap(bills.first { $0.id == billBID })
+        XCTAssertEqual(a.dueDate, billADue)
+        XCTAssertEqual(a.scheduledDueDate, billADue, "历史真实日期不得被改写")
+        XCTAssertEqual(a.paidAmount, 200)
+        XCTAssertEqual(b.dueDate, billBDue)
+        XCTAssertNotEqual(a.occurrenceIndex, b.occurrenceIndex, "两条历史账单不得落到同一 index")
+        XCTAssertEqual(Set([a.occurrenceIndex, b.occurrenceIndex]), [0, 1])
+        let plan = try XCTUnwrap(try context.fetch(FetchDescriptor<BillPlan>()).first { $0.id == planID })
+        XCTAssertEqual(plan.scheduleBaseIndex, 2)
+
+        try BillPlanCoordinator(modelContext: context, calendar: cal, now: { self.ymd(cal, 2026, 7, 23) }).reconcile()
+
+        let afterReconcile = try context.fetch(FetchDescriptor<Bill>())
+        let scheduled = Set(afterReconcile.map(\.scheduledDueDate))
+        for expected in [ymd(cal, 2026, 3, 15), ymd(cal, 2026, 5, 15), ymd(cal, 2026, 7, 15), ymd(cal, 2026, 9, 15)] {
+            XCTAssertTrue(scheduled.contains(expected), "缺少当前规则账期 \(expected)")
+        }
+        XCTAssertEqual(afterReconcile.first { $0.id == billAID }?.dueDate, billADue)
+        XCTAssertEqual(afterReconcile.first { $0.id == billBID }?.dueDate, billBDue)
+        XCTAssertEqual(Set(afterReconcile.map(\.occurrenceKey)).count, afterReconcile.count, "occurrenceKey 全局唯一")
+
+        let reopened = try ModelContainer(
+            for: Schema(versionedSchema: AppSchemaV2.self),
+            configurations: [ModelConfiguration(url: storeURL)]
+        )
+        let reopenedBills = try reopened.mainContext.fetch(FetchDescriptor<Bill>())
+        XCTAssertEqual(reopenedBills.count, afterReconcile.count)
+        XCTAssertEqual(Set(reopenedBills.map(\.occurrenceKey)).count, reopenedBills.count)
+        XCTAssertEqual(reopenedBills.first { $0.id == billAID }?.dueDate, billADue)
+    }
+
+    @MainActor
+    func testV1BackupRestoreIsIdempotent() throws {
+        let cal = gregorianUTC()
+        let container = try ModelContainer(
+            for: CreditCard.self, Bill.self, BillPlan.self,
+            configurations: ModelConfiguration(isStoredInMemoryOnly: true)
+        )
+        let context = container.mainContext
+        let planID = UUID()
+        let document = v1PlanDocument(
+            planID: planID, startDate: ymd(cal, 2026, 1, 15), interval: 2,
+            bills: [
+                v1BillRecord(id: UUID(), dueDate: ymd(cal, 2026, 1, 5), amount: 1_000, paid: 0, title: "一月"),
+                v1BillRecord(id: UUID(), dueDate: ymd(cal, 2026, 2, 5), amount: 1_000, paid: 0, title: "二月")
+            ]
+        )
+        let coordinator = BillPlanCoordinator(modelContext: context, calendar: cal, now: { self.ymd(cal, 2026, 7, 23) })
+
+        let firstAdded = try BillBackupService.restore(document, modelContext: context)
+        try coordinator.reconcile()
+        let countAfterFirst = try context.fetchCount(FetchDescriptor<Bill>())
+        let keysAfterFirst = Set(try context.fetch(FetchDescriptor<Bill>()).map(\.occurrenceKey))
+
+        let secondAdded = try BillBackupService.restore(document, modelContext: context)
+        try coordinator.reconcile()
+        let countAfterSecond = try context.fetchCount(FetchDescriptor<Bill>())
+
+        XCTAssertGreaterThan(firstAdded, 0)
+        XCTAssertEqual(secondAdded, 0, "重复导入不应新增")
+        XCTAssertEqual(countAfterSecond, countAfterFirst, "重复导入+reconcile 幂等")
+        XCTAssertEqual(Set(try context.fetch(FetchDescriptor<Bill>()).map(\.occurrenceKey)).count, countAfterSecond)
+        XCTAssertEqual(keysAfterFirst.count, countAfterFirst)
+    }
+
+    /// v1 记录导入到已存在 V2 计划：用不阻塞的负 index 身份，不改现有 segment，后续账期照常生成。
+    @MainActor
+    func testV1BackupIntoExistingV2PlanDoesNotBlockCurrentSegment() throws {
+        let cal = gregorianUTC()
+        let container = try ModelContainer(
+            for: CreditCard.self, Bill.self, BillPlan.self,
+            configurations: ModelConfiguration(isStoredInMemoryOnly: true)
+        )
+        let context = container.mainContext
+        let planID = UUID()
+        let startDate = ymd(cal, 2026, 3, 1)
+        let plan = BillPlan(
+            id: planID, title: "房租", kind: .life, category: .rent, amountMode: .fixed,
+            fixedAmount: 1_000, startDate: startDate, recurrenceUnit: .month, recurrenceInterval: 1
+        )
+        context.insert(plan)
+        try context.save()
+        let coordinator = BillPlanCoordinator(modelContext: context, calendar: cal, now: { self.ymd(cal, 2026, 6, 20) })
+        try coordinator.reconcile()
+        let baseIndexBefore = plan.scheduleBaseIndex
+        let effectiveBefore = plan.scheduleEffectiveDate
+        let futureBefore = Set(try context.fetch(FetchDescriptor<Bill>())
+            .filter { $0.plan?.id == planID }.map(\.scheduledDueDate))
+        XCTAssertTrue(futureBefore.contains(ymd(cal, 2026, 6, 1)))
+
+        // 同一 plan id 的 v1 备份，带一笔更早的历史账单（无身份）。
+        let legacyBillID = UUID()
+        let legacyDue = ymd(cal, 2026, 1, 15)
+        let document = v1PlanDocument(
+            planID: planID, startDate: startDate, interval: 1,
+            bills: [v1BillRecord(id: legacyBillID, dueDate: legacyDue, amount: 1_000, paid: 500, title: "一月")]
+        )
+        let added = try BillBackupService.restore(document, modelContext: context)
+        XCTAssertEqual(added, 1, "计划已存在，只导入 1 笔历史账单")
+
+        let imported = try XCTUnwrap(try context.fetch(FetchDescriptor<Bill>()).first { $0.id == legacyBillID })
+        XCTAssertEqual(imported.dueDate, legacyDue)
+        XCTAssertEqual(imported.scheduledDueDate, legacyDue)
+        XCTAssertLessThan(imported.occurrenceIndex, 0, "导入到已存在计划应用不阻塞的负 index")
+        XCTAssertEqual(imported.occurrenceKey, Bill.occurrenceKey(planID: planID, index: imported.occurrenceIndex))
+        XCTAssertEqual(plan.scheduleBaseIndex, baseIndexBefore, "不得改动已存在计划的 schedule segment")
+        XCTAssertEqual(plan.scheduleEffectiveDate, effectiveBefore)
+
+        // 再 reconcile：当前 segment 不被负 index 阻塞，未来账期继续生成。
+        try BillPlanCoordinator(modelContext: context, calendar: cal, now: { self.ymd(cal, 2026, 8, 20) }).reconcile()
+        let scheduledAfter = Set(try context.fetch(FetchDescriptor<Bill>())
+            .filter { $0.plan?.id == planID }.map(\.scheduledDueDate))
+        XCTAssertTrue(scheduledAfter.contains(ymd(cal, 2026, 8, 1)), "当前规则新账期未被阻塞")
+        let all = try context.fetch(FetchDescriptor<Bill>())
+        XCTAssertEqual(Set(all.map(\.occurrenceKey)).count, all.count, "occurrenceKey 全局唯一")
+    }
+
+    /// reconcile 自身 save 失败：整体 rollback，已有账单身份零改动、无新账期残留、磁盘不落脏。
+    @MainActor
+    func testReconcileSaveFailureLeavesNoDirtyLegacyIdentityChanges() throws {
+        let cal = gregorianUTC()
+        let container = try ModelContainer(
+            for: CreditCard.self, Bill.self, BillPlan.self,
+            configurations: ModelConfiguration(isStoredInMemoryOnly: true)
+        )
+        let context = container.mainContext
+        let planID = UUID()
+        let plan = BillPlan(
+            id: planID, title: "房租", kind: .life, category: .rent, amountMode: .fixed,
+            fixedAmount: 1_000, startDate: ymd(cal, 2026, 1, 10), recurrenceUnit: .month, recurrenceInterval: 1
+        )
+        context.insert(plan)
+        let existing = Bill(
+            billingMonth: ymd(cal, 2026, 1, 10), amount: 1_000, dueDate: ymd(cal, 2026, 1, 10),
+            occurrenceIndex: 0, scheduledDueDate: ymd(cal, 2026, 1, 10),
+            occurrenceKey: Bill.occurrenceKey(planID: planID, index: 0), plan: plan, card: nil
+        )
+        context.insert(existing)
+        try context.save()
+
+        let idBefore = existing.occurrenceIndex
+        let keyBefore = existing.occurrenceKey
+        let scheduledBefore = existing.scheduledDueDate
+        let updatedBefore = existing.updatedAt
+
+        let coordinator = BillPlanCoordinator(modelContext: context, calendar: cal, now: { self.ymd(cal, 2026, 5, 20) })
+        XCTAssertThrowsError(try coordinator.reconcile(save: { throw PersistenceTestError.saveFailed }))
+
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<Bill>()), 1, "生成的新账期应随 rollback 清除")
+        XCTAssertEqual(existing.occurrenceIndex, idBefore)
+        XCTAssertEqual(existing.occurrenceKey, keyBefore)
+        XCTAssertEqual(existing.scheduledDueDate, scheduledBefore)
+        XCTAssertEqual(existing.updatedAt, updatedBefore, "reconcile 不得改写已有账单身份/时间戳")
+    }
+
+    private func gregorianUTC() -> Calendar {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(secondsFromGMT: 0)!
+        return cal
+    }
+
+    private func ymd(_ cal: Calendar, _ year: Int, _ month: Int, _ day: Int) -> Date {
+        cal.date(from: DateComponents(year: year, month: month, day: day))!
+    }
+
+    private func v1BillRecord(id: UUID, dueDate: Date, amount: Decimal, paid: Decimal, title: String) -> BillBackupRecord {
+        BillBackupRecord(
+            id: id, billingMonth: dueDate, amount: amount, paidAmount: paid,
+            dueDate: dueDate, note: nil, title: title, categoryRaw: BillCategory.rent.rawValue,
+            amountPending: false, isEdited: false, isSkipped: false,
+            occurrenceIndex: nil, scheduledDueDate: nil, occurrenceKey: nil,
+            createdAt: nil, updatedAt: nil
+        )
+    }
+
+    private func v1PlanDocument(planID: UUID, startDate: Date, interval: Int, bills: [BillBackupRecord]) -> BillBackupDocumentModel {
+        let plan = PlanBackupRecord(
+            id: planID, title: "房租", kindRaw: BillKind.life.rawValue,
+            categoryRaw: BillCategory.rent.rawValue, amountModeRaw: AmountMode.fixed.rawValue,
+            fixedAmount: 1_000, startDate: startDate,
+            recurrenceUnitRaw: RecurrenceUnit.month.rawValue, recurrenceInterval: interval,
+            reminderOffsetsRaw: "3,0", reminderHour: 9, reminderMinute: 0,
+            isActive: true, note: nil, bankCardNumber: nil, payeeName: nil,
+            scheduleEffectiveDate: nil, scheduleBaseIndex: nil, bills: bills
+        )
+        return BillBackupDocumentModel(version: 1, exportedAt: startDate, plans: [plan], looseBills: [])
     }
 
     func testBillDraftRejectsNegativeAmount() {
@@ -688,6 +1053,73 @@ final class PersistenceTests: XCTestCase {
         XCTAssertEqual(try context.fetchCount(FetchDescriptor<Bill>()), 1)
         XCTAssertTrue(center.events.isEmpty)
         XCTAssertTrue(center.removedDeliveredIDs.isEmpty)
+    }
+
+    @MainActor
+    func testSkippingPlannedOccurrenceKeepsPlanAndOtherOccurrenceNotifications() async throws {
+        let container = try ModelContainer(
+            for: CreditCard.self,
+            Bill.self,
+            BillPlan.self,
+            configurations: ModelConfiguration(isStoredInMemoryOnly: true)
+        )
+        let context = container.mainContext
+        let plan = BillPlan(
+            title: "房租",
+            kind: .life,
+            category: .rent,
+            amountMode: .fixed,
+            fixedAmount: 6_500,
+            startDate: Date(),
+            recurrenceUnit: .month,
+            recurrenceInterval: 1
+        )
+        let skippedBill = Bill(
+            billingMonth: Date(),
+            amount: 6_500,
+            dueDate: Calendar.current.date(byAdding: .day, value: 20, to: Date())!,
+            occurrenceIndex: 0,
+            occurrenceKey: Bill.occurrenceKey(planID: plan.id, index: 0),
+            plan: plan,
+            card: nil
+        )
+        let remainingBill = Bill(
+            billingMonth: Date(),
+            amount: 6_500,
+            dueDate: Calendar.current.date(byAdding: .day, value: 50, to: Date())!,
+            occurrenceIndex: 1,
+            occurrenceKey: Bill.occurrenceKey(planID: plan.id, index: 1),
+            plan: plan,
+            card: nil
+        )
+        context.insert(plan)
+        context.insert(skippedBill)
+        context.insert(remainingBill)
+        try context.save()
+        let center = OrderedNotificationCenterClient(pendingBillIDs: [
+            skippedBill.id,
+            remainingBill.id
+        ])
+        let scheduler = NotificationScheduler(center: center)
+
+        try await BillOccurrenceSkipping.skip(
+            skippedBill,
+            modelContext: context,
+            notificationScheduler: scheduler
+        )
+
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<BillPlan>()), 1)
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<Bill>()), 2)
+        XCTAssertTrue(skippedBill.isSkipped)
+        XCTAssertTrue(center.pending.allSatisfy {
+            $0.identifier.contains(remainingBill.id.uuidString)
+        })
+        XCTAssertTrue(center.removedDeliveredIDs.contains {
+            $0.contains(skippedBill.id.uuidString)
+        })
+        XCTAssertFalse(center.removedDeliveredIDs.contains {
+            $0.contains(remainingBill.id.uuidString)
+        })
     }
 }
 

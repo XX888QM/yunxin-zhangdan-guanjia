@@ -5,7 +5,7 @@
 | 项目 | 当前值 |
 | --- | --- |
 | macOS 开发工具 | Xcode 26.6（17F113） |
-| 工程生成器 | XcodeGen 2.44.1 |
+| 工程生成器 | XcodeGen 2.44.1+（当前验证 2.45.4） |
 | Swift | Swift 6 模式；当前工具链 6.3.3 |
 | 最低系统 | iOS 17.0 |
 | UI / 数据 | SwiftUI / SwiftData |
@@ -14,12 +14,12 @@
 | 版本 | `1.0.1 (2)` |
 | 设备方向 | iPhone 竖屏 |
 
-除 Apple 系统框架外，项目没有第三方运行时或测试依赖。`project.yml` 是工程配置的事实来源，生成的 `CreditCardManager.xcodeproj` 一并纳入 Git，方便直接打开。
+除 Apple 系统框架外，项目没有第三方运行时或测试依赖。`project.yml` 是工程配置的事实来源，显式固定 Xcode 版本、工程格式和中文产品名，避免不同 XcodeGen 默认值产生无关工程差异；生成的 `CreditCardManager.xcodeproj` 一并纳入 Git，方便直接打开。
 
 ## 2. 首次准备
 
 1. 安装并启动 Xcode 26.6，确认已安装可用的 iOS Simulator Runtime。
-2. 安装 XcodeGen 2.44.1：
+2. 安装 XcodeGen（最低 2.44.1，当前验证 2.45.4）：
 
    ```bash
    brew install xcodegen
@@ -167,7 +167,10 @@ project.yml                XcodeGen 工程定义
 ## 8. 数据、通知和权限约定
 
 - 金额统一使用 `Decimal`，首版仅按人民币汇总。
-- SwiftData 只保存用户手动录入的数据；状态由金额和日期实时计算。
+- SwiftData 当前使用 `AppSchemaV2`，通过 `AppSchemaMigrationPlan` 从 V1 经可空唯一键过渡 Schema 迁移；禁止删除旧 Store、失败后新建空库或要求用户重录。
+- `Bill` 表示独立账期实例。计划账期唯一键为 `<plan UUID>:<occurrenceIndex>`；无计划旧账单为 `legacy:<bill UUID>`。`scheduledDueDate` 是规则原始日期，`dueDate` 是用户可编辑的实际日期。
+- 周期对账会补齐规则生效日起至今天的全部账期，并保留最近一个未来账期。计划编辑只替换纯净未来账期，不改历史、逾期、已还款、已编辑或跳过账期。
+- 账单状态由金额和日期实时计算；首页所有待还金额统一使用 `BillRules.remaining(amount:paid:)`。
 - 到期提醒标识遵循 `ccm.bill.<UUID>.day.<offset>`；逾期提醒使用 7 个固定槽位滚动补排未来 7 天。待发通知最多 60 条，先保留各账单的到期前提醒，再按时间填入逾期提醒。
 - 通知权限只请求提醒和声音，不请求角标。
 - 通知拒绝不影响记账；用户可在设置页跳转系统设置。
@@ -178,7 +181,7 @@ project.yml                XcodeGen 工程定义
 
 ### 工程生成后出现非预期 diff
 
-确认使用 XcodeGen 2.44.1。生成后只应由 `project.yml` 决定工程设置。测试 target 必须保留 `GENERATE_INFOPLIST_FILE: YES`，单元测试必须保留中文产品路径对应的显式 `TEST_HOST`，主 target 必须保留英文 `PRODUCT_MODULE_NAME`。
+确认使用 XcodeGen 2.44.1 或更高（当前验证 2.45.4）。生成后只应由 `project.yml` 决定工程设置。测试 target 必须保留 `GENERATE_INFOPLIST_FILE: YES`，单元测试必须保留中文产品路径对应的显式 `TEST_HOST`，主 target 必须保留英文 `PRODUCT_MODULE_NAME`。
 
 ### 找不到模拟器目标
 

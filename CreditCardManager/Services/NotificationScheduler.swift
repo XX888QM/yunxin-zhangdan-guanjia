@@ -237,9 +237,11 @@ final class NotificationScheduler {
         let existingIDs = await center.pendingRequests()
             .map(\.identifier)
             .filter { $0.hasPrefix(Self.identifierPrefix) }
+        let selectedIDs = Set(selectedPlans.map(\.identifier))
+        let staleIDs = existingIDs.filter { !selectedIDs.contains($0) }
 
         center.removePending(ids: existingIDs)
-        center.removeDelivered(ids: Array(Set(existingIDs + selectedPlans.map(\.identifier))))
+        center.removeDelivered(ids: staleIDs)
 
         var errors: [Error] = []
         for plan in selectedPlans {

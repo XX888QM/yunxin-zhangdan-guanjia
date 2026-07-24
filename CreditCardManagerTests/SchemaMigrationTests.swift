@@ -1,0 +1,335 @@
+import SwiftData
+import XCTest
+@testable import CreditCardManager
+
+final class SchemaMigrationTests: XCTestCase {
+    @MainActor
+    func testDiskStoreMigratesV1ToV2WithoutLosingDataOrRelationships() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let storeURL = directory.appendingPathComponent("CreditCardManager.store")
+        let cardID = UUID()
+        let planID = UUID()
+        let plannedBillID = UUID()
+        let looseBillID = UUID()
+        let startDate = date(2026, 1, 10)
+        let dueDate = date(2026, 2, 12)
+
+        do {
+            let container = try ModelContainer(
+                for: Schema(AppSchemaV1.models),
+                configurations: [ModelConfiguration(url: storeURL)]
+            )
+            let context = container.mainContext
+            let card = AppSchemaV1.CreditCard(
+                id: cardID,
+                bankName: "云鑫银行",
+                nickname: "迁移卡",
+                lastFour: "8888",
+                creditLimit: 50_000,
+                statementDay: 5,
+                dueDay: 20,
+                colorName: "purple"
+            )
+            let plan = AppSchemaV1.BillPlan(
+                id: planID,
+                title: "房租",
+                kind: .life,
+                category: .rent,
+                amountMode: .fixed,
+                fixedAmount: 6_500,
+                startDate: startDate,
+                recurrenceUnit: .month,
+                recurrenceInterval: 1,
+                reminderOffsets: [3, 0],
+                reminderHour: 8,
+                reminderMinute: 30,
+                isActive: true,
+                note: "迁移计划备注",
+                bankCardNumber: "8888",
+                payeeName: "房东",
+                card: card
+            )
+            let planned = AppSchemaV1.Bill(
+                id: plannedBillID,
+                billingMonth: date(2026, 2, 1),
+                amount: 6_500,
+                paidAmount: 1_200,
+                dueDate: dueDate,
+                note: "账期备注",
+                title: "二月房租",
+                category: .rent,
+                amountPending: false,
+                isEdited: true,
+                isSkipped: true,
+                plan: plan,
+                card: card
+            )
+            let loose = AppSchemaV1.Bill(
+                id: looseBillID,
+                billingMonth: date(2026, 3, 1),
+                amount: 888,
+                paidAmount: 88,
+                dueDate: date(2026, 3, 20),
+                note: "一次性账单",
+                title: "旧账单",
+                category: .creditCard,
+                plan: nil,
+                card: card
+            )
+            context.insert(card)
+            context.insert(plan)
+            context.insert(planned)
+            context.insert(loose)
+            try context.save()
+        }
+
+        let migrated = try ModelContainer(
+            for: Schema(versionedSchema: AppSchemaV2.self),
+            migrationPlan: AppSchemaMigrationPlan.self,
+            configurations: [ModelConfiguration(url: storeURL)]
+        )
+        XCTAssertEqual(migrated.schema.version, AppSchemaV2.versionIdentifier)
+        let context = migrated.mainContext
+        let cards = try context.fetch(FetchDescriptor<CreditCard>())
+        let plans = try context.fetch(FetchDescriptor<BillPlan>())
+        let bills = try context.fetch(FetchDescriptor<Bill>())
+        let card = try XCTUnwrap(cards.first { $0.id == cardID })
+        let plan = try XCTUnwrap(plans.first { $0.id == planID })
+        let planned = try XCTUnwrap(bills.first { $0.id == plannedBillID })
+        let loose = try XCTUnwrap(bills.first { $0.id == looseBillID })
+
+        XCTAssertEqual(cards.count, 1)
+        XCTAssertEqual(plans.count, 1)
+        XCTAssertEqual(bills.count, 2)
+        XCTAssertEqual(card.bankName, "云鑫银行")
+        XCTAssertEqual(card.nickname, "迁移卡")
+        XCTAssertEqual(card.lastFour, "8888")
+        XCTAssertEqual(card.creditLimit, 50_000)
+        XCTAssertEqual(card.statementDay, 5)
+        XCTAssertEqual(card.dueDay, 20)
+        XCTAssertEqual(card.colorName, "purple")
+        XCTAssertEqual(Set(card.bills.map(\.id)), [plannedBillID, looseBillID])
+        XCTAssertEqual(plan.title, "房租")
+        XCTAssertEqual(plan.kind, .life)
+        XCTAssertEqual(plan.fixedAmount, 6_500)
+        XCTAssertEqual(plan.amountMode, .fixed)
+        XCTAssertEqual(plan.startDate, startDate)
+        XCTAssertEqual(plan.recurrenceUnit, .month)
+        XCTAssertEqual(plan.recurrenceInterval, 1)
+        XCTAssertEqual(plan.reminderOffsets, [3, 0])
+        XCTAssertEqual(plan.reminderHour, 8)
+        XCTAssertEqual(plan.reminderMinute, 30)
+        XCTAssertTrue(plan.isActive)
+        XCTAssertEqual(plan.note, "迁移计划备注")
+        XCTAssertEqual(plan.category, .rent)
+        XCTAssertEqual(plan.bankCardNumber, "8888")
+        XCTAssertEqual(plan.payeeName, "房东")
+        XCTAssertEqual(plan.card?.id, cardID)
+        XCTAssertEqual(plan.bills.map(\.id), [plannedBillID])
+        // 历史账单被当作 legacy segment：新规则从最后一条历史账单次日、独立 baseIndex 继续。
+        XCTAssertEqual(plan.scheduleEffectiveDate, date(2026, 2, 13))
+        XCTAssertEqual(plan.scheduleBaseIndex, 1)
+        XCTAssertEqual(planned.billingMonth, date(2026, 2, 1))
+        XCTAssertEqual(planned.amount, 6_500)
+        XCTAssertEqual(planned.paidAmount, 1_200)
+        XCTAssertEqual(planned.dueDate, dueDate)
+        XCTAssertEqual(planned.note, "账期备注")
+        XCTAssertEqual(planned.title, "二月房租")
+        XCTAssertEqual(planned.category, .rent)
+        XCTAssertFalse(planned.amountPending)
+        XCTAssertTrue(planned.isEdited)
+        XCTAssertTrue(planned.isSkipped)
+        XCTAssertEqual(planned.plan?.id, planID)
+        XCTAssertEqual(planned.card?.id, cardID)
+        XCTAssertEqual(planned.occurrenceIndex, 0)
+        XCTAssertEqual(planned.scheduledDueDate, dueDate, "legacy 账单必须保留真实到期日，不得改写为当前规则日期")
+        XCTAssertEqual(planned.occurrenceKey, "\(planID.uuidString):\(planned.occurrenceIndex)")
+        XCTAssertEqual(loose.amount, 888)
+        XCTAssertEqual(loose.paidAmount, 88)
+        XCTAssertEqual(loose.billingMonth, date(2026, 3, 1))
+        XCTAssertEqual(loose.dueDate, date(2026, 3, 20))
+        XCTAssertEqual(loose.note, "一次性账单")
+        XCTAssertEqual(loose.title, "旧账单")
+        XCTAssertEqual(loose.category, .creditCard)
+        XCTAssertFalse(loose.isSkipped)
+        XCTAssertFalse(loose.isEdited)
+        XCTAssertNil(loose.plan)
+        XCTAssertEqual(loose.card?.id, cardID)
+        XCTAssertEqual(loose.occurrenceIndex, -1)
+        XCTAssertEqual(loose.occurrenceKey, Bill.legacyOccurrenceKey(id: looseBillID))
+        XCTAssertEqual(Set(bills.map(\.occurrenceKey)).count, 2)
+    }
+
+    func testCurrentSchemaVersionIsTwoZeroZero() {
+        XCTAssertEqual(AppSchemaV2.versionIdentifier, Schema.Version(2, 0, 0))
+        XCTAssertEqual(Schema(versionedSchema: AppSchemaV2.self).version, Schema.Version(2, 0, 0))
+    }
+
+    @MainActor
+    func testFreshStoreOpensAtSchemaVersionTwoZeroZero() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let storeURL = directory.appendingPathComponent("CreditCardManager.store")
+        let container = try ModelContainer(
+            for: Schema(versionedSchema: AppSchemaV2.self),
+            migrationPlan: AppSchemaMigrationPlan.self,
+            configurations: [ModelConfiguration(url: storeURL)]
+        )
+        XCTAssertEqual(container.schema.version, Schema.Version(2, 0, 0))
+        XCTAssertEqual(try container.mainContext.fetchCount(FetchDescriptor<Bill>()), 0)
+    }
+
+    /// V1 用户改过计划日期/周期，历史账单不匹配当前规则，且旧 closest 算法会把两条历史账单
+    /// 映射到同一 index。迁移必须把它们当作不可变 legacy segment：保留真实日期与关系、拿到唯一
+    /// 稳定的 index/key，且不阻塞迁移后 reconcile 生成当前规则应有的账期。
+    @MainActor
+    func testV1EditedRuleMigratesLegacyBillsThenReconcilesCurrentRule() throws {
+        var reconcileCalendar = Calendar(identifier: .gregorian)
+        reconcileCalendar.timeZone = TimeZone(secondsFromGMT: 0)!
+
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let storeURL = directory.appendingPathComponent("CreditCardManager.store")
+
+        let planID = UUID()
+        let billAID = UUID()  // 历史：2026-01-05
+        let billBID = UUID()  // 历史：2026-02-05（旧 closest 会和 A 撞到同一 index）
+        // 当前（已被用户改过的）规则：每 2 个月、从 1-15 起 → 1/15, 3/15, 5/15, 7/15, 9/15…
+        let currentStart = date(2026, 1, 15)
+        let billADue = date(2026, 1, 5)
+        let billBDue = date(2026, 2, 5)
+
+        do {
+            let container = try ModelContainer(
+                for: Schema(AppSchemaV1.models),
+                configurations: [ModelConfiguration(url: storeURL)]
+            )
+            let context = container.mainContext
+            let plan = AppSchemaV1.BillPlan(
+                id: planID,
+                title: "房租",
+                kind: .life,
+                category: .rent,
+                amountMode: .fixed,
+                fixedAmount: 1_000,
+                startDate: currentStart,
+                recurrenceUnit: .month,
+                recurrenceInterval: 2,
+                reminderOffsets: [3, 0],
+                reminderHour: 9,
+                reminderMinute: 0,
+                isActive: true,
+                note: nil,
+                bankCardNumber: nil,
+                payeeName: nil,
+                card: nil
+            )
+            let billA = AppSchemaV1.Bill(
+                id: billAID, billingMonth: date(2026, 1, 1), amount: 1_000,
+                paidAmount: 200, dueDate: billADue, note: nil, title: "一月房租",
+                category: .rent, plan: plan, card: nil
+            )
+            let billB = AppSchemaV1.Bill(
+                id: billBID, billingMonth: date(2026, 2, 1), amount: 1_000,
+                paidAmount: 0, dueDate: billBDue, note: nil, title: "二月房租",
+                category: .rent, plan: plan, card: nil
+            )
+            context.insert(plan)
+            context.insert(billA)
+            context.insert(billB)
+            try context.save()
+        }
+
+        let migrated = try ModelContainer(
+            for: Schema(versionedSchema: AppSchemaV2.self),
+            migrationPlan: AppSchemaMigrationPlan.self,
+            configurations: [ModelConfiguration(url: storeURL)]
+        )
+        XCTAssertEqual(migrated.schema.version, AppSchemaV2.versionIdentifier)
+        let context = migrated.mainContext
+
+        // 迁移直后：两条历史账单被保留、日期不变、拿到互不冲突的顺序 index。
+        let afterMigration = try context.fetch(FetchDescriptor<Bill>())
+        let migratedA = try XCTUnwrap(afterMigration.first { $0.id == billAID })
+        let migratedB = try XCTUnwrap(afterMigration.first { $0.id == billBID })
+        XCTAssertEqual(afterMigration.count, 2)
+        XCTAssertEqual(migratedA.dueDate, billADue)
+        XCTAssertEqual(migratedA.scheduledDueDate, billADue, "历史真实日期不得被改写为当前规则日期")
+        XCTAssertEqual(migratedA.amount, 1_000)
+        XCTAssertEqual(migratedA.paidAmount, 200)
+        XCTAssertEqual(migratedA.plan?.id, planID)
+        XCTAssertEqual(migratedB.dueDate, billBDue)
+        XCTAssertEqual(migratedB.scheduledDueDate, billBDue)
+        XCTAssertEqual(migratedB.paidAmount, 0)
+        XCTAssertNotEqual(migratedA.occurrenceIndex, migratedB.occurrenceIndex, "两条历史账单不得落到同一 index")
+        XCTAssertEqual(Set([migratedA.occurrenceIndex, migratedB.occurrenceIndex]), [0, 1])
+
+        let plan = try XCTUnwrap(try context.fetch(FetchDescriptor<BillPlan>()).first { $0.id == planID })
+        XCTAssertEqual(plan.scheduleBaseIndex, 2, "新 segment 从 legacy 段之后独立起算")
+
+        // 迁移后 reconcile：必须补齐当前规则应有的账期（不被 legacy index 阻塞）。
+        try BillPlanCoordinator(
+            modelContext: context,
+            calendar: reconcileCalendar,
+            now: { self.date(2026, 7, 23) }
+        ).reconcile()
+
+        let afterReconcile = try context.fetch(FetchDescriptor<Bill>())
+        let scheduledDates = Set(afterReconcile.map(\.scheduledDueDate))
+        for expected in [date(2026, 3, 15), date(2026, 5, 15), date(2026, 7, 15), date(2026, 9, 15)] {
+            XCTAssertTrue(scheduledDates.contains(expected), "缺少当前规则账期 \(expected)")
+        }
+        // 历史账单原封不动，且 occurrenceKey 全局唯一。
+        XCTAssertEqual(afterReconcile.first { $0.id == billAID }?.dueDate, billADue)
+        XCTAssertEqual(afterReconcile.first { $0.id == billBID }?.dueDate, billBDue)
+        XCTAssertEqual(
+            Set(afterReconcile.map(\.occurrenceKey)).count,
+            afterReconcile.count,
+            "occurrenceKey 必须全局唯一"
+        )
+
+        // 重新打开 Store，结果保持。
+        let reopened = try ModelContainer(
+            for: Schema(versionedSchema: AppSchemaV2.self),
+            migrationPlan: AppSchemaMigrationPlan.self,
+            configurations: [ModelConfiguration(url: storeURL)]
+        )
+        let reopenedBills = try reopened.mainContext.fetch(FetchDescriptor<Bill>())
+        XCTAssertEqual(reopenedBills.count, afterReconcile.count)
+        XCTAssertEqual(Set(reopenedBills.map(\.occurrenceKey)).count, reopenedBills.count)
+        XCTAssertEqual(reopenedBills.first { $0.id == billAID }?.dueDate, billADue)
+        XCTAssertEqual(reopenedBills.first { $0.id == billBID }?.dueDate, billBDue)
+    }
+
+    func testDataStoreFailureClassificationDistinguishesKnownFailures() {
+        XCTAssertEqual(
+            DataStoreFailure.classify(CocoaError(.fileWriteOutOfSpace)).kind,
+            .insufficientStorage
+        )
+        XCTAssertEqual(
+            DataStoreFailure.classify(
+                NSError(domain: NSCocoaErrorDomain, code: 134_110)
+            ).kind,
+            .migrationFailed
+        )
+        XCTAssertEqual(
+            DataStoreFailure.classify(
+                NSError(domain: "TestDatabaseError", code: 7)
+            ).kind,
+            .unknownDatabase
+        )
+    }
+
+    private func date(_ year: Int, _ month: Int, _ day: Int) -> Date {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        return calendar.date(from: DateComponents(year: year, month: month, day: day))!
+    }
+}
