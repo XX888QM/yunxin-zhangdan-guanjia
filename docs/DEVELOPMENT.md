@@ -5,13 +5,13 @@
 | 项目 | 当前值 |
 | --- | --- |
 | macOS 开发工具 | Xcode 26.6（17F113） |
-| 工程生成器 | XcodeGen 2.44.1+（当前验证 2.45.4） |
+| 工程生成器 | XcodeGen 2.45.4（固定版本，本地与 CI 必须一致） |
 | Swift | Swift 6 模式；当前工具链 6.3.3 |
 | 最低系统 | iOS 17.0 |
 | UI / 数据 | SwiftUI / SwiftData |
 | 系统能力 | UserNotifications / LocalAuthentication |
 | Bundle ID | `com.yunxin.creditcardmanager` |
-| 版本 | `1.0.1 (2)` |
+| 版本 | `1.1.0 (3)` |
 | 设备方向 | iPhone 竖屏 |
 
 除 Apple 系统框架外，项目没有第三方运行时或测试依赖。`project.yml` 是工程配置的事实来源，显式固定 Xcode 版本、工程格式和中文产品名，避免不同 XcodeGen 默认值产生无关工程差异；生成的 `CreditCardManager.xcodeproj` 一并纳入 Git，方便直接打开。
@@ -19,12 +19,13 @@
 ## 2. 首次准备
 
 1. 安装并启动 Xcode 26.6，确认已安装可用的 iOS Simulator Runtime。
-2. 安装 XcodeGen（最低 2.44.1，当前验证 2.45.4）：
+2. 安装 XcodeGen **2.45.4**（固定版本，本地与 CI 必须一致；`Scripts/ci.sh` 会硬性断言此版本）。`brew install xcodegen` 装的是最新版，不保证匹配——装完务必核对版本，不符则改装 2.45.4：
 
    ```bash
-   brew install xcodegen
-   xcodegen --version
+   xcodegen --version   # 必须输出 2.45.4
    ```
+
+   GitHub Actions 不用 brew：直接下载官方 Release ZIP（`yonaskolb/XcodeGen` 2.45.4）并校验固定 SHA-256（见 `.github/workflows/ci.yml`），确保托管 runner 与本地同一版本。
 
 3. 在项目根目录生成工程：
 
@@ -63,6 +64,18 @@ xcodebuild build \
   -scheme CreditCardManager \
   -destination "platform=iOS Simulator,name=iPhone 17 Pro Max,OS=26.5"
 ```
+
+### 统一 CI 脚本
+
+本地与 CI 用同一入口 `Scripts/ci.sh`，依次执行：临时目录内全新 `xcodegen generate` 后对整个 `.xcodeproj` 目录递归比对（Products 组按 locale 规范化，其余字节严格，含文件增删）、Debug 模拟器构建、全部单元测试、关键 UI 测试、Release 无签名构建、`PrivacyInfo.xcprivacy` 语义校验、App Icon 检查、`git diff --check`。
+
+```bash
+bash Scripts/ci.sh                # 完整流水线（需完整 Xcode）
+bash Scripts/ci.sh --static-only  # 只跑不依赖 xcodebuild 的静态检查
+bash Scripts/ci.sh --self-test    # 只跑脚本级自测（pbxproj 规范化与目录比对组件）
+```
+
+模拟器选择：设 `SIM_UDID` 可显式指定某台模拟器；未设置时自动选中最新可用 iOS Runtime 上的 iPhone。用 `XCODEGEN` 指定 xcodegen 可执行文件、`DIFF_BASE` 指定 `git diff --check` 的基线 commit。GitHub Actions（`.github/workflows/ci.yml`）在托管 runner 跑 `--static-only`；完整构建测试走自托管 macOS runner，用仓库变量 `HAS_SELF_HOSTED=true` 开启（详见发布流程 `docs/RELEASE_CHECKLIST.md`）。
 
 日常调试推荐在 Xcode 中选择 `CreditCardManager` scheme 后运行。首次启动会请求通知权限；Face ID 仅在用户选择开启时触发身份验证。模拟器可测试界面和数据流程，Face ID、锁屏通知和后台交付应在真机复核。
 
@@ -181,7 +194,7 @@ project.yml                XcodeGen 工程定义
 
 ### 工程生成后出现非预期 diff
 
-确认使用 XcodeGen 2.44.1 或更高（当前验证 2.45.4）。生成后只应由 `project.yml` 决定工程设置。测试 target 必须保留 `GENERATE_INFOPLIST_FILE: YES`，单元测试必须保留中文产品路径对应的显式 `TEST_HOST`，主 target 必须保留英文 `PRODUCT_MODULE_NAME`。
+确认使用 XcodeGen 2.45.4（固定版本，本地与 CI 必须一致）。生成后只应由 `project.yml` 决定工程设置。测试 target 必须保留 `GENERATE_INFOPLIST_FILE: YES`，单元测试必须保留中文产品路径对应的显式 `TEST_HOST`，主 target 必须保留英文 `PRODUCT_MODULE_NAME`。
 
 ### 找不到模拟器目标
 

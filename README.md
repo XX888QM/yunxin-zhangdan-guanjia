@@ -28,7 +28,9 @@
 
 - iOS 17.0 或更高版本
 - macOS + Xcode 26.6
-- XcodeGen 2.44.1
+- XcodeGen 2.45.4（本地与 CI 固定版本）
+
+`Scripts/ci.sh` 会严格校验 XcodeGen 2.45.4，其他版本可能导致生成的工程不一致。
 
 项目使用 SwiftUI、SwiftData、UserNotifications 和 LocalAuthentication，不包含第三方依赖。
 
