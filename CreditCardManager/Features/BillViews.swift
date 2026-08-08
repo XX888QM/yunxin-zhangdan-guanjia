@@ -12,7 +12,6 @@ struct BillFormView: View {
     @State private var selectedCardID: UUID?
     @State private var billingMonth: Date
     @State private var amountText: String
-    @State private var paidAmountText: String
     @State private var dueDate: Date
     @State private var note: String
     @State private var errorMessage: String?
@@ -33,7 +32,6 @@ struct BillFormView: View {
             from: calendar.dateComponents([.year, .month], from: sourceMonth)
         )!)
         _amountText = State(initialValue: bill.map { String(describing: $0.amount) } ?? "")
-        _paidAmountText = State(initialValue: bill.map { String(describing: $0.paidAmount) } ?? "")
         _dueDate = State(initialValue: bill?.dueDate ?? Date())
         _note = State(initialValue: bill?.note ?? "")
     }
@@ -70,9 +68,11 @@ struct BillFormView: View {
                     .keyboardType(.decimalPad)
                     .accessibilityIdentifier("bill.form.amount")
 
-                TextField("已还金额", text: $paidAmountText)
-                    .keyboardType(.decimalPad)
-                    .accessibilityIdentifier("bill.form.paidAmount")
+                LabeledContent("已还金额") {
+                    Text(currentPaidAmount.formatted(.number.precision(.fractionLength(0...2))))
+                        .foregroundStyle(.secondary)
+                }
+                .accessibilityIdentifier("bill.form.paidAmount")
 
                 DatePicker("应还日期", selection: $dueDate, displayedComponents: .date)
                     .accessibilityIdentifier("bill.form.dueDate")
@@ -188,7 +188,7 @@ struct BillFormView: View {
         do {
             let value = try BillDraft(
                 amountText: amountText,
-                paidAmountText: paidAmountText,
+                paidAmountText: String(describing: currentPaidAmount),
                 dueDate: dueDate,
                 billingMonth: billingMonth,
                 note: note
@@ -198,7 +198,6 @@ struct BillFormView: View {
                 bill.card = card
                 bill.billingMonth = value.billingMonth
                 bill.amount = value.amount
-                bill.paidAmount = value.paidAmount
                 bill.dueDate = value.dueDate
                 bill.note = value.note
                 bill.isEdited = true
@@ -208,7 +207,6 @@ struct BillFormView: View {
                 modelContext.insert(Bill(
                     billingMonth: value.billingMonth,
                     amount: value.amount,
-                    paidAmount: value.paidAmount,
                     dueDate: value.dueDate,
                     note: value.note,
                     card: card
@@ -236,6 +234,10 @@ struct BillFormView: View {
             errorMessage = "保存失败，输入内容仍保留，请稍后重试。"
         }
     }
+
+    private var currentPaidAmount: Decimal {
+        bill?.paidAmount ?? 0
+    }
 }
 
 struct RepaymentSheet: View {
@@ -246,12 +248,25 @@ struct RepaymentSheet: View {
     let notificationScheduler: NotificationScheduler
 
     @State private var amountText = ""
+    @State private var paidAt = Calendar.current.startOfDay(for: Date())
+    @State private var note = ""
     @State private var errorMessage: String?
-    @State private var notificationWarning: String?
+    @State private var postSaveWarning: String?
+    @State private var postSaveWarningTitle = ""
     @State private var isSaving = false
+    @State private var didSave = false
 
     var body: some View {
         Form {
+            Section("本期账单") {
+                LabeledContent("账单", value: bill.displayName)
+                LabeledContent(
+                    "到期日",
+                    value: bill.dueDate.formatted(.dateTime.year().month().day().locale(Locale(identifier: "zh-Hans-CN")))
+                )
+                LabeledContent("本期金额", value: "¥\(bill.amount)")
+                LabeledContent("已还金额", value: "¥\(bill.paidAmount)")
+            }
             Section("还款信息") {
                 LabeledContent("待还金额", value: "¥\(remaining)")
                     .accessibilityLabel("待还金额，\(spokenCurrency(remaining))")
@@ -259,6 +274,15 @@ struct RepaymentSheet: View {
                 TextField("本次还款金额", text: $amountText)
                     .keyboardType(.decimalPad)
                     .accessibilityIdentifier("bill.repayment.amount")
+                DatePicker(
+                    "还款日期",
+                    selection: $paidAt,
+                    in: ...Calendar.current.startOfDay(for: Date()),
+                    displayedComponents: .date
+                )
+                .accessibilityIdentifier("bill.repayment.date")
+                TextField("备注（可选）", text: $note, axis: .vertical)
+                    .accessibilityIdentifier("bill.repayment.note")
                 if let errorMessage {
                     Text(errorMessage)
                         .font(.footnote)
@@ -299,20 +323,25 @@ struct RepaymentSheet: View {
             }
             ToolbarItem(placement: .confirmationAction) {
                 Button("保存") { save() }
-                    .disabled(isSaving)
+                    .disabled(isSaving || didSave)
                     .accessibilityIdentifier("bill.repayment.save")
             }
         }
         .alert(
-            "提醒未生效",
+            postSaveWarningTitle,
             isPresented: Binding(
-                get: { notificationWarning != nil },
-                set: { if !$0 { notificationWarning = nil } }
+                get: { postSaveWarning != nil },
+                set: {
+                    if !$0 {
+                        postSaveWarning = nil
+                        postSaveWarningTitle = ""
+                    }
+                }
             )
         ) {
             Button("好") { dismiss() }
         } message: {
-            Text(notificationWarning ?? "")
+            Text(postSaveWarning ?? "")
         }
         .interactiveDismissDisabled(isSaving)
     }
@@ -322,6 +351,7 @@ struct RepaymentSheet: View {
     }
 
     private func save() {
+        guard !isSaving, !didSave else { return }
         errorMessage = nil
         guard let payment = strictDecimal(amountText), payment > 0 else {
             errorMessage = "请输入大于 0 的还款金额"
@@ -332,34 +362,35 @@ struct RepaymentSheet: View {
             return
         }
 
-        bill.paidAmount += payment
-        bill.updatedAt = Date()
-        do {
-            try modelContext.save()
-            isSaving = true
-            Task {
-                // 若这一期正好还清，按周期滚动生成下一期
-                do {
-                    try BillPlanCoordinator(modelContext: modelContext).reconcile()
-                } catch {
-                    isSaving = false
-                    errorMessage = "还款已记录，但账单更新失败，请重开 App 后再试。"
-                    return
-                }
-                let reminderSucceeded = await NotificationCoordinator(
-                    modelContext: modelContext,
-                    scheduler: notificationScheduler
-                ).reconcile().isSuccessful
-                isSaving = false
-                if reminderSucceeded {
-                    dismiss()
+        isSaving = true
+        Task {
+            defer { isSaving = false }
+            do {
+                let result = try await PaymentRecordCoordinator(modelContext: modelContext)
+                    .addAndReconcile(
+                        to: bill,
+                        amount: payment,
+                        paidAt: paidAt,
+                        note: note,
+                        notificationScheduler: notificationScheduler
+                    )
+                didSave = true
+                if result.postSaveReport.scheduleErrorMessage != nil {
+                    postSaveWarningTitle = "账单更新失败"
+                    postSaveWarning = "还款已记录，但下一期生成失败，重开 App 会自动补上。"
+                } else if !result.postSaveReport.notificationReport.isSuccessful {
+                    postSaveWarningTitle = "提醒未生效"
+                    postSaveWarning = "还款已记录，提醒未生效"
                 } else {
-                    notificationWarning = "还款已记录，提醒未生效"
+                    dismiss()
                 }
+            } catch let error as PaymentRecordError {
+                errorMessage = error.errorDescription ?? "还款未保存，请稍后重试。"
+            } catch let error as SensitiveReferenceError {
+                errorMessage = error.errorDescription
+            } catch {
+                errorMessage = "还款未保存，请稍后重试。"
             }
-        } catch {
-            modelContext.rollback()
-            errorMessage = "还款未保存，请稍后重试。"
         }
     }
 }
@@ -428,14 +459,10 @@ struct AddBillFlowView: View {
 
     @State private var destination: BillEntry?
 
-    private let columns = Array(repeating: GridItem(.flexible(), spacing: 12), count: 4)
+    private let columns = [GridItem(.adaptive(minimum: 140), spacing: 12)]
 
     var body: some View {
-        VStack(spacing: 0) {
-            grid
-            Divider()
-            customBillButton
-        }
+        grid
         .navigationTitle("添加账单")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -462,7 +489,7 @@ struct AddBillFlowView: View {
                     .padding(.horizontal)
                     .padding(.top, 24)
 
-                LazyVGrid(columns: columns, spacing: 24) {
+                LazyVGrid(columns: columns, spacing: 12) {
                     ForEach(entries) { entry in
                         Button {
                             destination = entry
@@ -475,65 +502,66 @@ struct AddBillFlowView: View {
                 }
                 .padding(.horizontal)
 
+                Button {
+                    destination = customEntry
+                } label: {
+                    HStack(spacing: 12) {
+                        BillCategoryIcon(category: .custom)
+                        Text(customEntry.title)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(12)
+                    .background(
+                        Color(.secondarySystemGroupedBackground),
+                        in: RoundedRectangle(cornerRadius: 16)
+                    )
+                }
+                .buttonStyle(.plain)
+                .frame(maxWidth: .infinity)
+                .padding(.horizontal)
+                .accessibilityIdentifier("bill.category.custom")
+
                 Spacer(minLength: 0)
             }
         }
+        .contentMargins(.bottom, 24, for: .scrollContent)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     }
 
     private func entryCell(_ entry: BillEntry) -> some View {
-        VStack(spacing: 8) {
-            Circle()
-                .fill(entry.color.gradient)
-                .frame(width: 56, height: 56)
-                .overlay {
-                    Image(systemName: entry.systemImage)
-                        .font(.system(size: 24, weight: .medium))
-                        .foregroundStyle(.white)
-                }
+        HStack(spacing: 12) {
+            BillCategoryIcon(category: entry.category)
             Text(entry.title)
-                .font(.footnote)
+                .font(.subheadline.weight(.semibold))
                 .foregroundStyle(.primary)
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
-    }
-
-    private var customBillButton: some View {
-        Button {
-            destination = BillEntry(
-                title: "自定义账单",
-                systemImage: "plus",
-                color: .gray,
-                kind: .life,
-                category: .custom
-            )
-        } label: {
-            Label("自定义账单", systemImage: "plus")
-                .font(.headline)
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 16)
-        }
-        .buttonStyle(.plain)
-        .accessibilityIdentifier("bill.category.custom")
+        .padding(12)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16))
     }
 
     private var entries: [BillEntry] {
         [
-            BillEntry(title: "信用卡账单", systemImage: "creditcard.fill", color: .blue, kind: .creditCard, category: .creditCard),
-            BillEntry(title: "手机话费", systemImage: "iphone", color: .green, kind: .life, category: .phone),
-            BillEntry(title: "宽带费", systemImage: "wifi", color: .orange, kind: .life, category: .broadband),
-            BillEntry(title: "房租", systemImage: "house.fill", color: .purple, kind: .life, category: .rent),
-            BillEntry(title: "物业费", systemImage: "building.2.fill", color: .teal, kind: .life, category: .property),
-            BillEntry(title: "保险费", systemImage: "umbrella.fill", color: .pink, kind: .life, category: .insurance)
+            BillEntry(title: "信用卡", kind: .creditCard, category: .creditCard),
+            BillEntry(title: "手机话费", kind: .life, category: .phone),
+            BillEntry(title: "宽带费", kind: .life, category: .broadband),
+            BillEntry(title: "房租", kind: .life, category: .rent),
+            BillEntry(title: "房贷", kind: .life, category: .mortgage),
+            BillEntry(title: "车贷", kind: .life, category: .carLoan),
+            BillEntry(title: "物业费", kind: .life, category: .property),
+            BillEntry(title: "保险费", kind: .life, category: .insurance)
         ]
+    }
+
+    private var customEntry: BillEntry {
+        BillEntry(title: "自定义账单", kind: .life, category: .custom)
     }
 }
 
 struct BillEntry: Identifiable, Hashable {
     let title: String
-    let systemImage: String
-    let color: Color
     let kind: BillKind
     let category: BillCategory
 
@@ -790,10 +818,10 @@ struct BillPlanFormView: View {
         Button(action: save) {
             Text(isSaving ? "正在保存…" : "保存")
                 .font(.headline)
-                .foregroundStyle(.black)
+                .foregroundStyle(.white)
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 16)
-                .background(Color.yellow, in: RoundedRectangle(cornerRadius: 12))
+                .background(Color.blue, in: RoundedRectangle(cornerRadius: 12))
         }
         .buttonStyle(.plain)
         .disabled(isSaving)
@@ -942,7 +970,7 @@ struct CategoryFormConfig {
 }
 
 private extension BillCategory {
-    static let lifeCategories: [BillCategory] = [.phone, .broadband, .rent, .property, .insurance, .custom]
+    static let lifeCategories: [BillCategory] = [.phone, .broadband, .rent, .property, .insurance, .mortgage, .carLoan, .custom]
 
     /// 各类账单点开后的专属默认值与高级字段；参考字段标题统一走 SensitiveReferenceFormatter。
     var formConfig: CategoryFormConfig {
@@ -1007,6 +1035,20 @@ private extension BillCategory {
                 field1: field1,
                 field2: nil
             )
+        case .mortgage:
+            return CategoryFormConfig(
+                defaultName: "房贷",
+                recurrence: .month,
+                field1: field1,
+                field2: nil
+            )
+        case .carLoan:
+            return CategoryFormConfig(
+                defaultName: "车贷",
+                recurrence: .month,
+                field1: field1,
+                field2: nil
+            )
         case .custom:
             return CategoryFormConfig(
                 defaultName: "",
@@ -1025,6 +1067,8 @@ private extension BillCategory {
         case .rent: "房租"
         case .property: "物业费"
         case .insurance: "保险费"
+        case .mortgage: "房贷"
+        case .carLoan: "车贷"
         case .custom: "自定义"
         }
     }
@@ -1064,7 +1108,7 @@ struct BillAmountEditSheet: View {
     let notificationScheduler: NotificationScheduler
 
     @State private var amountText: String
-    @State private var paidText: String
+    @State private var dueDate: Date
     @State private var note: String
     @State private var errorMessage: String?
 
@@ -1072,7 +1116,7 @@ struct BillAmountEditSheet: View {
         self.bill = bill
         self.notificationScheduler = notificationScheduler
         _amountText = State(initialValue: bill.amountPending ? "" : String(describing: bill.amount))
-        _paidText = State(initialValue: bill.paidAmount == 0 ? "" : String(describing: bill.paidAmount))
+        _dueDate = State(initialValue: bill.dueDate)
         _note = State(initialValue: bill.note ?? "")
     }
 
@@ -1083,9 +1127,15 @@ struct BillAmountEditSheet: View {
                     TextField("每期金额", text: $amountText)
                         .keyboardType(.decimalPad)
                         .accessibilityIdentifier("bill.edit.amount")
-                    TextField("已还金额（可留空）", text: $paidText)
-                        .keyboardType(.decimalPad)
-                        .accessibilityIdentifier("bill.edit.paid")
+                    LabeledContent("已还金额") {
+                        Text(bill.paidAmount.formatted(.number.precision(.fractionLength(0...2))))
+                            .foregroundStyle(.secondary)
+                    }
+                    .accessibilityIdentifier("bill.edit.paid")
+                }
+                Section("本期日期") {
+                    DatePicker("到期日", selection: $dueDate, displayedComponents: .date)
+                        .accessibilityIdentifier("bill.edit.dueDate")
                 }
                 Section("备注") {
                     TextField("备注（可选）", text: $note, axis: .vertical)
@@ -1130,13 +1180,20 @@ struct BillAmountEditSheet: View {
             errorMessage = "请输入有效金额"
             return
         }
-        let paid = strictDecimal(paidText) ?? 0
-        guard paid >= 0 else { errorMessage = "已还金额无效"; return }
-        guard paid <= amount else { errorMessage = "已还金额不能超过每期金额"; return }
+        guard amount >= bill.paidAmount else {
+            errorMessage = "账单金额不能低于已还金额"
+            return
+        }
 
+        let oldAmount = bill.amount
+        let oldAmountPending = bill.amountPending
+        let oldDueDate = bill.dueDate
+        let oldIsEdited = bill.isEdited
+        let oldNote = bill.note
+        let oldUpdatedAt = bill.updatedAt
         bill.amount = amount
-        bill.paidAmount = paid
         bill.amountPending = false
+        bill.dueDate = Calendar.current.startOfDay(for: dueDate)
         bill.isEdited = true
         bill.note = note.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
         bill.updatedAt = Date()
@@ -1161,6 +1218,12 @@ struct BillAmountEditSheet: View {
             }
         } catch {
             modelContext.rollback()
+            bill.amount = oldAmount
+            bill.amountPending = oldAmountPending
+            bill.dueDate = oldDueDate
+            bill.isEdited = oldIsEdited
+            bill.note = oldNote
+            bill.updatedAt = oldUpdatedAt
             errorMessage = "保存失败，请稍后重试。"
         }
     }
@@ -1176,16 +1239,15 @@ struct BillPlanDetailView: View {
 
     private let calendar = Calendar.current
     @State private var repaymentBill: Bill?
-    @State private var editAmountBill: Bill?
     @State private var editPlan = false
     @State private var showDeleteConfirm = false
     @State private var message: String?
 
     private var today: Date { calendar.startOfDay(for: Date()) }
 
-    /// 未跳过的账单实例，按到期日倒序（最新在上）
+    /// 所有账期（包括已跳过），按到期日倒序。
     private var sortedBills: [Bill] {
-        plan.bills.filter { !$0.isSkipped }.sorted { $0.dueDate > $1.dueDate }
+        plan.bills.sorted { $0.dueDate > $1.dueDate }
     }
 
     /// 当前未结清的那一期（最早的一期）
@@ -1232,9 +1294,6 @@ struct BillPlanDetailView: View {
             NavigationStack {
                 RepaymentSheet(bill: bill, notificationScheduler: notificationScheduler)
             }
-        }
-        .sheet(item: $editAmountBill) { bill in
-            BillAmountEditSheet(bill: bill, notificationScheduler: notificationScheduler)
         }
         .alert(
             "提示",
@@ -1318,8 +1377,11 @@ struct BillPlanDetailView: View {
     private var periodList: some View {
         LazyVStack(spacing: 0) {
             ForEach(sortedBills) { bill in
-                Button {
-                    editAmountBill = bill
+                NavigationLink {
+                    BillOccurrenceDetailView(
+                        bill: bill,
+                        notificationScheduler: notificationScheduler
+                    )
                 } label: {
                     periodRow(bill)
                 }
@@ -1355,20 +1417,26 @@ struct BillPlanDetailView: View {
 
     @ViewBuilder
     private func periodStatus(_ bill: Bill, isOpen: Bool) -> some View {
-        let status = BillRules.status(
-            amount: bill.amount,
-            paid: bill.paidAmount,
-            dueDate: bill.dueDate,
-            now: Date(),
-            calendar: calendar,
-            amountPending: bill.amountPending
-        )
-        HStack(spacing: 4) {
-            Text(periodStatusTitle(status))
+        if bill.isSkipped {
+            Text("已跳过")
                 .font(.footnote)
-                .foregroundStyle(periodStatusColor(status))
-            if isOpen {
-                Text("· 修改").font(.footnote).foregroundStyle(.blue)
+                .foregroundStyle(.secondary)
+        } else {
+            let status = BillRules.status(
+                amount: bill.amount,
+                paid: bill.paidAmount,
+                dueDate: bill.dueDate,
+                now: Date(),
+                calendar: calendar,
+                amountPending: bill.amountPending
+            )
+            HStack(spacing: 4) {
+                Text(periodStatusTitle(status))
+                    .font(.footnote)
+                    .foregroundStyle(periodStatusColor(status))
+                if isOpen {
+                    Text("· 查看").font(.footnote).foregroundStyle(.blue)
+                }
             }
         }
     }
@@ -1376,7 +1444,7 @@ struct BillPlanDetailView: View {
     private func periodStatusTitle(_ status: BillStatus) -> String {
         switch status {
         case .pendingAmount: "待补金额"
-        case .unpaid: "未还"
+        case .unpaid: "待还"
         case .partial: "部分已还"
         case .paid: "已还清"
         case .overdue: "已逾期"
@@ -1407,10 +1475,10 @@ struct BillPlanDetailView: View {
             Button { repaymentBill = openBill } label: {
                 Text("还款")
                     .font(.headline)
-                    .foregroundStyle(markPaidDisabled ? .white : .black)
+                    .foregroundStyle(.white)
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 16)
-                    .background(markPaidDisabled ? Color.gray : Color.yellow, in: RoundedRectangle(cornerRadius: 12))
+                    .background(markPaidDisabled ? Color.gray : Color.blue, in: RoundedRectangle(cornerRadius: 12))
             }
             .buttonStyle(.plain)
             .disabled(markPaidDisabled)
@@ -1482,35 +1550,27 @@ struct BillPlanDetailView: View {
     }
 
     private func markPaid(_ bill: Bill) {
-        bill.amountPending = false
-        bill.paidAmount = bill.amount
-        bill.isEdited = true
-        bill.updatedAt = Date()
-        persist("标记失败，请稍后重试。")
-    }
-
-    private func persist(_ failMessage: String) {
-        do {
-            try modelContext.save()
-            Task {
-                // 结清当期后按周期滚动生成下一期，再重排提醒
-                do {
-                    try BillPlanCoordinator(modelContext: modelContext).reconcile()
-                } catch {
-                    message = "已保存，但账单更新失败，请重开 App 后再试。"
-                    return
+        Task {
+            do {
+                let remaining = BillRules.remaining(amount: bill.amount, paid: bill.paidAmount)
+                guard remaining > 0 else { return }
+                let result = try await PaymentRecordCoordinator(modelContext: modelContext)
+                    .addAndReconcile(
+                        to: bill,
+                        amount: remaining,
+                        paidAt: Date(),
+                        notificationScheduler: notificationScheduler
+                    )
+                if result.postSaveReport.scheduleErrorMessage != nil {
+                    message = "还款已记录，但下一期生成失败，重开 App 会自动补上。"
+                } else if !result.postSaveReport.notificationReport.isSuccessful {
+                    message = "还款已记录，提醒未生效，请稍后重试。"
                 }
-                let reminderErrors = await NotificationCoordinator(
-                    modelContext: modelContext,
-                    scheduler: notificationScheduler
-                ).reconcile()
-                if !reminderErrors.isSuccessful {
-                    message = "已保存，但提醒未生效，请稍后重试。"
-                }
+            } catch let error as PaymentRecordError {
+                message = error.errorDescription ?? "标记失败，请稍后重试。"
+            } catch {
+                message = "标记失败，请稍后重试。"
             }
-        } catch {
-            modelContext.rollback()
-            message = failMessage
         }
     }
 }

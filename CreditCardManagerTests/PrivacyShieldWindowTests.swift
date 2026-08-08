@@ -45,6 +45,7 @@ final class PrivacyShieldWindowTests: XCTestCase {
         XCTAssertLessThan(level.rawValue, UIWindow.Level.alert.rawValue)
     }
 
+    @MainActor
     func testNonKeyPrivacyShieldWindowCannotBecomeKey() {
         // 无 scene 时用临时 window 验证 canBecomeKey
         let window = NonKeyPrivacyShieldWindow(frame: .zero)
@@ -80,6 +81,10 @@ final class PrivacyShieldWindowTests: XCTestCase {
         controller.hide()
         XCTAssertFalse(controller.isShowing)
         XCTAssertNil(controller.privacyWindowForTesting)
+        XCTAssertTrue(firstWindow?.isHidden ?? false)
+        XCTAssertNil(firstWindow?.rootViewController)
+        XCTAssertFalse(controller.state.isShowing)
+        XCTAssertNil(controller.state.boundSceneID)
         controller.hide()
         XCTAssertFalse(controller.isShowing)
     }

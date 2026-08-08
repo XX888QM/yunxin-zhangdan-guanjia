@@ -196,6 +196,8 @@ struct BillPlanCoordinator {
                 && !$0.isEdited
                 && !$0.isSkipped
                 && $0.paidAmount == 0
+                // 还款撤销后 paidAmount 可能回到 0，但流水仍是用户历史，不能当成纯净账期删除。
+                && $0.payments.isEmpty
         }
         let removedIDs = Set(cleanFuture.map(\.id))
         cleanFuture.forEach(modelContext.delete)
@@ -353,8 +355,40 @@ enum BillOccurrenceSkipping {
         notificationScheduler: NotificationScheduler,
         save: (() throws -> Void)? = nil
     ) async throws {
+        try await setSkipped(
+            true,
+            for: bill,
+            modelContext: modelContext,
+            notificationScheduler: notificationScheduler,
+            save: save
+        )
+    }
+
+    static func restore(
+        _ bill: Bill,
+        modelContext: ModelContext,
+        notificationScheduler: NotificationScheduler,
+        save: (() throws -> Void)? = nil
+    ) async throws {
+        try await setSkipped(
+            false,
+            for: bill,
+            modelContext: modelContext,
+            notificationScheduler: notificationScheduler,
+            save: save
+        )
+    }
+
+    private static func setSkipped(
+        _ isSkipped: Bool,
+        for bill: Bill,
+        modelContext: ModelContext,
+        notificationScheduler: NotificationScheduler,
+        save: (() throws -> Void)?
+    ) async throws {
         let billID = bill.id
-        bill.isSkipped = true
+        let snapshot = BillOccurrenceSkipSnapshot(bill)
+        bill.isSkipped = isSkipped
         bill.updatedAt = Date()
         do {
             if let save {
@@ -364,13 +398,33 @@ enum BillOccurrenceSkipping {
             }
         } catch {
             modelContext.rollback()
+            // SwiftData rollback 不保证已材质化对象的属性立即恢复，显式还原避免后续 autosave 落脏。
+            snapshot.restore(to: bill)
             throw error
         }
 
-        await notificationScheduler.cancel(billIDs: [billID]).value
+        if isSkipped {
+            await notificationScheduler.cancel(billIDs: [billID]).value
+        }
         _ = await NotificationCoordinator(
             modelContext: modelContext,
             scheduler: notificationScheduler
         ).reconcile()
+    }
+}
+
+@MainActor
+private struct BillOccurrenceSkipSnapshot {
+    let isSkipped: Bool
+    let updatedAt: Date
+
+    init(_ bill: Bill) {
+        isSkipped = bill.isSkipped
+        updatedAt = bill.updatedAt
+    }
+
+    func restore(to bill: Bill) {
+        bill.isSkipped = isSkipped
+        bill.updatedAt = updatedAt
     }
 }

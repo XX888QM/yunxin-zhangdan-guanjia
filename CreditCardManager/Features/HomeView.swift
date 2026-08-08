@@ -22,14 +22,15 @@ struct HomeView: View {
     @State private var navigateBill: Bill?
     @State private var actionMessage: String?
 
-    /// 每个未结清账期都是独立债务；同一计划多期未还时逐期展示。
+    /// 待办只展示逾期和本月账期；未来月份仍保留在账单详情中供提醒与后续处理。
     private var dashboardBills: [Bill] {
-        bills.filter { !$0.isSkipped && isOpen($0) }
+        let nextMonth = Calendar.current.dateInterval(of: .month, for: Date())?.end ?? .distantFuture
+        return bills.filter { !$0.isSkipped && isOpen($0) && $0.dueDate < nextMonth }
     }
 
     private var dashboardSummary: DashboardSummary {
         BillRules.dashboardSummary(
-            snapshots: bills.map {
+            snapshots: dashboardBills.map {
                 DashboardBillSnapshot(
                     amount: $0.amount,
                     paid: $0.paidAmount,
@@ -48,7 +49,7 @@ struct HomeView: View {
         dashboardSummary.currentMonthOutstanding
     }
 
-    /// 全部待还：所有未还账期的剩余金额。
+    /// 全部待还：待办范围内（逾期与本月）所有未还账期的剩余金额。
     private var allOutstanding: Decimal {
         dashboardSummary.allOutstanding
     }
@@ -61,13 +62,26 @@ struct HomeView: View {
             .first
     }
 
-    /// 首页展示顺序：未结清在前（按逾期/到期日），已结清在后。
     private var sortedDashboardBills: [Bill] {
-        dashboardBills.sorted { lhs, rhs in
-            let lo = isOpen(lhs), ro = isOpen(rhs)
-            if lo != ro { return lo }
-            return openSort(lhs, rhs)
-        }
+        dashboardBills.sorted(by: openSort)
+    }
+
+    private var pendingAmountBills: [Bill] {
+        dashboardBills.filter(\.amountPending).sorted { $0.dueDate < $1.dueDate }
+    }
+
+    private var overdueBills: [Bill] {
+        let today = Calendar.current.startOfDay(for: Date())
+        return dashboardBills.filter {
+            !$0.amountPending && Calendar.current.startOfDay(for: $0.dueDate) < today
+        }.sorted { $0.dueDate < $1.dueDate }
+    }
+
+    private var upcomingBills: [Bill] {
+        let today = Calendar.current.startOfDay(for: Date())
+        return dashboardBills.filter {
+            !$0.amountPending && Calendar.current.startOfDay(for: $0.dueDate) >= today
+        }.sorted { $0.dueDate < $1.dueDate }
     }
 
     private func isOpen(_ bill: Bill) -> Bool {
@@ -108,34 +122,13 @@ struct HomeView: View {
                         .listRowSeparator(.hidden)
                         .listRowBackground(Color.clear)
                 } else {
-                    ForEach(sortedDashboardBills) { bill in
-                        DashboardBillCard(bill: bill) { repayChoiceBill = bill }
-                            .contentShape(Rectangle())
-                            .onTapGesture { navigateBill = bill }
-                        .listRowInsets(EdgeInsets(top: 7, leading: 16, bottom: 7, trailing: 16))
-                        .listRowSeparator(.hidden)
-                        .listRowBackground(Color.clear)
-                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                            // 计划账单目前没有可恢复的「跳过本期」，先只给一次性账单删除入口，
-                            // 等历史/恢复功能完成后再开放跳过。
-                            if bill.plan == nil {
-                                Button(role: .destructive) {
-                                    pendingDeleteBill = bill
-                                } label: {
-                                    Label("删除", systemImage: "trash")
-                                }
-                            }
-                            Button {
-                                editBill(bill)
-                            } label: {
-                                Label("编辑", systemImage: "pencil")
-                            }
-                            .tint(.blue)
-                        }
-                    }
+                    billSection("待补金额", bills: pendingAmountBills)
+                    billSection("已逾期", bills: overdueBills)
+                    billSection("即将到期", bills: upcomingBills)
                 }
             }
             .listStyle(.plain)
+            .contentMargins(.bottom, 88, for: .scrollContent)
             .scrollContentBackground(.hidden)
             .background(Color(.systemGroupedBackground))
             .navigationDestination(item: $navigateBill) { bill in
@@ -228,7 +221,7 @@ struct HomeView: View {
 
     private var headerRow: some View {
         HStack {
-            Text("账单")
+            Text("待办")
                 .font(.largeTitle.bold())
             Spacer()
             Button {
@@ -248,6 +241,47 @@ struct HomeView: View {
             .accessibilityIdentifier("bill.add")
         }
         .padding(.top, 8)
+    }
+
+    @ViewBuilder
+    private func billSection(_ title: String, bills: [Bill]) -> some View {
+        if !bills.isEmpty {
+            Section {
+                ForEach(bills) { bill in
+                    DashboardBillCard(bill: bill) {
+                        if bill.amountPending {
+                            editAmountBill = bill
+                        } else {
+                            repayChoiceBill = bill
+                        }
+                    }
+                    .contentShape(Rectangle())
+                    .onTapGesture { navigateBill = bill }
+                    .listRowInsets(EdgeInsets(top: 7, leading: 16, bottom: 7, trailing: 16))
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(Color.clear)
+                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                        if bill.plan == nil {
+                            Button(role: .destructive) {
+                                pendingDeleteBill = bill
+                            } label: {
+                                Label("删除", systemImage: "trash")
+                            }
+                        }
+                        Button {
+                            editBill(bill)
+                        } label: {
+                            Label("编辑", systemImage: "pencil")
+                        }
+                        .tint(.blue)
+                    }
+                }
+            } header: {
+                Text(title)
+                    .font(.headline)
+                    .foregroundStyle(.primary)
+            }
+        }
     }
 
     @ViewBuilder
@@ -283,36 +317,37 @@ struct HomeView: View {
     }
 
     private func markFullyPaid(_ bill: Bill) {
-        bill.amountPending = false
-        bill.paidAmount = bill.amount
-        bill.isEdited = true
-        bill.updatedAt = Date()
-        do {
-            try modelContext.save()
-        } catch {
-            modelContext.rollback()
-            actionMessage = "还款保存失败，请稍后重试。"
-            return
-        }
         Task {
-            // 结清后按周期滚动生成下一期
             do {
-                try BillPlanCoordinator(modelContext: modelContext).reconcile()
+                let remaining = BillRules.remaining(amount: bill.amount, paid: bill.paidAmount)
+                guard remaining > 0 else { return }
+                let result = try await PaymentRecordCoordinator(modelContext: modelContext)
+                    .addAndReconcile(
+                        to: bill,
+                        amount: remaining,
+                        paidAt: Date(),
+                        notificationScheduler: notificationScheduler
+                    )
+                if result.postSaveReport.scheduleErrorMessage != nil {
+                    actionMessage = "还款已记录，但下一期生成失败，重开 App 会自动补上。"
+                } else if !result.postSaveReport.notificationReport.isSuccessful {
+                    actionMessage = "还款已记录，提醒未生效。"
+                }
+            } catch let error as PaymentRecordError {
+                actionMessage = error.errorDescription ?? "还款保存失败，请稍后重试。"
             } catch {
-                actionMessage = "还款已记录，但下一期生成失败，重开 App 会自动补上。"
+                actionMessage = "还款保存失败，请稍后重试。"
             }
-            _ = await NotificationCoordinator(
-                modelContext: modelContext,
-                scheduler: notificationScheduler
-            ).reconcile()
         }
     }
 
     private var emptyState: some View {
         ContentUnavailableView {
-            Label("还没有账单", systemImage: "tray")
+            Label(bills.isEmpty ? "还没有账单" : "本月暂无待办", systemImage: "tray")
         } description: {
-            Text("添加信用卡还款、房租、话费等账单，到期自动提醒你还款")
+            Text(bills.isEmpty
+                ? "添加信用卡还款、房租、话费等账单，到期自动提醒你还款"
+                : "未来月份账单已保留，进入对应月份后会自动出现在这里")
         } actions: {
             Button {
                 showsAddBill = true
@@ -380,10 +415,22 @@ private struct DashboardSummaryHeader: View {
                 )
             }
             if let nextBill {
-                Label(nextDueText(nextBill), systemImage: "calendar.badge.clock")
-                    .font(.subheadline)
-                    .foregroundStyle(.white.opacity(0.92))
-                    .accessibilityIdentifier("dashboard.nextDue")
+                HStack(spacing: 10) {
+                    Image(systemName: "calendar.badge.clock")
+                        .font(.system(size: 15, weight: .semibold))
+                        .frame(width: 32, height: 32)
+                        .background(.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 10))
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("最近到期")
+                            .font(.caption)
+                            .foregroundStyle(.white.opacity(0.7))
+                        Text(nextDueText(nextBill))
+                            .font(.subheadline.weight(.semibold))
+                    }
+                }
+                .foregroundStyle(.white)
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("dashboard.nextDue")
             }
         }
         .padding(20)
@@ -443,8 +490,12 @@ private struct DashboardSummaryHeader: View {
             from: Calendar.current.startOfDay(for: Date()),
             to: Calendar.current.startOfDay(for: bill.dueDate)
         ).day ?? 0
-        let countdown = days <= 0 ? "今天还款" : "还有 \(days) 天还款"
-        return "最近到期 · \(bill.displayName) \(countdown)"
+        let countdown = switch days {
+        case 0: "今天到期"
+        case 1: "明天到期"
+        default: "\(days) 天后到期"
+        }
+        return "\(bill.displayName) · \(countdown)"
     }
 }
 
@@ -495,14 +546,9 @@ private struct DashboardBillCard: View {
     }
 
     private var reminderIcon: some View {
-        Circle()
-            .fill(isSettled ? Color(.systemGray3).gradient : bill.categoryColor.gradient)
-            .frame(width: 30, height: 30)
-            .overlay(
-                Image(systemName: "bell.fill")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(.white)
-            )
+        BillCategoryIcon(category: bill.category, size: 38)
+            .saturation(isSettled ? 0 : 1)
+            .opacity(isSettled ? 0.6 : 1)
     }
 
     private var statusPill: some View {
@@ -523,15 +569,22 @@ private struct DashboardBillCard: View {
             Text(bill.amountPending ? "待补金额" : currency(isSettled ? bill.amount : remaining))
                 .font(.title2.bold())
                 .foregroundStyle(isSettled ? .secondary : .primary)
+                .layoutPriority(1)
                 .accessibilityLabel(bill.amountPending ? "待补金额" : "剩余金额，\(spokenCurrency(remaining))")
                 .accessibilityIdentifier("dashboard.bill.amount")
             if !bill.amountPending && !isSettled {
-                Text(countdownText)
-                    .font(.subheadline.weight(.bold))
+                HStack(spacing: 4) {
+                    Image(systemName: countdownIcon)
+                    Text(countdownText)
+                        .lineLimit(1)
+                }
+                    .font(.caption.weight(.bold))
                     .foregroundStyle(countdownColor)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 4)
-                    .background(countdownColor.opacity(0.15), in: Capsule())
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background(countdownColor.opacity(0.12), in: Capsule())
+                    .overlay(Capsule().stroke(countdownColor.opacity(0.18), lineWidth: 1))
+                    .fixedSize(horizontal: true, vertical: false)
             }
         }
     }
@@ -557,7 +610,13 @@ private struct DashboardBillCard: View {
 
     @ViewBuilder
     private var repayButton: some View {
-        if !bill.amountPending, remaining > 0 {
+        if bill.amountPending {
+            Button("补充金额", action: onRepay)
+                .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.capsule)
+                .controlSize(.small)
+                .accessibilityIdentifier("dashboard.bill.completeAmount")
+        } else if remaining > 0 {
             Button("记录还款", action: onRepay)
                 .buttonStyle(.borderedProminent)
                 .buttonBorderShape(.capsule)
@@ -581,7 +640,12 @@ private struct DashboardBillCard: View {
     private var countdownText: String {
         let days = daysToDue
         if days == 0 { return "今天到期" }
-        return days > 0 ? "还有 \(days) 天" : "逾期 \(-days) 天"
+        if days == 1 { return "明天到期" }
+        return days > 0 ? "\(days) 天后到期" : "已逾期 \(-days) 天"
+    }
+
+    private var countdownIcon: String {
+        daysToDue < 0 ? "exclamationmark.clock.fill" : "clock.fill"
     }
 
     private var countdownColor: Color {
@@ -591,20 +655,6 @@ private struct DashboardBillCard: View {
         return .blue
     }
 
-}
-
-private extension Bill {
-    var categoryColor: Color {
-        switch category {
-        case .creditCard: .blue
-        case .phone: .green
-        case .broadband: .orange
-        case .rent: .purple
-        case .property: .teal
-        case .insurance: .pink
-        case .custom: .gray
-        }
-    }
 }
 
 enum BudgetPreference {
@@ -665,6 +715,21 @@ struct StatisticsView: View {
     var body: some View {
         NavigationStack {
             List {
+                Section {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Label("本月结论", systemImage: "sparkles")
+                            .font(.headline)
+                            .foregroundStyle(.blue)
+                        Text(monthlyConclusion)
+                            .font(.title3.weight(.semibold))
+                        Text(monthlyConclusionDetail)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 8)
+                    .accessibilityElement(children: .combine)
+                    .accessibilityIdentifier("statistics.conclusion")
+                }
                 Section("本月") {
                     summaryRow("应还", currentTotals.due, "statistics.due")
                     summaryRow("已还", currentTotals.paid, "statistics.paid")
@@ -677,7 +742,7 @@ struct StatisticsView: View {
                 }
                 if !categoryTotals.isEmpty {
                     Section("本月分类占比") {
-                        Chart(categoryTotals, id: \.category) { item in
+                    Chart(categoryTotals, id: \.category) { item in
                             SectorMark(
                                 angle: .value("金额", amountDouble(item.amount)),
                                 innerRadius: .ratio(0.6),
@@ -686,8 +751,9 @@ struct StatisticsView: View {
                             .foregroundStyle(by: .value("分类", statCategoryName(item.category)))
                             .cornerRadius(4)
                         }
-                        .frame(height: 240)
-                        .accessibilityIdentifier("statistics.categoryChart")
+                    .frame(height: 240)
+                    .accessibilityLabel("本月分类占比，\(categoryTotals.map { "\(statCategoryName($0.category)) \(currency($0.amount))" }.joined(separator: "，"))")
+                    .accessibilityIdentifier("statistics.categoryChart")
                     }
                 }
                 Section("最近六个月应还与已还") {
@@ -708,11 +774,30 @@ struct StatisticsView: View {
                         }
                     }
                     .frame(height: 220)
+                    .accessibilityLabel("最近六个月应还与已还趋势")
                     .accessibilityIdentifier("statistics.chart")
                 }
             }
+            .contentMargins(.bottom, 88, for: .scrollContent)
             .navigationTitle("统计")
         }
+    }
+
+    private var monthlyConclusion: String {
+        if currentTotals.pendingAmountCount > 0 {
+            return "还有 \(currentTotals.pendingAmountCount) 笔账单待补金额"
+        }
+        if currentTotals.outstanding == 0 {
+            return currentTotals.due == 0 ? "本月还没有应还账单" : "本月账单已全部还清"
+        }
+        return "本月还需准备 \(currency(currentTotals.outstanding))"
+    }
+
+    private var monthlyConclusionDetail: String {
+        let progress = currentTotals.due > 0
+            ? (amountDouble(currentTotals.paid) / amountDouble(currentTotals.due) * 100).rounded()
+            : 0
+        return "本月应还 \(currency(currentTotals.due))，已完成 \(Int(progress))%"
     }
 
     private func summaryRow(_ title: String, _ amount: Decimal, _ identifier: String) -> some View {
@@ -761,6 +846,8 @@ struct StatisticsView: View {
         case .rent: "房租"
         case .property: "物业费"
         case .insurance: "保险费"
+        case .mortgage: "房贷"
+        case .carLoan: "车贷"
         case .custom: "自定义"
         }
     }
@@ -790,7 +877,7 @@ private extension BillStatus {
     var title: String {
         switch self {
         case .pendingAmount: "待补金额"
-        case .unpaid: "未还"
+        case .unpaid: "待还"
         case .partial: "部分已还"
         case .paid: "已还清"
         case .overdue: "已逾期"

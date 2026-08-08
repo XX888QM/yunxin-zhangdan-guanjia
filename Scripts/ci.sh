@@ -3,16 +3,17 @@
 # 统一 CI 脚本：本地与 CI 同一入口。
 #
 # 用法：
-#   Scripts/ci.sh                完整流水线（需完整 Xcode 26.6）
-#   Scripts/ci.sh --static-only  只跑不依赖 xcodebuild 的静态检查（供无目标 Xcode 的托管 runner）
+#   Scripts/ci.sh                完整流水线（全部 UI 测试，需完整 Xcode 26.6）
+#   Scripts/ci.sh --smoke        快速流水线（仅代表性 UI 测试，其余步骤不变）
+#   Scripts/ci.sh --static-only  只跑不依赖 xcodebuild 的静态检查
 #   Scripts/ci.sh --self-test    只跑脚本级自测（pbxproj 规范化组件）
 #
 # 步骤：
 #   1. 版本硬断言（XcodeGen 2.45.4 恒查；Xcode 26.6 仅完整流水线）
-#   2. 工程一致性：临时目录内全新生成，整个 .xcodeproj 递归比对（Products 组规范化，其余字节严格，含文件增删）
+#   2. 工程一致性：复制当前工作树输入后全新生成，整个 .xcodeproj 递归比对（Products 组规范化，其余字节严格，含文件增删）
 #   3. Debug Simulator build          (完整)
 #   4. 全部单元测试                    (完整)
-#   5. 关键 UI 测试                    (完整)
+#   5. 全部 UI 测试（--smoke 仅代表性用例）(完整/Smoke)
 #   6. Release CODE_SIGNING_ALLOWED=NO build (完整)
 #   7. PrivacyInfo.xcprivacy 语义校验（Python plistlib）
 #   8. App Icon 检查
@@ -22,7 +23,7 @@
 #   XCODEGEN     xcodegen 可执行文件（默认 PATH 上的 xcodegen）
 #   SIM_UDID     指定测试模拟器 UDID（优先）
 #   DERIVED_DATA DerivedData 路径（默认 .ci-derived-data）
-#   UI_TESTS     关键 UI 测试 -only-testing 标识（空格分隔）
+#   SMOKE_UI_TESTS  --smoke 使用的 UI 测试标识（空格分隔）
 #   DIFF_BASE    git diff --check 的基线 commit（PR: base.sha；push: before）
 set -euo pipefail
 
@@ -40,7 +41,7 @@ XCODEGEN="${XCODEGEN:-xcodegen}"
 DERIVED_DATA="${DERIVED_DATA:-.ci-derived-data}"
 EXPECT_XCODEGEN="2.45.4"
 EXPECT_XCODE="26.6"
-UI_TESTS="${UI_TESTS:-\
+SMOKE_UI_TESTS="${SMOKE_UI_TESTS:-\
 CreditCardManagerUITests/CreditCardManagerUITests/testDashboardShowsTotalsAndPendingAmountWithoutCategoryFilters \
 CreditCardManagerUITests/CreditCardManagerUITests/testDashboardShowsMultipleOccurrencesOfSamePlan}"
 
@@ -50,10 +51,11 @@ fail() { printf '\033[1;31m✗ %s\033[0m\n' "$1" >&2; exit 1; }
 
 MODE="full"
 case "${1:-}" in
+  --smoke)       MODE="smoke" ;;
   --static-only) MODE="static" ;;
   --self-test)   MODE="selftest" ;;
   "")            MODE="full" ;;
-  *)             fail "未知参数：${1}（支持 --static-only / --self-test）" ;;
+  *)             fail "未知参数：${1}（支持 --smoke / --static-only / --self-test）" ;;
 esac
 
 # ---------------------------------------------------------------------------
@@ -71,19 +73,27 @@ step "1/9 版本断言"
 XG_VER="$("$XCODEGEN" --version 2>&1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)"
 [[ "$XG_VER" == "$EXPECT_XCODEGEN" ]] || fail "XcodeGen 版本必须 $EXPECT_XCODEGEN（当前 ${XG_VER:-未知}）"
 ok "XcodeGen $XG_VER"
-if [[ "$MODE" == "full" ]]; then
+if [[ "$MODE" != "static" ]]; then
   XC_VER="$(xcodebuild -version 2>/dev/null | awk 'NR==1{print $2}' || true)"
   [[ "$XC_VER" == "$EXPECT_XCODE" ]] || fail "Xcode 版本必须 $EXPECT_XCODE（当前 ${XC_VER:-未安装}）"
   ok "Xcode $XC_VER"
 fi
 
-# 2. 工程一致性（临时目录全新生成，不动工作树；整个 .xcodeproj 递归比对）
-step "2/9 工程一致性（临时目录全新生成，整目录比对）"
+# 2. 工程一致性（复制当前工作树输入后全新生成，不动工作树；整个 .xcodeproj 递归比对）
+step "2/9 工程一致性（当前工作树输入，全新生成并整目录比对）"
 [[ -x "$(command -v git)" ]] || fail "需要 git"
+[[ -x "$(command -v rsync)" ]] || fail "需要 rsync"
 TMP_GEN="$(mktemp -d)"
-git archive HEAD | tar -x -C "$TMP_GEN"
-cp "$SPEC" "$TMP_GEN/$SPEC"     # 用当前（可能未提交的）spec 覆盖，才能发现 project.yml 改动
-rm -rf "$TMP_GEN/$PROJECT"      # 清掉旧工程，强制全新生成，才能发现仓库多出的旧生成文件
+# 当前存在的 tracked + 未忽略 untracked 文件；排除 .git、旧工程和 .gitignore 中的构建产物。
+if ! git ls-files -z --cached --others --exclude-standard -- \
+    . ":(exclude)$PROJECT/**" \
+    | python3 -c 'import os, sys
+for path in sys.stdin.buffer.read().split(b"\0"):
+    if path and os.path.lexists(os.fsdecode(path)):
+        sys.stdout.buffer.write(path + b"\0")' \
+    | rsync -a --from0 --files-from=- ./ "$TMP_GEN/"; then
+  rm -rf "$TMP_GEN"; fail "复制当前工作树的工程生成输入失败"
+fi
 if ! ( cd "$TMP_GEN" && "$XCODEGEN" generate --spec "$SPEC" >/dev/null 2>&1 ); then
   rm -rf "$TMP_GEN"; fail "临时目录内 xcodegen 生成失败"
 fi
@@ -98,7 +108,7 @@ ok "整个 .xcodeproj 目录与 project.yml 一致（Products 组规范化，其
 
 # ---------------------------------------------------------------------------
 # 完整流水线：需要完整 Xcode
-if [[ "$MODE" == "full" ]]; then
+if [[ "$MODE" != "static" ]]; then
   if [[ -n "${SIM_UDID:-}" ]]; then
     SIM_LINE="$(xcrun simctl list -j devices available | SIM_UDID="$SIM_UDID" python3 -c '
 import json, os, sys
@@ -151,12 +161,20 @@ if best:
     -only-testing:CreditCardManagerTests | tail -3
   ok "单元测试通过"
 
-  step "5/9 关键 UI 测试"
-  UI_ARGS=()
-  for t in $UI_TESTS; do UI_ARGS+=("-only-testing:$t"); done
-  xcodebuild test -project "$PROJECT" -scheme "$SCHEME" \
-    -destination "$DEST_SIM" -derivedDataPath "$DERIVED_DATA" "${UI_ARGS[@]}" | tail -3
-  ok "关键 UI 测试通过"
+  if [[ "$MODE" == "smoke" ]]; then
+    step "5/9 UI Smoke 测试"
+    UI_ARGS=()
+    for t in $SMOKE_UI_TESTS; do UI_ARGS+=("-only-testing:$t"); done
+    xcodebuild test -project "$PROJECT" -scheme "$SCHEME" \
+      -destination "$DEST_SIM" -derivedDataPath "$DERIVED_DATA" "${UI_ARGS[@]}" | tail -3
+    ok "UI Smoke 测试通过"
+  else
+    step "5/9 全部 UI 测试"
+    xcodebuild test -project "$PROJECT" -scheme "$SCHEME" \
+      -destination "$DEST_SIM" -derivedDataPath "$DERIVED_DATA" \
+      -only-testing:CreditCardManagerUITests | tail -3
+    ok "全部 UI 测试通过"
+  fi
 
   step "6/9 Release 无签名构建"
   xcodebuild build -project "$PROJECT" -scheme "$SCHEME" -configuration Release \
@@ -229,4 +247,9 @@ if ! git diff --check; then
 fi
 ok "无空白/冲突标记问题"
 
-printf '\n\033[1;32m全部 CI 检查通过%s\033[0m\n' "$([[ "$MODE" == "static" ]] && echo '（静态子集）' || echo '')"
+case "$MODE" in
+  static) SUFFIX="（静态子集）" ;;
+  smoke)  SUFFIX="（Smoke 快速模式）" ;;
+  *)      SUFFIX="" ;;
+esac
+printf '\n\033[1;32m全部 CI 检查通过%s\033[0m\n' "$SUFFIX"

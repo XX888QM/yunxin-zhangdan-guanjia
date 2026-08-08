@@ -5,8 +5,13 @@ enum BillKind: String, CaseIterable, Sendable { case creditCard, life }
 enum AmountMode: String, CaseIterable, Sendable { case perOccurrence, fixed }
 enum RecurrenceUnit: String, CaseIterable, Sendable { case none, day, week, month, year }
 
+enum PaymentRecordSource: String, Codable, Sendable {
+    case manual
+    case migratedAggregate
+}
+
 enum BillCategory: String, CaseIterable, Sendable {
-    case creditCard, phone, broadband, rent, property, insurance, custom
+    case creditCard, phone, broadband, rent, property, insurance, mortgage, carLoan, custom
 }
 
 enum AppSchemaV1: VersionedSchema {
@@ -396,13 +401,227 @@ enum AppSchemaV2: VersionedSchema {
     }
 }
 
-typealias CreditCard = AppSchemaV2.CreditCard
-typealias BillPlan = AppSchemaV2.BillPlan
-typealias Bill = AppSchemaV2.Bill
+/// 逐笔还款台账。`Bill.paidAmount` 仍作为状态、统计和通知的兼容缓存，
+/// 所有新还款写入必须由 `PaymentRecordCoordinator` 在同一 save 边界内同步两者。
+enum AppSchemaV3: VersionedSchema {
+    static let versionIdentifier = Schema.Version(3, 0, 0)
+    static var models: [any PersistentModel.Type] {
+        [CreditCard.self, BillPlan.self, Bill.self, PaymentRecord.self]
+    }
+
+    @Model final class CreditCard {
+        @Attribute(.unique) var id: UUID
+        var bankName: String
+        var nickname: String
+        var lastFour: String?
+        var creditLimit: Decimal?
+        var statementDay: Int
+        var dueDay: Int
+        var colorName: String
+        @Relationship(deleteRule: .cascade, inverse: \Bill.card) var bills: [Bill] = []
+
+        init(
+            id: UUID = UUID(),
+            bankName: String,
+            nickname: String,
+            lastFour: String? = nil,
+            creditLimit: Decimal? = nil,
+            statementDay: Int,
+            dueDay: Int,
+            colorName: String = "blue"
+        ) {
+            self.id = id
+            self.bankName = bankName
+            self.nickname = nickname
+            self.lastFour = lastFour
+            self.creditLimit = creditLimit
+            self.statementDay = statementDay
+            self.dueDay = dueDay
+            self.colorName = colorName
+        }
+    }
+
+    @Model final class BillPlan {
+        @Attribute(.unique) var id: UUID
+        var title: String
+        var kindRaw: String
+        var categoryRaw: String
+        var amountModeRaw: String
+        var fixedAmount: Decimal?
+        var startDate: Date
+        var recurrenceUnitRaw: String
+        var recurrenceInterval: Int
+        var reminderOffsetsRaw: String
+        var reminderHour: Int
+        var reminderMinute: Int
+        var isActive: Bool
+        var note: String?
+        var bankCardNumber: String?
+        var payeeName: String?
+        var scheduleEffectiveDate: Date = Date.distantPast
+        var scheduleBaseIndex: Int = 0
+        var card: CreditCard?
+        @Relationship(deleteRule: .nullify, inverse: \Bill.plan) var bills: [Bill] = []
+
+        init(
+            id: UUID = UUID(),
+            title: String,
+            kind: BillKind,
+            category: BillCategory,
+            amountMode: AmountMode,
+            fixedAmount: Decimal?,
+            startDate: Date,
+            recurrenceUnit: RecurrenceUnit,
+            recurrenceInterval: Int,
+            reminderOffsets: [Int] = [7, 3, 1, 0],
+            reminderHour: Int = 9,
+            reminderMinute: Int = 0,
+            isActive: Bool = true,
+            note: String? = nil,
+            bankCardNumber: String? = nil,
+            payeeName: String? = nil,
+            card: CreditCard? = nil,
+            scheduleEffectiveDate: Date? = nil,
+            scheduleBaseIndex: Int = 0
+        ) {
+            self.id = id
+            self.title = title
+            kindRaw = kind.rawValue
+            categoryRaw = category.rawValue
+            amountModeRaw = amountMode.rawValue
+            self.fixedAmount = fixedAmount
+            self.startDate = startDate
+            recurrenceUnitRaw = recurrenceUnit.rawValue
+            self.recurrenceInterval = recurrenceInterval
+            reminderOffsetsRaw = reminderOffsets.sorted(by: >).map(String.init).joined(separator: ",")
+            self.reminderHour = reminderHour
+            self.reminderMinute = reminderMinute
+            self.isActive = isActive
+            self.note = note
+            self.bankCardNumber = bankCardNumber
+            self.payeeName = payeeName
+            self.card = card
+            self.scheduleEffectiveDate = scheduleEffectiveDate ?? startDate
+            self.scheduleBaseIndex = scheduleBaseIndex
+        }
+    }
+
+    @Model final class Bill {
+        @Attribute(.unique) var id: UUID
+        var billingMonth: Date
+        var amount: Decimal
+        var paidAmount: Decimal
+        var dueDate: Date
+        var note: String?
+        var title: String?
+        var categoryRaw: String = BillCategory.creditCard.rawValue
+        var amountPending: Bool = false
+        var isEdited: Bool = false
+        var isSkipped: Bool = false
+        var occurrenceIndex: Int = -1
+        var scheduledDueDate: Date = Date.distantPast
+        @Attribute(.unique) var occurrenceKey: String = UUID().uuidString
+        var createdAt: Date = Date.distantPast
+        var updatedAt: Date = Date.distantPast
+        var plan: BillPlan?
+        var card: CreditCard?
+        @Relationship(deleteRule: .cascade, inverse: \PaymentRecord.bill)
+        var payments: [PaymentRecord] = []
+
+        init(
+            id: UUID = UUID(),
+            billingMonth: Date,
+            amount: Decimal,
+            paidAmount: Decimal = 0,
+            dueDate: Date,
+            note: String? = nil,
+            title: String? = nil,
+            category: BillCategory = .creditCard,
+            amountPending: Bool = false,
+            isEdited: Bool = false,
+            isSkipped: Bool = false,
+            occurrenceIndex: Int = -1,
+            scheduledDueDate: Date? = nil,
+            occurrenceKey: String? = nil,
+            createdAt: Date = Date(),
+            updatedAt: Date? = nil,
+            plan: BillPlan? = nil,
+            card: CreditCard?
+        ) {
+            self.id = id
+            self.billingMonth = billingMonth
+            self.amount = amount
+            self.paidAmount = paidAmount
+            self.dueDate = dueDate
+            self.note = note
+            self.title = title
+            categoryRaw = category.rawValue
+            self.amountPending = amountPending
+            self.isEdited = isEdited
+            self.isSkipped = isSkipped
+            self.occurrenceIndex = occurrenceIndex
+            self.scheduledDueDate = scheduledDueDate ?? dueDate
+            self.occurrenceKey = occurrenceKey ?? Self.legacyOccurrenceKey(id: id)
+            self.createdAt = createdAt
+            self.updatedAt = updatedAt ?? createdAt
+            self.plan = plan
+            self.card = card
+        }
+
+        static func legacyOccurrenceKey(id: UUID) -> String {
+            "legacy:\(id.uuidString)"
+        }
+
+        static func occurrenceKey(planID: UUID, index: Int) -> String {
+            "\(planID.uuidString):\(index)"
+        }
+    }
+
+    @Model final class PaymentRecord {
+        @Attribute(.unique) var id: UUID
+        var amount: Decimal
+        /// 旧版只存了累计已还，无法反推真实还款日；迁移记录因此为 nil。
+        var paidAt: Date?
+        var note: String?
+        var sourceRaw: String
+        /// 软撤销：保留历史，但不再计入 `Bill.paidAmount`。
+        var voidedAt: Date?
+        var createdAt: Date
+        var updatedAt: Date
+        var bill: Bill?
+
+        init(
+            id: UUID = UUID(),
+            amount: Decimal,
+            paidAt: Date?,
+            note: String? = nil,
+            source: PaymentRecordSource = .manual,
+            voidedAt: Date? = nil,
+            createdAt: Date = Date(),
+            updatedAt: Date? = nil,
+            bill: Bill?
+        ) {
+            self.id = id
+            self.amount = amount
+            self.paidAt = paidAt
+            self.note = note
+            sourceRaw = source.rawValue
+            self.voidedAt = voidedAt
+            self.createdAt = createdAt
+            self.updatedAt = updatedAt ?? createdAt
+            self.bill = bill
+        }
+    }
+}
+
+typealias CreditCard = AppSchemaV3.CreditCard
+typealias BillPlan = AppSchemaV3.BillPlan
+typealias Bill = AppSchemaV3.Bill
+typealias PaymentRecord = AppSchemaV3.PaymentRecord
 
 enum AppSchemaMigrationPlan: SchemaMigrationPlan {
     static var schemas: [any VersionedSchema.Type] {
-        [AppSchemaV1.self, AppSchemaV1_5.self, AppSchemaV2.self]
+        [AppSchemaV1.self, AppSchemaV1_5.self, AppSchemaV2.self, AppSchemaV3.self]
     }
 
     static let prepareV2OccurrenceIdentity = MigrationStage.custom(
@@ -419,8 +638,17 @@ enum AppSchemaMigrationPlan: SchemaMigrationPlan {
         toVersion: AppSchemaV2.self
     )
 
+    static let addPaymentLedger = MigrationStage.custom(
+        fromVersion: AppSchemaV2.self,
+        toVersion: AppSchemaV3.self,
+        willMigrate: nil,
+        didMigrate: { context in
+            try AppSchemaMigration.populatePaymentLedger(in: context)
+        }
+    )
+
     static var stages: [MigrationStage] {
-        [prepareV2OccurrenceIdentity, finalizeV2]
+        [prepareV2OccurrenceIdentity, finalizeV2, addPaymentLedger]
     }
 }
 
@@ -467,6 +695,24 @@ enum AppSchemaMigration {
             bill.occurrenceKey = "legacy:\(bill.id.uuidString)"
             bill.createdAt = migratedAt
             bill.updatedAt = migratedAt
+        }
+        try context.save()
+    }
+
+    /// V2 只有累计已还金额，无法还原历史分笔和日期。
+    /// 每笔已还账单只生成一条「升级前累计」，原金额不变、日期明确为未知。
+    static func populatePaymentLedger(in context: ModelContext) throws {
+        let migratedAt = Date()
+        let bills = try context.fetch(FetchDescriptor<AppSchemaV3.Bill>())
+        for bill in bills where bill.paidAmount > 0 && bill.payments.isEmpty {
+            context.insert(AppSchemaV3.PaymentRecord(
+                amount: bill.paidAmount,
+                paidAt: nil,
+                source: .migratedAggregate,
+                createdAt: migratedAt,
+                updatedAt: migratedAt,
+                bill: bill
+            ))
         }
         try context.save()
     }
@@ -558,4 +804,13 @@ extension Bill {
             card: plan.card
         )
     }
+}
+
+extension PaymentRecord {
+    var source: PaymentRecordSource {
+        get { PaymentRecordSource(rawValue: sourceRaw) ?? .manual }
+        set { sourceRaw = newValue.rawValue }
+    }
+
+    var isVoided: Bool { voidedAt != nil }
 }

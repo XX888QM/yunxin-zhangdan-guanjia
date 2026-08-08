@@ -33,6 +33,7 @@ final class PersistenceTests: XCTestCase {
             for: CreditCard.self,
             Bill.self,
             BillPlan.self,
+            PaymentRecord.self,
             configurations: ModelConfiguration(isStoredInMemoryOnly: true)
         )
         let context = container.mainContext
@@ -70,6 +71,7 @@ final class PersistenceTests: XCTestCase {
             for: CreditCard.self,
             Bill.self,
             BillPlan.self,
+            PaymentRecord.self,
             configurations: ModelConfiguration(isStoredInMemoryOnly: true)
         )
         let context = container.mainContext
@@ -136,7 +138,7 @@ final class PersistenceTests: XCTestCase {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = TimeZone(identifier: "GMT")!
         let container = try ModelContainer(
-            for: CreditCard.self, Bill.self, BillPlan.self,
+            for: CreditCard.self, Bill.self, BillPlan.self, PaymentRecord.self,
             configurations: ModelConfiguration(isStoredInMemoryOnly: true)
         )
         let context = container.mainContext
@@ -168,7 +170,7 @@ final class PersistenceTests: XCTestCase {
     @MainActor
     func testBackupRoundTripPreservesLegacyCreditCardBillIdentity() throws {
         let source = try ModelContainer(
-            for: CreditCard.self, Bill.self, BillPlan.self,
+            for: CreditCard.self, Bill.self, BillPlan.self, PaymentRecord.self,
             configurations: ModelConfiguration(isStoredInMemoryOnly: true)
         )
         let sourceContext = source.mainContext
@@ -192,7 +194,7 @@ final class PersistenceTests: XCTestCase {
         let data = try BillBackupService.exportData(modelContext: sourceContext, now: Date())
         let document = try BillBackupService.decode(data)
         let target = try ModelContainer(
-            for: CreditCard.self, Bill.self, BillPlan.self,
+            for: CreditCard.self, Bill.self, BillPlan.self, PaymentRecord.self,
             configurations: ModelConfiguration(isStoredInMemoryOnly: true)
         )
         let targetContext = target.mainContext
@@ -209,7 +211,7 @@ final class PersistenceTests: XCTestCase {
     @MainActor
     func testBackupRoundTripPreservesEditedPlanScheduleIdentity() throws {
         let source = try ModelContainer(
-            for: CreditCard.self, Bill.self, BillPlan.self,
+            for: CreditCard.self, Bill.self, BillPlan.self, PaymentRecord.self,
             configurations: ModelConfiguration(isStoredInMemoryOnly: true)
         )
         let sourceContext = source.mainContext
@@ -245,7 +247,7 @@ final class PersistenceTests: XCTestCase {
         let data = try BillBackupService.exportData(modelContext: sourceContext, now: Date())
         let document = try BillBackupService.decode(data)
         let target = try ModelContainer(
-            for: CreditCard.self, Bill.self, BillPlan.self,
+            for: CreditCard.self, Bill.self, BillPlan.self, PaymentRecord.self,
             configurations: ModelConfiguration(isStoredInMemoryOnly: true)
         )
         XCTAssertEqual(
@@ -284,7 +286,7 @@ final class PersistenceTests: XCTestCase {
 
         do {
             let container = try ModelContainer(
-                for: Schema(versionedSchema: AppSchemaV2.self),
+            for: Schema(versionedSchema: AppSchemaV3.self),
                 configurations: [ModelConfiguration(url: storeURL)]
             )
             let context = container.mainContext
@@ -299,7 +301,7 @@ final class PersistenceTests: XCTestCase {
         }
 
         let container = try ModelContainer(
-            for: Schema(versionedSchema: AppSchemaV2.self),
+            for: Schema(versionedSchema: AppSchemaV3.self),
             configurations: [ModelConfiguration(url: storeURL)]
         )
         let context = container.mainContext
@@ -330,7 +332,7 @@ final class PersistenceTests: XCTestCase {
         )
 
         let reopened = try ModelContainer(
-            for: Schema(versionedSchema: AppSchemaV2.self),
+            for: Schema(versionedSchema: AppSchemaV3.self),
             configurations: [ModelConfiguration(url: storeURL)]
         )
         let rc = reopened.mainContext
@@ -369,7 +371,7 @@ final class PersistenceTests: XCTestCase {
         )
 
         let container = try ModelContainer(
-            for: Schema(versionedSchema: AppSchemaV2.self),
+            for: Schema(versionedSchema: AppSchemaV3.self),
             configurations: [ModelConfiguration(url: storeURL)]
         )
         let context = container.mainContext
@@ -400,7 +402,7 @@ final class PersistenceTests: XCTestCase {
         XCTAssertEqual(Set(afterReconcile.map(\.occurrenceKey)).count, afterReconcile.count, "occurrenceKey 全局唯一")
 
         let reopened = try ModelContainer(
-            for: Schema(versionedSchema: AppSchemaV2.self),
+                for: Schema(versionedSchema: AppSchemaV3.self),
             configurations: [ModelConfiguration(url: storeURL)]
         )
         let reopenedBills = try reopened.mainContext.fetch(FetchDescriptor<Bill>())
@@ -413,7 +415,7 @@ final class PersistenceTests: XCTestCase {
     func testV1BackupRestoreIsIdempotent() throws {
         let cal = gregorianUTC()
         let container = try ModelContainer(
-            for: CreditCard.self, Bill.self, BillPlan.self,
+            for: CreditCard.self, Bill.self, BillPlan.self, PaymentRecord.self,
             configurations: ModelConfiguration(isStoredInMemoryOnly: true)
         )
         let context = container.mainContext
@@ -448,7 +450,7 @@ final class PersistenceTests: XCTestCase {
     func testV1BackupIntoExistingV2PlanDoesNotBlockCurrentSegment() throws {
         let cal = gregorianUTC()
         let container = try ModelContainer(
-            for: CreditCard.self, Bill.self, BillPlan.self,
+            for: CreditCard.self, Bill.self, BillPlan.self, PaymentRecord.self,
             configurations: ModelConfiguration(isStoredInMemoryOnly: true)
         )
         let context = container.mainContext
@@ -500,7 +502,7 @@ final class PersistenceTests: XCTestCase {
     func testReconcileSaveFailureLeavesNoDirtyLegacyIdentityChanges() throws {
         let cal = gregorianUTC()
         let container = try ModelContainer(
-            for: CreditCard.self, Bill.self, BillPlan.self,
+            for: CreditCard.self, Bill.self, BillPlan.self, PaymentRecord.self,
             configurations: ModelConfiguration(isStoredInMemoryOnly: true)
         )
         let context = container.mainContext
@@ -662,6 +664,7 @@ final class PersistenceTests: XCTestCase {
             for: CreditCard.self,
             Bill.self,
             BillPlan.self,
+            PaymentRecord.self,
             configurations: configuration
         )
         let context = container.mainContext
@@ -706,6 +709,7 @@ final class PersistenceTests: XCTestCase {
             for: CreditCard.self,
             Bill.self,
             BillPlan.self,
+            PaymentRecord.self,
             configurations: ModelConfiguration(isStoredInMemoryOnly: true)
         )
         let context = container.mainContext
@@ -766,6 +770,7 @@ final class PersistenceTests: XCTestCase {
                 for: CreditCard.self,
                 Bill.self,
                 BillPlan.self,
+                PaymentRecord.self,
                 configurations: configuration
             )
             let card = CreditCard(
@@ -816,6 +821,7 @@ final class PersistenceTests: XCTestCase {
             for: CreditCard.self,
             Bill.self,
             BillPlan.self,
+            PaymentRecord.self,
             configurations: configuration
         )
         let storedCard = try XCTUnwrap(
@@ -889,6 +895,7 @@ final class PersistenceTests: XCTestCase {
                 for: CreditCard.self,
                 Bill.self,
                 BillPlan.self,
+                PaymentRecord.self,
                 configurations: configuration
             )
             let context = container.mainContext
@@ -931,6 +938,7 @@ final class PersistenceTests: XCTestCase {
             for: CreditCard.self,
             Bill.self,
             BillPlan.self,
+            PaymentRecord.self,
             configurations: ModelConfiguration(url: storeURL)
         )
         XCTAssertEqual(try reopened.mainContext.fetchCount(FetchDescriptor<CreditCard>()), 0)
@@ -955,6 +963,7 @@ final class PersistenceTests: XCTestCase {
             for: CreditCard.self,
             Bill.self,
             BillPlan.self,
+            PaymentRecord.self,
             configurations: ModelConfiguration(isStoredInMemoryOnly: true)
         )
         let context = container.mainContext
@@ -1017,6 +1026,7 @@ final class PersistenceTests: XCTestCase {
             for: CreditCard.self,
             Bill.self,
             BillPlan.self,
+            PaymentRecord.self,
             configurations: ModelConfiguration(isStoredInMemoryOnly: true)
         )
         let context = container.mainContext
@@ -1061,6 +1071,7 @@ final class PersistenceTests: XCTestCase {
             for: CreditCard.self,
             Bill.self,
             BillPlan.self,
+            PaymentRecord.self,
             configurations: ModelConfiguration(isStoredInMemoryOnly: true)
         )
         let context = container.mainContext
@@ -1101,6 +1112,12 @@ final class PersistenceTests: XCTestCase {
             remainingBill.id
         ])
         let scheduler = NotificationScheduler(center: center)
+        let originalDueDate = skippedBill.dueDate
+        let originalScheduledDueDate = skippedBill.scheduledDueDate
+        let originalOccurrenceIndex = skippedBill.occurrenceIndex
+        let originalOccurrenceKey = skippedBill.occurrenceKey
+        let originalPaidAmount = skippedBill.paidAmount
+        let originalEdited = skippedBill.isEdited
 
         try await BillOccurrenceSkipping.skip(
             skippedBill,
@@ -1111,6 +1128,12 @@ final class PersistenceTests: XCTestCase {
         XCTAssertEqual(try context.fetchCount(FetchDescriptor<BillPlan>()), 1)
         XCTAssertEqual(try context.fetchCount(FetchDescriptor<Bill>()), 2)
         XCTAssertTrue(skippedBill.isSkipped)
+        XCTAssertEqual(skippedBill.dueDate, originalDueDate)
+        XCTAssertEqual(skippedBill.scheduledDueDate, originalScheduledDueDate)
+        XCTAssertEqual(skippedBill.occurrenceIndex, originalOccurrenceIndex)
+        XCTAssertEqual(skippedBill.occurrenceKey, originalOccurrenceKey)
+        XCTAssertEqual(skippedBill.paidAmount, originalPaidAmount)
+        XCTAssertEqual(skippedBill.isEdited, originalEdited)
         XCTAssertTrue(center.pending.allSatisfy {
             $0.identifier.contains(remainingBill.id.uuidString)
         })
@@ -1125,6 +1148,187 @@ final class PersistenceTests: XCTestCase {
         XCTAssertFalse(center.pending.isEmpty)
         XCTAssertFalse(center.events.contains("removeAllPending"))
         XCTAssertFalse(center.events.contains("removeAllDelivered"))
+    }
+
+    @MainActor
+    func testRestoringPlannedOccurrenceKeepsIdentityAndReschedulesIt() async throws {
+        let container = try ModelContainer(
+            for: CreditCard.self,
+            Bill.self,
+            BillPlan.self,
+            PaymentRecord.self,
+            configurations: ModelConfiguration(isStoredInMemoryOnly: true)
+        )
+        let context = container.mainContext
+        let plan = BillPlan(
+            title: "房租",
+            kind: .life,
+            category: .rent,
+            amountMode: .fixed,
+            fixedAmount: 6_500,
+            startDate: Date(),
+            recurrenceUnit: .month,
+            recurrenceInterval: 1
+        )
+        let restoredBill = Bill(
+            billingMonth: Date(),
+            amount: 6_500,
+            dueDate: Calendar.current.date(byAdding: .day, value: 20, to: Date())!,
+            isSkipped: true,
+            occurrenceIndex: 0,
+            occurrenceKey: Bill.occurrenceKey(planID: plan.id, index: 0),
+            plan: plan,
+            card: nil
+        )
+        let remainingBill = Bill(
+            billingMonth: Date(),
+            amount: 6_500,
+            dueDate: Calendar.current.date(byAdding: .day, value: 50, to: Date())!,
+            occurrenceIndex: 1,
+            occurrenceKey: Bill.occurrenceKey(planID: plan.id, index: 1),
+            plan: plan,
+            card: nil
+        )
+        context.insert(plan)
+        context.insert(restoredBill)
+        context.insert(remainingBill)
+        try context.save()
+        let center = OrderedNotificationCenterClient(pendingBillIDs: [remainingBill.id])
+        let scheduler = NotificationScheduler(center: center)
+        let originalDueDate = restoredBill.dueDate
+        let originalScheduledDueDate = restoredBill.scheduledDueDate
+        let originalOccurrenceIndex = restoredBill.occurrenceIndex
+        let originalOccurrenceKey = restoredBill.occurrenceKey
+        let originalPaidAmount = restoredBill.paidAmount
+        let originalEdited = restoredBill.isEdited
+
+        try await BillOccurrenceSkipping.restore(
+            restoredBill,
+            modelContext: context,
+            notificationScheduler: scheduler
+        )
+
+        XCTAssertFalse(restoredBill.isSkipped)
+        XCTAssertEqual(restoredBill.dueDate, originalDueDate)
+        XCTAssertEqual(restoredBill.scheduledDueDate, originalScheduledDueDate)
+        XCTAssertEqual(restoredBill.occurrenceIndex, originalOccurrenceIndex)
+        XCTAssertEqual(restoredBill.occurrenceKey, originalOccurrenceKey)
+        XCTAssertEqual(restoredBill.paidAmount, originalPaidAmount)
+        XCTAssertEqual(restoredBill.isEdited, originalEdited)
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<BillPlan>()), 1)
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<Bill>()), 2)
+        XCTAssertTrue(center.pending.contains {
+            $0.identifier.contains(restoredBill.id.uuidString)
+        })
+        XCTAssertTrue(center.pending.contains {
+            $0.identifier.contains(remainingBill.id.uuidString)
+        })
+        XCTAssertFalse(center.events.contains("removeAllPending"))
+        XCTAssertFalse(center.events.contains("removeAllDelivered"))
+    }
+
+    @MainActor
+    func testSkipAndRestoreSaveFailuresRestoreMaterializedFieldsWithoutTouchingNotifications() async throws {
+        let container = try ModelContainer(
+            for: CreditCard.self,
+            Bill.self,
+            BillPlan.self,
+            PaymentRecord.self,
+            configurations: ModelConfiguration(isStoredInMemoryOnly: true)
+        )
+        let context = container.mainContext
+        let plan = BillPlan(
+            title: "房租",
+            kind: .life,
+            category: .rent,
+            amountMode: .fixed,
+            fixedAmount: 6_500,
+            startDate: Date(),
+            recurrenceUnit: .month,
+            recurrenceInterval: 1
+        )
+        let originalUpdatedAt = Date(timeIntervalSince1970: 1_700_000_000)
+        let skippableBill = Bill(
+            billingMonth: Date(),
+            amount: 6_500,
+            dueDate: Calendar.current.date(byAdding: .day, value: 20, to: Date())!,
+            occurrenceIndex: 0,
+            occurrenceKey: Bill.occurrenceKey(planID: plan.id, index: 0),
+            createdAt: originalUpdatedAt,
+            updatedAt: originalUpdatedAt,
+            plan: plan,
+            card: nil
+        )
+        let restorableBill = Bill(
+            billingMonth: Date(),
+            amount: 6_500,
+            dueDate: Calendar.current.date(byAdding: .day, value: 50, to: Date())!,
+            isSkipped: true,
+            occurrenceIndex: 1,
+            occurrenceKey: Bill.occurrenceKey(planID: plan.id, index: 1),
+            createdAt: originalUpdatedAt,
+            updatedAt: originalUpdatedAt,
+            plan: plan,
+            card: nil
+        )
+        context.insert(plan)
+        context.insert(skippableBill)
+        context.insert(restorableBill)
+        try context.save()
+        let center = OrderedNotificationCenterClient(pendingBillIDs: [skippableBill.id])
+        let scheduler = NotificationScheduler(center: center)
+        let skippableIdentity = (
+            skippableBill.dueDate,
+            skippableBill.scheduledDueDate,
+            skippableBill.occurrenceIndex,
+            skippableBill.occurrenceKey
+        )
+        let restorableIdentity = (
+            restorableBill.dueDate,
+            restorableBill.scheduledDueDate,
+            restorableBill.occurrenceIndex,
+            restorableBill.occurrenceKey
+        )
+
+        do {
+            try await BillOccurrenceSkipping.skip(
+                skippableBill,
+                modelContext: context,
+                notificationScheduler: scheduler,
+                save: { throw PersistenceTestError.saveFailed }
+            )
+            XCTFail("跳过保存失败时应该抛出错误")
+        } catch {
+            XCTAssertEqual(error as? PersistenceTestError, .saveFailed)
+        }
+
+        XCTAssertFalse(skippableBill.isSkipped)
+        XCTAssertEqual(skippableBill.updatedAt, originalUpdatedAt)
+        XCTAssertEqual(skippableBill.dueDate, skippableIdentity.0)
+        XCTAssertEqual(skippableBill.scheduledDueDate, skippableIdentity.1)
+        XCTAssertEqual(skippableBill.occurrenceIndex, skippableIdentity.2)
+        XCTAssertEqual(skippableBill.occurrenceKey, skippableIdentity.3)
+
+        do {
+            try await BillOccurrenceSkipping.restore(
+                restorableBill,
+                modelContext: context,
+                notificationScheduler: scheduler,
+                save: { throw PersistenceTestError.saveFailed }
+            )
+            XCTFail("恢复保存失败时应该抛出错误")
+        } catch {
+            XCTAssertEqual(error as? PersistenceTestError, .saveFailed)
+        }
+
+        XCTAssertTrue(restorableBill.isSkipped)
+        XCTAssertEqual(restorableBill.updatedAt, originalUpdatedAt)
+        XCTAssertEqual(restorableBill.dueDate, restorableIdentity.0)
+        XCTAssertEqual(restorableBill.scheduledDueDate, restorableIdentity.1)
+        XCTAssertEqual(restorableBill.occurrenceIndex, restorableIdentity.2)
+        XCTAssertEqual(restorableBill.occurrenceKey, restorableIdentity.3)
+        XCTAssertTrue(center.events.isEmpty)
+        XCTAssertTrue(center.removedDeliveredIDs.isEmpty)
     }
 }
 

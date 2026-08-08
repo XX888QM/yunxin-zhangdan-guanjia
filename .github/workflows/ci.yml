@@ -14,11 +14,14 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # 托管 runner 上不保证有目标 Xcode 26.6，因此只跑不依赖 xcodebuild 的静态检查：
-  # 脚本自测、固定版本 XcodeGen 重新生成并验证工程一致性、隐私清单语义、App Icon、git diff --check。
-  static-checks:
-    name: 静态检查（托管 runner）
-    runs-on: macos-latest
+  # 托管 macOS 26 镜像包含 Xcode 26.6 和 iOS Simulator；完整任务始终运行，
+  # 因此工作流成功代表构建、全部单元/UI 测试、Release 构建和静态检查都通过。
+  full-tests:
+    name: 完整构建与测试（GitHub 托管 macOS 26）
+    runs-on: macos-26
+    timeout-minutes: 60
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -37,33 +40,6 @@ jobs:
 
       - name: 脚本级自测（pbxproj 规范化组件）
         run: bash Scripts/ci.sh --self-test
-
-      - name: 静态检查（Scripts/ci.sh --static-only）
-        env:
-          DIFF_BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
-        run: bash Scripts/ci.sh --static-only
-
-  # 完整 Debug 构建、全部单元测试、关键 UI 测试、Release 无签名构建，需要完整 Xcode 26.6。
-  # 只在受信任的内部事件上运行（避免 fork PR 在自托管 Mac 上执行任意代码），并需仓库变量 HAS_SELF_HOSTED
-  # 显式开启；未配置自托管 runner 时本 job 直接跳过、不阻塞工作流。
-  full-tests:
-    name: 完整构建与测试（自托管 macOS + Xcode 26.6）
-    needs: static-checks
-    if: >-
-      ${{
-        vars.HAS_SELF_HOSTED == 'true' &&
-        (
-          github.event_name == 'push' ||
-          github.event.pull_request.head.repo.full_name == github.repository
-        )
-      }}
-    runs-on: [self-hosted, macOS, xcode-26.6]
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          persist-credentials: false
-          fetch-depth: 0
 
       - name: 完整 CI（Scripts/ci.sh）
         env:

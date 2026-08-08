@@ -11,7 +11,7 @@
 | UI / 数据 | SwiftUI / SwiftData |
 | 系统能力 | UserNotifications / LocalAuthentication |
 | Bundle ID | `com.yunxin.creditcardmanager` |
-| 版本 | `1.1.0 (3)` |
+| 版本 | `1.0.2 (3)` |
 | 设备方向 | iPhone 竖屏 |
 
 除 Apple 系统框架外，项目没有第三方运行时或测试依赖。`project.yml` 是工程配置的事实来源，显式固定 Xcode 版本、工程格式和中文产品名，避免不同 XcodeGen 默认值产生无关工程差异；生成的 `CreditCardManager.xcodeproj` 一并纳入 Git，方便直接打开。
@@ -67,15 +67,16 @@ xcodebuild build \
 
 ### 统一 CI 脚本
 
-本地与 CI 用同一入口 `Scripts/ci.sh`，依次执行：临时目录内全新 `xcodegen generate` 后对整个 `.xcodeproj` 目录递归比对（Products 组按 locale 规范化，其余字节严格，含文件增删）、Debug 模拟器构建、全部单元测试、关键 UI 测试、Release 无签名构建、`PrivacyInfo.xcprivacy` 语义校验、App Icon 检查、`git diff --check`。
+本地与 CI 用同一入口 `Scripts/ci.sh`，依次执行：把当前工作树中已跟踪及未忽略的未跟踪文件复制到临时目录（排除 `.git`、生成的 `.xcodeproj` 和 `.gitignore` 已排除的 DerivedData 等产物），全新 `xcodegen generate` 后对整个 `.xcodeproj` 目录递归比对（Products 组按 locale 规范化，其余字节严格，含文件增删）、Debug 模拟器构建、全部单元测试、全部 UI 测试、Release 无签名构建、`PrivacyInfo.xcprivacy` 语义校验、App Icon 检查、`git diff --check`。
 
 ```bash
-bash Scripts/ci.sh                # 完整流水线（需完整 Xcode）
+bash Scripts/ci.sh                # 完整流水线（默认跑全部 UI 测试，需完整 Xcode）
+bash Scripts/ci.sh --smoke        # 快速流水线（仅跑代表性 UI 测试，其余步骤不变）
 bash Scripts/ci.sh --static-only  # 只跑不依赖 xcodebuild 的静态检查
 bash Scripts/ci.sh --self-test    # 只跑脚本级自测（pbxproj 规范化与目录比对组件）
 ```
 
-模拟器选择：设 `SIM_UDID` 可显式指定某台模拟器；未设置时自动选中最新可用 iOS Runtime 上的 iPhone。用 `XCODEGEN` 指定 xcodegen 可执行文件、`DIFF_BASE` 指定 `git diff --check` 的基线 commit。GitHub Actions（`.github/workflows/ci.yml`）在托管 runner 跑 `--static-only`；完整构建测试走自托管 macOS runner，用仓库变量 `HAS_SELF_HOSTED=true` 开启（详见发布流程 `docs/RELEASE_CHECKLIST.md`）。
+模拟器选择：设 `SIM_UDID` 可显式指定某台模拟器；未设置时自动选中最新可用 iOS Runtime 上的 iPhone。用 `XCODEGEN` 指定 xcodegen 可执行文件、`DIFF_BASE` 指定 `git diff --check` 的基线 commit。GitHub Actions（`.github/workflows/ci.yml`）固定使用 GitHub 托管 `macos-26` 与 `/Applications/Xcode_26.6.app`，每次都跑完整脚本，不依赖自托管 runner 或仓库变量。工作流成功才表示完整构建与测试通过；`--smoke`、`--static-only` 只用于本地快速反馈，不能代替完整结果。
 
 日常调试推荐在 Xcode 中选择 `CreditCardManager` scheme 后运行。首次启动会请求通知权限；Face ID 仅在用户选择开启时触发身份验证。模拟器可测试界面和数据流程，Face ID、锁屏通知和后台交付应在真机复核。
 
@@ -214,4 +215,4 @@ UI 测试每次启动都会重置专用 UserDefaults suite，并使用内存数�
 
 ### 本地通知没有按预期显示
 
-先在设置页确认通知权限并发送 5 秒测试通知。专注模式、通知摘要、系统通知设置和用户修改系统时间都可能影响显示；本地通知属于 iOS 尽力交付，不应承诺绝对准时。
+先在设置页确认通知权限和提醒设置，再创建一笔临近到期的测试账单验证。专注模式、通知摘要、系统通知设置和用户修改系统时间都可能影响显示；本地通知属于 iOS 尽力交付，不应承诺绝对准时。

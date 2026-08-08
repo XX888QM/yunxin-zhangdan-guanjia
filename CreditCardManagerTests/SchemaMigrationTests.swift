@@ -4,7 +4,7 @@ import XCTest
 
 final class SchemaMigrationTests: XCTestCase {
     @MainActor
-    func testDiskStoreMigratesV1ToV2WithoutLosingDataOrRelationships() throws {
+    func testDiskStoreMigratesV1ToV3WithoutLosingDataOrRelationships() throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -87,11 +87,11 @@ final class SchemaMigrationTests: XCTestCase {
         }
 
         let migrated = try ModelContainer(
-            for: Schema(versionedSchema: AppSchemaV2.self),
+            for: Schema(versionedSchema: AppSchemaV3.self),
             migrationPlan: AppSchemaMigrationPlan.self,
             configurations: [ModelConfiguration(url: storeURL)]
         )
-        XCTAssertEqual(migrated.schema.version, AppSchemaV2.versionIdentifier)
+        XCTAssertEqual(migrated.schema.version, AppSchemaV3.versionIdentifier)
         let context = migrated.mainContext
         let cards = try context.fetch(FetchDescriptor<CreditCard>())
         let plans = try context.fetch(FetchDescriptor<BillPlan>())
@@ -161,27 +161,39 @@ final class SchemaMigrationTests: XCTestCase {
         XCTAssertEqual(loose.occurrenceIndex, -1)
         XCTAssertEqual(loose.occurrenceKey, Bill.legacyOccurrenceKey(id: looseBillID))
         XCTAssertEqual(Set(bills.map(\.occurrenceKey)).count, 2)
+        let payments = try context.fetch(FetchDescriptor<PaymentRecord>())
+        XCTAssertEqual(payments.count, 2)
+        let plannedPayment = try XCTUnwrap(payments.first { $0.bill?.id == plannedBillID })
+        XCTAssertEqual(plannedPayment.amount, 1_200)
+        XCTAssertEqual(plannedPayment.source, .migratedAggregate)
+        XCTAssertNil(plannedPayment.paidAt, "旧版没有还款日期，迁移不得伪造")
+        XCTAssertEqual(planned.payments.map(\.id), [plannedPayment.id])
+        let loosePayment = try XCTUnwrap(payments.first { $0.bill?.id == looseBillID })
+        XCTAssertEqual(loosePayment.amount, 88)
+        XCTAssertEqual(loosePayment.source, .migratedAggregate)
+        XCTAssertNil(loosePayment.paidAt)
     }
 
-    func testCurrentSchemaVersionIsTwoZeroZero() {
-        XCTAssertEqual(AppSchemaV2.versionIdentifier, Schema.Version(2, 0, 0))
-        XCTAssertEqual(Schema(versionedSchema: AppSchemaV2.self).version, Schema.Version(2, 0, 0))
+    func testCurrentSchemaVersionIsThreeZeroZero() {
+        XCTAssertEqual(AppSchemaV3.versionIdentifier, Schema.Version(3, 0, 0))
+        XCTAssertEqual(Schema(versionedSchema: AppSchemaV3.self).version, Schema.Version(3, 0, 0))
     }
 
     @MainActor
-    func testFreshStoreOpensAtSchemaVersionTwoZeroZero() throws {
+    func testFreshStoreOpensAtSchemaVersionThreeZeroZero() throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         let storeURL = directory.appendingPathComponent("CreditCardManager.store")
         let container = try ModelContainer(
-            for: Schema(versionedSchema: AppSchemaV2.self),
+            for: Schema(versionedSchema: AppSchemaV3.self),
             migrationPlan: AppSchemaMigrationPlan.self,
             configurations: [ModelConfiguration(url: storeURL)]
         )
-        XCTAssertEqual(container.schema.version, Schema.Version(2, 0, 0))
+        XCTAssertEqual(container.schema.version, Schema.Version(3, 0, 0))
         XCTAssertEqual(try container.mainContext.fetchCount(FetchDescriptor<Bill>()), 0)
+        XCTAssertEqual(try container.mainContext.fetchCount(FetchDescriptor<PaymentRecord>()), 0)
     }
 
     /// V1 用户改过计划日期/周期，历史账单不匹配当前规则，且旧 closest 算法会把两条历史账单
@@ -248,11 +260,11 @@ final class SchemaMigrationTests: XCTestCase {
         }
 
         let migrated = try ModelContainer(
-            for: Schema(versionedSchema: AppSchemaV2.self),
+            for: Schema(versionedSchema: AppSchemaV3.self),
             migrationPlan: AppSchemaMigrationPlan.self,
             configurations: [ModelConfiguration(url: storeURL)]
         )
-        XCTAssertEqual(migrated.schema.version, AppSchemaV2.versionIdentifier)
+        XCTAssertEqual(migrated.schema.version, AppSchemaV3.versionIdentifier)
         let context = migrated.mainContext
 
         // 迁移直后：两条历史账单被保留、日期不变、拿到互不冲突的顺序 index。
@@ -264,6 +276,10 @@ final class SchemaMigrationTests: XCTestCase {
         XCTAssertEqual(migratedA.scheduledDueDate, billADue, "历史真实日期不得被改写为当前规则日期")
         XCTAssertEqual(migratedA.amount, 1_000)
         XCTAssertEqual(migratedA.paidAmount, 200)
+        XCTAssertEqual(migratedA.payments.count, 1)
+        XCTAssertEqual(migratedA.payments.first?.amount, 200)
+        XCTAssertEqual(migratedA.payments.first?.source, .migratedAggregate)
+        XCTAssertNil(migratedA.payments.first?.paidAt)
         XCTAssertEqual(migratedA.plan?.id, planID)
         XCTAssertEqual(migratedB.dueDate, billBDue)
         XCTAssertEqual(migratedB.scheduledDueDate, billBDue)
@@ -297,7 +313,7 @@ final class SchemaMigrationTests: XCTestCase {
 
         // 重新打开 Store，结果保持。
         let reopened = try ModelContainer(
-            for: Schema(versionedSchema: AppSchemaV2.self),
+            for: Schema(versionedSchema: AppSchemaV3.self),
             migrationPlan: AppSchemaMigrationPlan.self,
             configurations: [ModelConfiguration(url: storeURL)]
         )
@@ -306,6 +322,77 @@ final class SchemaMigrationTests: XCTestCase {
         XCTAssertEqual(Set(reopenedBills.map(\.occurrenceKey)).count, reopenedBills.count)
         XCTAssertEqual(reopenedBills.first { $0.id == billAID }?.dueDate, billADue)
         XCTAssertEqual(reopenedBills.first { $0.id == billBID }?.dueDate, billBDue)
+        XCTAssertEqual(try reopened.mainContext.fetchCount(FetchDescriptor<PaymentRecord>()), 1)
+    }
+
+    @MainActor
+    func testDiskStoreMigratesV2AggregateToOneUnknownDatePaymentOnlyOnce() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let storeURL = directory.appendingPathComponent("CreditCardManager.store")
+        let billID = UUID()
+        let zeroBillID = UUID()
+
+        do {
+            let v2 = try ModelContainer(
+                for: Schema(versionedSchema: AppSchemaV2.self),
+                configurations: [ModelConfiguration(url: storeURL)]
+            )
+            let paidBill = AppSchemaV2.Bill(
+                id: billID,
+                billingMonth: date(2026, 7, 1),
+                amount: 1_000,
+                paidAmount: 350,
+                dueDate: date(2026, 7, 20),
+                title: "V2 部分还款",
+                category: .creditCard,
+                card: nil
+            )
+            let zeroBill = AppSchemaV2.Bill(
+                id: zeroBillID,
+                billingMonth: date(2026, 8, 1),
+                amount: 500,
+                dueDate: date(2026, 8, 20),
+                title: "V2 未还",
+                category: .custom,
+                card: nil
+            )
+            v2.mainContext.insert(paidBill)
+            v2.mainContext.insert(zeroBill)
+            try v2.mainContext.save()
+        }
+
+        var migratedPaymentID: UUID?
+        do {
+            let migrated = try ModelContainer(
+                for: Schema(versionedSchema: AppSchemaV3.self),
+                migrationPlan: AppSchemaMigrationPlan.self,
+                configurations: [ModelConfiguration(url: storeURL)]
+            )
+            let bills = try migrated.mainContext.fetch(FetchDescriptor<Bill>())
+            let payments = try migrated.mainContext.fetch(FetchDescriptor<PaymentRecord>())
+            XCTAssertEqual(bills.count, 2)
+            XCTAssertEqual(payments.count, 1, "只有 paidAmount > 0 的 V2 账单需生成历史累计")
+            let payment = try XCTUnwrap(payments.first)
+            migratedPaymentID = payment.id
+            XCTAssertEqual(payment.amount, 350)
+            XCTAssertEqual(payment.source, .migratedAggregate)
+            XCTAssertNil(payment.paidAt)
+            XCTAssertEqual(payment.bill?.id, billID)
+            XCTAssertEqual(bills.first { $0.id == billID }?.payments.map(\.id), [payment.id])
+            XCTAssertTrue(bills.first { $0.id == zeroBillID }?.payments.isEmpty == true)
+        }
+
+        let reopened = try ModelContainer(
+            for: Schema(versionedSchema: AppSchemaV3.self),
+            migrationPlan: AppSchemaMigrationPlan.self,
+            configurations: [ModelConfiguration(url: storeURL)]
+        )
+        let reopenedPayments = try reopened.mainContext.fetch(FetchDescriptor<PaymentRecord>())
+        XCTAssertEqual(reopenedPayments.map(\.id), [try XCTUnwrap(migratedPaymentID)])
+        XCTAssertEqual(reopenedPayments.first?.bill?.id, billID)
     }
 
     func testDataStoreFailureClassificationDistinguishesKnownFailures() {

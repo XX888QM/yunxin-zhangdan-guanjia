@@ -2,7 +2,7 @@ import SwiftData
 import XCTest
 @testable import CreditCardManager
 
-/// 真实 1.0.1 → 1.1.0 彩排用的自动化回归：磁盘 Store 迁移 + 旧版导出的 v1 JSON 回环。
+/// 真实旧版 → 当前 V3 彩排用的自动化回归：磁盘 Store 迁移 + 旧版导出的 v1 JSON 回环。
 /// Fixtures 必须作为测试 Bundle 资源（见 project.yml resources），缺失即失败，禁止 XCTSkip。
 final class MigrationRehearsalTests: XCTestCase {
     private let rentPlanID = UUID(uuidString: "E98A37FD-0342-478C-A729-69536CE2D429")!
@@ -51,7 +51,7 @@ final class MigrationRehearsalTests: XCTestCase {
 
             try autoreleasepool {
                 let container = try ModelContainer(
-                    for: Schema(versionedSchema: AppSchemaV2.self),
+                    for: Schema(versionedSchema: AppSchemaV3.self),
                     migrationPlan: AppSchemaMigrationPlan.self,
                     configurations: [ModelConfiguration(url: storeURL)]
                 )
@@ -147,7 +147,7 @@ final class MigrationRehearsalTests: XCTestCase {
             // 旧 ModelContainer 已离开作用域后再打开，避免同一 Store 被两个容器持有
             try autoreleasepool {
                 let reopened = try ModelContainer(
-                    for: Schema(versionedSchema: AppSchemaV2.self),
+                    for: Schema(versionedSchema: AppSchemaV3.self),
                     migrationPlan: AppSchemaMigrationPlan.self,
                     configurations: [ModelConfiguration(url: storeURL)]
                 )
@@ -161,7 +161,7 @@ final class MigrationRehearsalTests: XCTestCase {
         }
     }
 
-    // MARK: - v1 backup import / v2 export restore
+    // MARK: - v1 backup import / v3 export restore
 
     @MainActor
     func testRealV1BackupImportExportRoundTrip() throws {
@@ -179,11 +179,11 @@ final class MigrationRehearsalTests: XCTestCase {
             var sourceBillCount = 0
             var sourceBillSnapshots: [BillValueSnapshot] = []
             var sourceOccurrenceKeys: Set<String> = []
-            var v2Document: BillBackupDocumentModel!
+            var v3Document: BillBackupDocumentModel!
 
             try autoreleasepool {
                 let container = try ModelContainer(
-                    for: Schema(versionedSchema: AppSchemaV2.self),
+                    for: Schema(versionedSchema: AppSchemaV3.self),
                     configurations: [ModelConfiguration(url: storeURL)]
                 )
                 let context = container.mainContext
@@ -259,18 +259,18 @@ final class MigrationRehearsalTests: XCTestCase {
                 sourceOccurrenceKeys = Set(sourceBills.map(\.occurrenceKey))
 
                 let exported = try BillBackupService.exportData(modelContext: context, now: date(2026, 7, 24))
-                v2Document = try BillBackupService.decode(exported)
-                XCTAssertEqual(v2Document.version, 2)
+                v3Document = try BillBackupService.decode(exported)
+                XCTAssertEqual(v3Document.version, 3)
             }
 
-            let freshURL = directory.appendingPathComponent("v2-restore.store")
+            let freshURL = directory.appendingPathComponent("v3-restore.store")
             try autoreleasepool {
                 let fresh = try ModelContainer(
-                    for: Schema(versionedSchema: AppSchemaV2.self),
+                    for: Schema(versionedSchema: AppSchemaV3.self),
                     configurations: [ModelConfiguration(url: freshURL)]
                 )
-                let restoredCount = try BillBackupService.restore(v2Document, modelContext: fresh.mainContext)
-                XCTAssertEqual(restoredCount, sourcePlanCount + sourceBillCount, "v2 恢复应写入与原库相同条数的计划+账单")
+                let restoredCount = try BillBackupService.restore(v3Document, modelContext: fresh.mainContext)
+                XCTAssertEqual(restoredCount, sourcePlanCount + sourceBillCount, "v3 恢复应写入与原库相同条数的计划+账单")
 
                 let restoredPlans = try fresh.mainContext.fetch(FetchDescriptor<BillPlan>())
                 let restoredBills = try fresh.mainContext.fetch(FetchDescriptor<Bill>())

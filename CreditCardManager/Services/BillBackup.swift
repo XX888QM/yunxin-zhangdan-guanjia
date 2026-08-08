@@ -5,6 +5,17 @@ import UniformTypeIdentifiers
 
 // MARK: - 备份数据结构（纯本地 JSON，不上传）
 
+struct PaymentBackupRecord: Codable {
+    var id: UUID
+    var amount: Decimal
+    var paidAt: Date?
+    var note: String?
+    var sourceRaw: String
+    var voidedAt: Date?
+    var createdAt: Date
+    var updatedAt: Date
+}
+
 struct BillBackupRecord: Codable {
     var id: UUID
     var billingMonth: Date
@@ -22,6 +33,8 @@ struct BillBackupRecord: Codable {
     var occurrenceKey: String?
     var createdAt: Date?
     var updatedAt: Date?
+    /// v1/v2 备份无此字段，缺失时由导入逻辑用 paidAmount 生成一条历史累计记录。
+    var payments: [PaymentBackupRecord]? = nil
 }
 
 struct PlanBackupRecord: Codable {
@@ -57,18 +70,56 @@ struct BillBackupDocumentModel: Codable {
 
 enum BackupError: LocalizedError {
     case unsupportedVersion(Int)
+    case backupTooLarge
+    case tooManyRecords
+    case duplicateIdentifier
+    case duplicateOccurrenceKey
+    case invalidContent
+    case missingPaymentLedger(UUID)
+    case invalidPaymentRecord(UUID)
+    case paymentLedgerMismatch(UUID)
+    case paymentTotalExceedsBill(UUID)
 
     var errorDescription: String? {
         switch self {
         case .unsupportedVersion(let version):
             "备份版本不支持（v\(version)），请用同版本 App 打开。"
+        case .backupTooLarge:
+            "备份文件过大，未导入任何数据。"
+        case .tooManyRecords:
+            "备份中的记录数量异常，未导入任何数据。"
+        case .duplicateIdentifier:
+            "备份中存在重复记录，未导入任何数据。"
+        case .duplicateOccurrenceKey:
+            "备份中存在重复账期，未导入任何数据。"
+        case .invalidContent:
+            "备份内容损坏或不合法，未导入任何数据。"
+        case .missingPaymentLedger:
+            "备份中的还款流水不完整，未导入任何数据。"
+        case .invalidPaymentRecord:
+            "备份中存在无效还款记录，未导入任何数据。"
+        case .paymentLedgerMismatch:
+            "备份中的还款流水与已还总额不一致，未导入任何数据。"
+        case .paymentTotalExceedsBill:
+            "备份中的已还总额超过账单金额，未导入任何数据。"
         }
     }
 }
 
 @MainActor
 enum BillBackupService {
-    static let currentVersion = 2
+    static let currentVersion = 3
+    static let maximumImportBytes = 10 * 1024 * 1024
+    static let maximumPlanCount = 2_000
+    static let maximumBillCount = 50_000
+    static let maximumPaymentCount = 100_000
+
+    private static let maximumAmount = Decimal(string: "999999999999.99")!
+    private static let maximumBillNoteLength = 1_000
+    private static let maximumOccurrenceIndexMagnitude = 10_000_000
+    private static let earliestAllowedDate = Date(timeIntervalSince1970: -2_208_988_800) // 1900-01-01
+    private static let latestAllowedDate = Date(timeIntervalSince1970: 10_413_792_000) // 2300-01-01
+
     static func exportData(modelContext: ModelContext, now: Date) throws -> Data {
         let plans = try modelContext.fetch(FetchDescriptor<BillPlan>())
         let bills = try modelContext.fetch(FetchDescriptor<Bill>())
@@ -104,6 +155,7 @@ enum BillBackupService {
             plans: planRecords,
             looseBills: loose
         )
+        try validatePaymentLedgers(in: document)
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -112,12 +164,11 @@ enum BillBackupService {
 
     /// 解析并校验备份文件（含版本校验），供导入前预览确认。
     static func decode(_ data: Data) throws -> BillBackupDocumentModel {
+        guard data.count <= maximumImportBytes else { throw BackupError.backupTooLarge }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         let document = try decoder.decode(BillBackupDocumentModel.self, from: data)
-        guard (1...currentVersion).contains(document.version) else {
-            throw BackupError.unsupportedVersion(document.version)
-        }
+        try validateImportDocument(document)
         return document
     }
 
@@ -129,13 +180,24 @@ enum BillBackupService {
     /// segment 规则补上，避免落到 reconcile 里用当前规则猜测导致历史账单占用当前 index、后续漏生成。
     @discardableResult
     static func restore(_ document: BillBackupDocumentModel, modelContext: ModelContext) throws -> Int {
+        // 必须整包校验完再触碰 ModelContext，后面的任一非法记录都不能留下前半包数据。
+        try validateImportDocument(document)
         let calendar = Calendar.current
-        let isLegacyDocument = document.version < currentVersion
+        // 只有 v1 缺账期身份；v2 已有合法 occurrenceKey，升到 v3 后绝不能被误当 v1 重编。
+        let needsLegacyScheduleNormalization = document.version == 1
+        let needsPaymentBackfill = document.version < 3
         let existingPlans = try modelContext.fetch(FetchDescriptor<BillPlan>())
         var planByID = Dictionary(existingPlans.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let existingBills = try modelContext.fetch(FetchDescriptor<Bill>())
         var existingBillIDs = Set(existingBills.map(\.id))
         var existingOccurrenceKeys = Set(existingBills.map(\.occurrenceKey))
+        let existingPaymentIDs = Set(try modelContext.fetch(FetchDescriptor<PaymentRecord>()).map(\.id))
+        try validateNoPaymentIDConflicts(
+            in: document,
+            existingBillIDs: existingBillIDs,
+            existingOccurrenceKeys: existingOccurrenceKeys,
+            existingPaymentIDs: existingPaymentIDs
+        )
         // 各计划已有 V2 账单的最小 occurrenceIndex：导入到已存在计划时，负 index 段从它之下继续。
         var existingIndexFloorByPlan: [UUID: Int] = [:]
         for bill in existingBills {
@@ -160,14 +222,25 @@ enum BillBackupService {
             var imported: [Bill] = []
             for billRecord in record.bills where !existingBillIDs.contains(billRecord.id)
                 && billRecord.occurrenceKey.map({ !existingOccurrenceKeys.contains($0) }) != false {
-                let bill = makeBill(from: billRecord, plan: plan)
+                let bill = makeBill(
+                    from: billRecord,
+                    plan: plan,
+                    usePaymentLedgerTotal: !needsPaymentBackfill
+                )
                 modelContext.insert(bill)
+                insertPaymentRecords(
+                    from: billRecord,
+                    for: bill,
+                    needsBackfill: needsPaymentBackfill,
+                    importedAt: document.exportedAt,
+                    modelContext: modelContext
+                )
                 existingBillIDs.insert(billRecord.id)
                 if let key = billRecord.occurrenceKey { existingOccurrenceKeys.insert(key) }
                 imported.append(bill)
                 added += 1
             }
-            if isLegacyDocument, !imported.isEmpty {
+            if needsLegacyScheduleNormalization, !imported.isEmpty {
                 normalizeLegacyImport(
                     imported,
                     plan: plan,
@@ -181,7 +254,19 @@ enum BillBackupService {
 
         for billRecord in document.looseBills where !existingBillIDs.contains(billRecord.id)
             && billRecord.occurrenceKey.map({ !existingOccurrenceKeys.contains($0) }) != false {
-            modelContext.insert(makeBill(from: billRecord, plan: nil))
+            let bill = makeBill(
+                from: billRecord,
+                plan: nil,
+                usePaymentLedgerTotal: !needsPaymentBackfill
+            )
+            modelContext.insert(bill)
+            insertPaymentRecords(
+                from: billRecord,
+                for: bill,
+                needsBackfill: needsPaymentBackfill,
+                importedAt: document.exportedAt,
+                modelContext: modelContext
+            )
             existingBillIDs.insert(billRecord.id)
             if let key = billRecord.occurrenceKey { existingOccurrenceKeys.insert(key) }
             added += 1
@@ -257,7 +342,26 @@ enum BillBackupService {
             scheduledDueDate: bill.scheduledDueDate,
             occurrenceKey: bill.occurrenceKey,
             createdAt: bill.createdAt,
-            updatedAt: bill.updatedAt
+            updatedAt: bill.updatedAt,
+            payments: bill.payments
+                .sorted { lhs, rhs in
+                    if lhs.createdAt != rhs.createdAt { return lhs.createdAt < rhs.createdAt }
+                    return lhs.id.uuidString < rhs.id.uuidString
+                }
+                .map(paymentRecord(for:))
+        )
+    }
+
+    private static func paymentRecord(for payment: PaymentRecord) -> PaymentBackupRecord {
+        PaymentBackupRecord(
+            id: payment.id,
+            amount: payment.amount,
+            paidAt: payment.paidAt,
+            note: payment.note,
+            sourceRaw: payment.sourceRaw,
+            voidedAt: payment.voidedAt,
+            createdAt: payment.createdAt,
+            updatedAt: payment.updatedAt
         )
     }
 
@@ -268,14 +372,14 @@ enum BillBackupService {
         return BillPlan(
             id: record.id,
             title: record.title,
-            kind: BillKind(rawValue: record.kindRaw) ?? .life,
-            category: BillCategory(rawValue: record.categoryRaw) ?? .custom,
-            amountMode: AmountMode(rawValue: record.amountModeRaw) ?? .perOccurrence,
+            kind: BillKind(rawValue: record.kindRaw)!,
+            category: BillCategory(rawValue: record.categoryRaw)!,
+            amountMode: AmountMode(rawValue: record.amountModeRaw)!,
             fixedAmount: record.fixedAmount,
             startDate: record.startDate,
-            recurrenceUnit: RecurrenceUnit(rawValue: record.recurrenceUnitRaw) ?? .month,
+            recurrenceUnit: RecurrenceUnit(rawValue: record.recurrenceUnitRaw)!,
             recurrenceInterval: record.recurrenceInterval,
-            reminderOffsets: offsets.isEmpty ? [3] : offsets,
+            reminderOffsets: offsets,
             reminderHour: record.reminderHour,
             reminderMinute: record.reminderMinute,
             isActive: record.isActive,
@@ -287,16 +391,20 @@ enum BillBackupService {
         )
     }
 
-    private static func makeBill(from record: BillBackupRecord, plan: BillPlan?) -> Bill {
+    private static func makeBill(
+        from record: BillBackupRecord,
+        plan: BillPlan?,
+        usePaymentLedgerTotal: Bool
+    ) -> Bill {
         Bill(
             id: record.id,
             billingMonth: record.billingMonth,
             amount: record.amount,
-            paidAmount: record.paidAmount,
+            paidAmount: usePaymentLedgerTotal ? activePaymentTotal(in: record) : record.paidAmount,
             dueDate: record.dueDate,
             note: record.note,
             title: record.title,
-            category: BillCategory(rawValue: record.categoryRaw) ?? .custom,
+            category: BillCategory(rawValue: record.categoryRaw)!,
             amountPending: record.amountPending,
             isEdited: record.isEdited,
             isSkipped: record.isSkipped,
@@ -308,6 +416,379 @@ enum BillBackupService {
             plan: plan,
             card: nil
         )
+    }
+
+    private static func insertPaymentRecords(
+        from record: BillBackupRecord,
+        for bill: Bill,
+        needsBackfill: Bool,
+        importedAt: Date,
+        modelContext: ModelContext
+    ) {
+        if needsBackfill {
+            guard record.paidAmount > 0 else { return }
+            modelContext.insert(PaymentRecord(
+                amount: record.paidAmount,
+                paidAt: nil,
+                source: .migratedAggregate,
+                createdAt: importedAt,
+                updatedAt: importedAt,
+                bill: bill
+            ))
+            return
+        }
+
+        for payment in record.payments ?? [] {
+            modelContext.insert(PaymentRecord(
+                id: payment.id,
+                amount: payment.amount,
+                paidAt: payment.paidAt,
+                note: payment.note,
+                source: PaymentRecordSource(rawValue: payment.sourceRaw)!,
+                voidedAt: payment.voidedAt,
+                createdAt: payment.createdAt,
+                updatedAt: payment.updatedAt,
+                bill: bill
+            ))
+        }
+    }
+
+    private static func validateImportDocument(_ document: BillBackupDocumentModel) throws {
+        guard (1...currentVersion).contains(document.version) else {
+            throw BackupError.unsupportedVersion(document.version)
+        }
+        guard isAllowedDate(document.exportedAt) else { throw BackupError.invalidContent }
+        try validateRecordCounts(in: document)
+
+        var planIDs: Set<UUID> = []
+        var billIDs: Set<UUID> = []
+        var paymentIDs: Set<UUID> = []
+        var occurrenceKeys: Set<String> = []
+
+        for plan in document.plans {
+            guard planIDs.insert(plan.id).inserted else { throw BackupError.duplicateIdentifier }
+            try validate(plan, version: document.version)
+            for bill in plan.bills {
+                try registerAndValidate(
+                    bill,
+                    planID: plan.id,
+                    version: document.version,
+                    billIDs: &billIDs,
+                    paymentIDs: &paymentIDs,
+                    occurrenceKeys: &occurrenceKeys
+                )
+            }
+        }
+        for bill in document.looseBills {
+            try registerAndValidate(
+                bill,
+                planID: nil,
+                version: document.version,
+                billIDs: &billIDs,
+                paymentIDs: &paymentIDs,
+                occurrenceKeys: &occurrenceKeys
+            )
+        }
+        try validatePaymentLedgers(in: document)
+    }
+
+    private static func validateRecordCounts(in document: BillBackupDocumentModel) throws {
+        guard document.plans.count <= maximumPlanCount,
+              document.looseBills.count <= maximumBillCount else {
+            throw BackupError.tooManyRecords
+        }
+        var billCount = document.looseBills.count
+        var paymentCount = 0
+        for plan in document.plans {
+            guard plan.bills.count <= maximumBillCount - billCount else {
+                throw BackupError.tooManyRecords
+            }
+            billCount += plan.bills.count
+            for bill in plan.bills {
+                let count = bill.payments?.count ?? 0
+                guard count <= maximumPaymentCount - paymentCount else {
+                    throw BackupError.tooManyRecords
+                }
+                paymentCount += count
+            }
+        }
+        for bill in document.looseBills {
+            let count = bill.payments?.count ?? 0
+            guard count <= maximumPaymentCount - paymentCount else {
+                throw BackupError.tooManyRecords
+            }
+            paymentCount += count
+        }
+    }
+
+    private static func validate(_ record: PlanBackupRecord, version: Int) throws {
+        guard BillKind(rawValue: record.kindRaw) != nil,
+              let category = BillCategory(rawValue: record.categoryRaw),
+              let amountMode = AmountMode(rawValue: record.amountModeRaw),
+              let recurrenceUnit = RecurrenceUnit(rawValue: record.recurrenceUnitRaw),
+              isAllowedDate(record.startDate),
+              (1...999).contains(record.recurrenceInterval),
+              recurrenceUnit != .none || record.recurrenceInterval == 1,
+              (0...23).contains(record.reminderHour),
+              (0...59).contains(record.reminderMinute),
+              validReminderOffsets(record.reminderOffsetsRaw) else {
+            throw BackupError.invalidContent
+        }
+
+        if amountMode == .fixed {
+            guard let amount = record.fixedAmount, isAllowedAmount(amount) else {
+                throw BackupError.invalidContent
+            }
+        } else if record.fixedAmount != nil {
+            throw BackupError.invalidContent
+        }
+
+        do {
+            _ = try SensitiveReferenceFormatter.validateTitle(record.title)
+            try validateOptionalText(record.note, maxLength: SensitiveReferenceFormatter.noteMaxLength)
+            if let note = record.note { _ = try SensitiveReferenceFormatter.validateNote(note) }
+            try validateSensitiveFields(record, category: category)
+        } catch {
+            throw BackupError.invalidContent
+        }
+
+        if version == 1 {
+            guard record.scheduleEffectiveDate == nil, record.scheduleBaseIndex == nil else {
+                throw BackupError.invalidContent
+            }
+        } else {
+            guard let effectiveDate = record.scheduleEffectiveDate,
+                  let baseIndex = record.scheduleBaseIndex,
+                  isAllowedDate(effectiveDate),
+                  (0...maximumOccurrenceIndexMagnitude).contains(baseIndex) else {
+                throw BackupError.invalidContent
+            }
+        }
+    }
+
+    private static func validateSensitiveFields(
+        _ record: PlanBackupRecord,
+        category: BillCategory
+    ) throws {
+        if let reference = record.bankCardNumber {
+            try validateOptionalText(reference, maxLength: SensitiveReferenceFormatter.referenceMaxLength)
+            guard try SensitiveReferenceFormatter.validateReference(reference, category: category) != nil else {
+                throw BackupError.invalidContent
+            }
+        }
+        if let payee = record.payeeName {
+            try validateOptionalText(payee, maxLength: SensitiveReferenceFormatter.payeeMaxLength)
+            guard try SensitiveReferenceFormatter.validatePayee(payee, category: category) != nil else {
+                throw BackupError.invalidContent
+            }
+        }
+    }
+
+    private static func registerAndValidate(
+        _ record: BillBackupRecord,
+        planID: UUID?,
+        version: Int,
+        billIDs: inout Set<UUID>,
+        paymentIDs: inout Set<UUID>,
+        occurrenceKeys: inout Set<String>
+    ) throws {
+        guard billIDs.insert(record.id).inserted else { throw BackupError.duplicateIdentifier }
+        try validate(record, planID: planID, version: version)
+        if let key = record.occurrenceKey,
+           !occurrenceKeys.insert(key).inserted {
+            throw BackupError.duplicateOccurrenceKey
+        }
+        for payment in record.payments ?? [] {
+            guard paymentIDs.insert(payment.id).inserted else {
+                throw BackupError.duplicateIdentifier
+            }
+        }
+    }
+
+    private static func validate(
+        _ record: BillBackupRecord,
+        planID: UUID?,
+        version: Int
+    ) throws {
+        guard BillCategory(rawValue: record.categoryRaw) != nil,
+              isAllowedDate(record.billingMonth),
+              isAllowedDate(record.dueDate),
+              isAllowedAmount(record.amount),
+              isAllowedAmount(record.paidAmount),
+              record.paidAmount <= record.amount,
+              !record.amountPending || (record.amount == 0 && record.paidAmount == 0) else {
+            throw BackupError.invalidContent
+        }
+
+        do {
+            if let title = record.title {
+                try validateOptionalText(title, maxLength: SensitiveReferenceFormatter.titleMaxLength)
+                _ = try SensitiveReferenceFormatter.validateTitle(title)
+            }
+            try validateOptionalText(record.note, maxLength: maximumBillNoteLength)
+        } catch {
+            throw BackupError.invalidContent
+        }
+
+        if version == 1 {
+            guard record.occurrenceIndex == nil,
+                  record.scheduledDueDate == nil,
+                  record.occurrenceKey == nil,
+                  record.createdAt == nil,
+                  record.updatedAt == nil,
+                  record.payments == nil else {
+                throw BackupError.invalidContent
+            }
+            return
+        }
+
+        guard let occurrenceIndex = record.occurrenceIndex,
+              (-maximumOccurrenceIndexMagnitude...maximumOccurrenceIndexMagnitude).contains(occurrenceIndex),
+              let scheduledDueDate = record.scheduledDueDate,
+              isAllowedDate(scheduledDueDate),
+              let occurrenceKey = record.occurrenceKey,
+              let createdAt = record.createdAt,
+              let updatedAt = record.updatedAt,
+              isAllowedDate(createdAt),
+              isAllowedDate(updatedAt) else {
+            throw BackupError.invalidContent
+        }
+
+        if let planID {
+            guard occurrenceKey == Bill.occurrenceKey(planID: planID, index: occurrenceIndex) else {
+                throw BackupError.invalidContent
+            }
+        } else {
+            guard occurrenceIndex == -1,
+                  occurrenceKey == Bill.legacyOccurrenceKey(id: record.id) else {
+                throw BackupError.invalidContent
+            }
+        }
+        guard version >= 3 || record.payments == nil else { throw BackupError.invalidContent }
+    }
+
+    private static func validatePaymentLedgers(in document: BillBackupDocumentModel) throws {
+        guard document.version >= 3 else { return }
+        for plan in document.plans {
+            for bill in plan.bills { try validatePaymentLedger(in: bill) }
+        }
+        for bill in document.looseBills { try validatePaymentLedger(in: bill) }
+    }
+
+    private static func validatePaymentLedger(in bill: BillBackupRecord) throws {
+        guard let payments = bill.payments else {
+            throw BackupError.missingPaymentLedger(bill.id)
+        }
+        var activeTotal = Decimal.zero
+        for payment in payments {
+            guard isAllowedPositiveAmount(payment.amount),
+                  let source = PaymentRecordSource(rawValue: payment.sourceRaw),
+                  isAllowedDate(payment.createdAt),
+                  isAllowedDate(payment.updatedAt),
+                  payment.paidAt.map(isAllowedDate) ?? true,
+                  payment.voidedAt.map(isAllowedDate) ?? true,
+                  (source == .manual ? payment.paidAt != nil : payment.paidAt == nil) else {
+                throw BackupError.invalidPaymentRecord(payment.id)
+            }
+            do {
+                try validateOptionalText(
+                    payment.note,
+                    maxLength: SensitiveReferenceFormatter.noteMaxLength
+                )
+                if let note = payment.note { _ = try SensitiveReferenceFormatter.validateNote(note) }
+            } catch {
+                throw BackupError.invalidPaymentRecord(payment.id)
+            }
+            if payment.voidedAt == nil { activeTotal += payment.amount }
+        }
+        guard activeTotal.isFinite, activeTotal == bill.paidAmount else {
+            throw BackupError.paymentLedgerMismatch(bill.id)
+        }
+        guard activeTotal <= bill.amount, !bill.amountPending || activeTotal == 0 else {
+            throw BackupError.paymentTotalExceedsBill(bill.id)
+        }
+    }
+
+    private static func validateNoPaymentIDConflicts(
+        in document: BillBackupDocumentModel,
+        existingBillIDs: Set<UUID>,
+        existingOccurrenceKeys: Set<String>,
+        existingPaymentIDs: Set<UUID>
+    ) throws {
+        guard document.version >= 3 else { return }
+        for plan in document.plans {
+            try validateNoPaymentIDConflicts(
+                in: plan.bills,
+                existingBillIDs: existingBillIDs,
+                existingOccurrenceKeys: existingOccurrenceKeys,
+                existingPaymentIDs: existingPaymentIDs
+            )
+        }
+        try validateNoPaymentIDConflicts(
+            in: document.looseBills,
+            existingBillIDs: existingBillIDs,
+            existingOccurrenceKeys: existingOccurrenceKeys,
+            existingPaymentIDs: existingPaymentIDs
+        )
+    }
+
+    private static func validateNoPaymentIDConflicts(
+        in bills: [BillBackupRecord],
+        existingBillIDs: Set<UUID>,
+        existingOccurrenceKeys: Set<String>,
+        existingPaymentIDs: Set<UUID>
+    ) throws {
+        for bill in bills {
+            if existingBillIDs.contains(bill.id)
+                || bill.occurrenceKey.map(existingOccurrenceKeys.contains) == true {
+                continue
+            }
+            guard (bill.payments ?? []).allSatisfy({ !existingPaymentIDs.contains($0.id) }) else {
+                throw BackupError.duplicateIdentifier
+            }
+        }
+    }
+
+    private static func validateOptionalText(_ value: String?, maxLength: Int) throws {
+        guard let value else { return }
+        guard !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              value.count <= maxLength else {
+            throw BackupError.invalidContent
+        }
+    }
+
+    private static func validReminderOffsets(_ raw: String) -> Bool {
+        guard raw.count <= 64 else { return false }
+        if raw.isEmpty { return true }
+        let parts = raw.split(separator: ",", omittingEmptySubsequences: false)
+        guard parts.count <= 11 else { return false }
+        var offsets: Set<Int> = []
+        for part in parts {
+            guard let offset = Int(part),
+                  (0...10).contains(offset),
+                  offsets.insert(offset).inserted else { return false }
+        }
+        return true
+    }
+
+    private static func isAllowedAmount(_ amount: Decimal) -> Bool {
+        amount.isFinite && amount >= 0 && amount <= maximumAmount
+    }
+
+    private static func isAllowedPositiveAmount(_ amount: Decimal) -> Bool {
+        isAllowedAmount(amount) && amount > 0
+    }
+
+    private static func isAllowedDate(_ date: Date) -> Bool {
+        date.timeIntervalSinceReferenceDate.isFinite
+            && date >= earliestAllowedDate
+            && date <= latestAllowedDate
+    }
+
+    private static func activePaymentTotal(in record: BillBackupRecord) -> Decimal {
+        (record.payments ?? []).reduce(into: Decimal.zero) { total, payment in
+            if payment.voidedAt == nil { total += payment.amount }
+        }
     }
 }
 

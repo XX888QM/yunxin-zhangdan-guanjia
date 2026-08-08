@@ -89,6 +89,7 @@ final class PrivacyShieldWindowController: ObservableObject {
         }
     }
 
+    /// 宿主在恢复 active 或 scene 脱离时显式调用；UIKit 清理始终留在 MainActor。
     func hide() {
         switch state.hide() {
         case .noop:
@@ -97,13 +98,6 @@ final class PrivacyShieldWindowController: ObservableObject {
             tearDownWindowOnly()
             isShowing = false
         }
-    }
-
-    deinit {
-        // 不能在 deinit 里碰 MainActor 状态时强行 UI；window 随控制器释放即可
-        window?.isHidden = true
-        window?.rootViewController = nil
-        window = nil
     }
 
     private func tearDownWindowOnly() {

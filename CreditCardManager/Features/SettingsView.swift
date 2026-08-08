@@ -18,7 +18,6 @@ struct SettingsView: View {
     @State private var notificationStatus: UNAuthorizationStatus = .notDetermined
     @State private var message: String?
     @State private var showsDeleteConfirmation = false
-    @State private var isSchedulingTest = false
     @State private var isUpdatingFaceID = false
     @State private var isDeleting = false
     @State private var exportFile: BillBackupFile?
@@ -30,7 +29,6 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
-                billManagementSection
                 notificationSection
                 appearanceSection
                 budgetSection
@@ -49,6 +47,7 @@ struct SettingsView: View {
                         .accessibilityIdentifier("settings.version")
                 }
             }
+            .contentMargins(.bottom, 88, for: .scrollContent)
             .navigationTitle("我的")
             .onAppear { refreshNotificationStatus() }
             .onChange(of: scenePhase) { _, phase in
@@ -129,17 +128,6 @@ struct SettingsView: View {
         }
     }
 
-    private var billManagementSection: some View {
-        Section("账单管理") {
-            NavigationLink {
-                BillPlanListView(notificationScheduler: notificationScheduler)
-            } label: {
-                Label("账单计划", systemImage: "list.bullet.rectangle")
-            }
-            .accessibilityIdentifier("settings.plans")
-        }
-    }
-
     private var notificationSection: some View {
         Section("还款提醒") {
             LabeledContent("通知权限") {
@@ -165,9 +153,6 @@ struct SettingsView: View {
             }
             .accessibilityIdentifier("settings.defaultReminder")
 
-            Button("发送 5 秒测试通知") { scheduleTestNotification() }
-                .disabled(!notificationStatus.isAuthorized || isSchedulingTest)
-                .accessibilityIdentifier("settings.notification.test")
         }
     }
 
@@ -290,24 +275,6 @@ struct SettingsView: View {
             }
         } catch {
             message = "导入失败，数据未改动。\(error.localizedDescription)"
-        }
-    }
-
-    private func scheduleTestNotification() {
-        guard notificationStatus.isAuthorized else {
-            message = "通知未开启，请先前往系统设置。"
-            return
-        }
-        isSchedulingTest = true
-        message = nil
-        Task {
-            defer { isSchedulingTest = false }
-            do {
-                try await notificationScheduler.scheduleTestNotification()
-                message = "测试通知已安排，将在 5 秒后显示。"
-            } catch {
-                message = "测试通知安排失败，请稍后重试。"
-            }
         }
     }
 

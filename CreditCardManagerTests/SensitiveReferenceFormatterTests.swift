@@ -83,6 +83,20 @@ final class SensitiveReferenceFormatterTests: XCTestCase {
         XCTAssertFalse(display.contains("POL-9988776655"))
     }
 
+    func testLoanContractIsMaskedForMortgageAndCarLoan() throws {
+        for category: BillCategory in [.mortgage, .carLoan] {
+            XCTAssertEqual(SensitiveReferenceFormatter.fieldLabel(for: category), "贷款合同号")
+            let value = try SensitiveReferenceFormatter.validateReference(
+                "LOAN-2026-7788",
+                category: category
+            )
+            XCTAssertEqual(
+                SensitiveReferenceFormatter.displayText(value, category: category),
+                "贷款合同号 ****7788"
+            )
+        }
+    }
+
     func testCustomReferenceIsMasked() throws {
         XCTAssertEqual(
             SensitiveReferenceFormatter.fieldLabel(for: .custom),
@@ -212,7 +226,7 @@ final class SensitiveReferenceFormatterTests: XCTestCase {
     @MainActor
     func testNotificationContentDoesNotContainSensitiveReference() throws {
         let container = try ModelContainer(
-            for: Schema(versionedSchema: AppSchemaV2.self),
+            for: Schema(versionedSchema: AppSchemaV3.self),
             configurations: [ModelConfiguration(isStoredInMemoryOnly: true)]
         )
         let context = container.mainContext

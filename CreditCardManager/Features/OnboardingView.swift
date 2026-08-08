@@ -11,9 +11,12 @@ struct OnboardingView: View {
         VStack(spacing: 24) {
             Spacer()
 
-            Image(systemName: "creditcard.and.123")
-                .font(.system(size: 64))
-                .foregroundStyle(.tint)
+            Image("AppLogo")
+                .resizable()
+                .scaledToFit()
+                .frame(width: 96, height: 96)
+                .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+                .shadow(color: .black.opacity(0.14), radius: 10, y: 4)
                 .accessibilityHidden(true)
 
             Text(AppIdentity.displayName)

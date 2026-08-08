@@ -297,6 +297,12 @@ struct RootTabView: View {
         TabView {
             HomeView(notificationScheduler: notificationScheduler)
                 .tabItem {
+                    Label("待办", systemImage: "checklist")
+                        .accessibilityIdentifier("tab.todo")
+                }
+
+            BillHistoryView(notificationScheduler: notificationScheduler)
+                .tabItem {
                     Label("账单", systemImage: "list.bullet.rectangle")
                         .accessibilityIdentifier("tab.bills")
                 }

@@ -169,7 +169,7 @@ struct CreditCardManagerApp: App {
                 throw CocoaError(.fileReadUnknown)
             }
             return try ModelContainer(
-                for: Schema(versionedSchema: AppSchemaV2.self),
+                for: Schema(versionedSchema: AppSchemaV3.self),
                 migrationPlan: AppSchemaMigrationPlan.self,
                 configurations: [configuration]
             )
@@ -214,7 +214,10 @@ struct CreditCardManagerApp: App {
         if isUITesting,
            arguments.contains("-ui-seed-multiple-occurrences"),
            let container = dataStore.container {
-            Self.seedMultipleOccurrences(in: container)
+            Self.seedMultipleOccurrences(
+                in: container,
+                includesFuture: arguments.contains("-ui-seed-future-occurrence")
+            )
         }
         if isUITesting,
            arguments.contains("-ui-seed-sensitive-plan"),
@@ -264,6 +267,23 @@ struct CreditCardManagerApp: App {
             calendar.startOfDay(for: monthEnd)
         )
         return max(clamped, calendar.startOfDay(for: monthStart))
+    }
+
+    /// UI 种子里的历史已还金额没有可靠的分笔日期，按 V2 迁移规则建立累计流水。
+    private static func insertSeedBills(_ bills: [Bill], into context: ModelContext) {
+        for bill in bills {
+            context.insert(bill)
+            guard bill.paidAmount > 0 else { continue }
+            context.insert(PaymentRecord(
+                amount: bill.paidAmount,
+                paidAt: nil,
+                source: .migratedAggregate,
+                createdAt: bill.createdAt,
+                updatedAt: bill.updatedAt,
+                bill: bill
+            ))
+            assert(PaymentRecordCoordinator.activeTotal(for: bill) == bill.paidAmount)
+        }
     }
 
     private static func seedDashboard(in container: ModelContainer) {
@@ -318,7 +338,7 @@ struct CreditCardManagerApp: App {
             )
         ]
         context.insert(card)
-        bills.forEach(context.insert)
+        insertSeedBills(bills, into: context)
         do {
             try context.save()
         } catch {
@@ -328,9 +348,8 @@ struct CreditCardManagerApp: App {
         }
     }
 
-    /// 同一房租计划的多个未还/部分已还账期。计划设为 isActive=false 冻结 reconcile，
-    /// 保证 4 笔账期与总额对 UI 断言确定：逾期合计 17,500、全部待还 24,000。
-    private static func seedMultipleOccurrences(in container: ModelContainer) {
+    /// 同一房租计划的多个未还/部分已还账期。计划设为 isActive=false 冻结 reconcile。
+    private static func seedMultipleOccurrences(in container: ModelContainer, includesFuture: Bool) {
         let context = ModelContext(container)
         let calendar = Calendar.current
         let today = calendar.startOfDay(for: Date())
@@ -366,13 +385,16 @@ struct CreditCardManagerApp: App {
                 card: nil
             )
         }
-        let bills = [
+        var bills = [
             occurrence(index: 0, dayOffset: -90, paid: 0),      // 逾期，剩 6,500
             occurrence(index: 1, dayOffset: -60, paid: 2_000),  // 逾期部分，剩 4,500
             occurrence(index: 2, dayOffset: -30, paid: 0),      // 逾期，剩 6,500
-            occurrence(index: 3, dayOffset: 5, paid: 0)         // 当前未还，剩 6,500
+            occurrence(index: 3, dayOffset: 0, paid: 0)         // 本月未还，剩 6,500
         ]
-        bills.forEach(context.insert)
+        if includesFuture {
+            bills.append(occurrence(index: 4, dayOffset: 31, paid: 0)) // 下月未还，不进入待办
+        }
+        insertSeedBills(bills, into: context)
         do {
             try context.save()
         } catch {

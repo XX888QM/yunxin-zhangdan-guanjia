@@ -301,6 +301,56 @@ final class OccurrenceTests: XCTestCase {
         )
     }
 
+    @MainActor
+    func testPlanEditPreservesFutureOccurrenceWithVoidedPaymentHistory() throws {
+        let today = date(2026, 3, 20)
+        let (container, plan) = try makePlan(start: date(2026, 1, 10))
+        let context = container.mainContext
+        let coordinator = BillPlanCoordinator(
+            modelContext: context,
+            calendar: calendar,
+            now: { today }
+        )
+        try coordinator.reconcile()
+        let future = try XCTUnwrap(
+            try bills(for: plan, in: context).first { $0.occurrenceIndex == 3 }
+        )
+        let futureID = future.id
+        let originalKey = future.occurrenceKey
+        let originalScheduledDate = future.scheduledDueDate
+        // 模拟「记录过还款，随后全部撤销」；即使兼容字段回到 0 且 isEdited 被异常重置，
+        // 流水历史本身也必须阻止计划编辑把这期当作纯净未来账期删除。
+        future.paidAmount = 0
+        future.isEdited = false
+        context.insert(PaymentRecord(
+            amount: 1_000,
+            paidAt: date(2026, 3, 18),
+            source: .manual,
+            voidedAt: today,
+            createdAt: date(2026, 3, 18),
+            updatedAt: today,
+            bill: future
+        ))
+        try context.save()
+        XCTAssertEqual(future.payments.count, 1)
+
+        try coordinator.replaceFutureInstances(
+            for: plan,
+            from: today,
+            applyFields: { $0.startDate = self.date(2026, 1, 15) }
+        )
+
+        let preserved = try XCTUnwrap(
+            try bills(for: plan, in: context).first { $0.id == futureID }
+        )
+        XCTAssertEqual(preserved.paidAmount, 0)
+        XCTAssertFalse(preserved.isEdited)
+        XCTAssertEqual(preserved.payments.count, 1)
+        XCTAssertTrue(preserved.payments[0].isVoided)
+        XCTAssertEqual(preserved.occurrenceKey, originalKey)
+        XCTAssertEqual(preserved.scheduledDueDate, originalScheduledDate)
+    }
+
     func testDashboardOutstandingUsesRemainingAmount() {
         let now = date(2026, 3, 20)
         let summary = BillRules.dashboardSummary(
@@ -356,7 +406,7 @@ final class OccurrenceTests: XCTestCase {
         recurrence: RecurrenceUnit = .month
     ) throws -> (ModelContainer, BillPlan) {
         let container = try ModelContainer(
-            for: CreditCard.self, Bill.self, BillPlan.self,
+            for: CreditCard.self, Bill.self, BillPlan.self, PaymentRecord.self,
             configurations: ModelConfiguration(isStoredInMemoryOnly: true)
         )
         let context = container.mainContext
