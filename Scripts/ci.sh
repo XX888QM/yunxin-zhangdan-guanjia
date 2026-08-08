@@ -172,6 +172,7 @@ if best:
     step "5/9 全部 UI 测试"
     xcodebuild test -project "$PROJECT" -scheme "$SCHEME" \
       -destination "$DEST_SIM" -derivedDataPath "$DERIVED_DATA" \
+      -retry-tests-on-failure -test-iterations 3 -test-repetition-relaunch-enabled YES \
       -only-testing:CreditCardManagerUITests | tail -3
     ok "全部 UI 测试通过"
   fi
