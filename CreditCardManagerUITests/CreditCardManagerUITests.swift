@@ -638,10 +638,11 @@ final class CreditCardManagerUITests: XCTestCase {
         app.buttons["取消"].tap()
 
         app.navigationBars.buttons.firstMatch.tap()
-        XCTAssertTrue(rows.element(boundBy: 2).waitForExistence(timeout: 5))
-        rows.element(boundBy: 2).tap()
+        let paidRow = rows.element(boundBy: 2)
+        scrollToExistence(of: paidRow, in: app)
+        paidRow.tap()
         let payment = app.descendants(matching: .any)["payment.row"].firstMatch
-        XCTAssertTrue(payment.waitForExistence(timeout: 5))
+        scrollToExistence(of: payment, in: app)
         payment.swipeLeft()
         let editPayment = app.buttons["编辑"]
         XCTAssertTrue(editPayment.waitForExistence(timeout: 5))
@@ -675,10 +676,14 @@ final class CreditCardManagerUITests: XCTestCase {
 
     @MainActor
     private func scrollToExistence(of element: XCUIElement, in app: XCUIApplication) {
-        for _ in 0..<6 where !element.exists {
+        if element.exists, element.frame.maxY > app.frame.maxY - 120 {
+            app.swipeUp()
+        }
+        for _ in 0..<5 where !element.isHittable {
             app.swipeUp()
         }
         XCTAssertTrue(element.waitForExistence(timeout: 2))
+        XCTAssertTrue(element.isHittable)
     }
 
     @MainActor
