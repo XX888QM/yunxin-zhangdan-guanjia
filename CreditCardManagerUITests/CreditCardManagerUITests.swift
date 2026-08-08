@@ -618,12 +618,22 @@ final class CreditCardManagerUITests: XCTestCase {
         XCTAssertTrue(skip.waitForExistence(timeout: 5))
         skip.tap()
         XCTAssertTrue(app.buttons["bill.occurrence.restore"].waitForExistence(timeout: 5))
-        app.alerts["提示"].buttons["好"].tap()
-        app.buttons["bill.occurrence.restore"].tap()
-        XCTAssertTrue(app.buttons["bill.occurrence.skip"].waitForExistence(timeout: 5))
-        app.alerts["提示"].buttons["好"].tap()
+        let confirmationAlert = app.alerts["提示"]
+        XCTAssertTrue(confirmationAlert.waitForExistence(timeout: 5))
+        confirmationAlert.buttons["好"].tap()
+        XCTAssertTrue(confirmationAlert.waitForNonExistence(timeout: 5))
 
-        app.buttons["bill.occurrence.edit"].tap()
+        let restore = app.buttons["bill.occurrence.restore"]
+        XCTAssertTrue(restore.waitForExistence(timeout: 5))
+        restore.tap()
+        XCTAssertTrue(app.buttons["bill.occurrence.skip"].waitForExistence(timeout: 5))
+        XCTAssertTrue(confirmationAlert.waitForExistence(timeout: 5))
+        confirmationAlert.buttons["好"].tap()
+        XCTAssertTrue(confirmationAlert.waitForNonExistence(timeout: 5))
+
+        let editOccurrence = app.buttons["bill.occurrence.edit"]
+        XCTAssertTrue(editOccurrence.waitForExistence(timeout: 5))
+        editOccurrence.tap()
         XCTAssertTrue(app.descendants(matching: .any)["bill.edit.dueDate"].waitForExistence(timeout: 5))
         app.buttons["取消"].tap()
 
@@ -633,7 +643,9 @@ final class CreditCardManagerUITests: XCTestCase {
         let payment = app.descendants(matching: .any)["payment.row"].firstMatch
         XCTAssertTrue(payment.waitForExistence(timeout: 5))
         payment.swipeLeft()
-        app.buttons["编辑"].tap()
+        let editPayment = app.buttons["编辑"]
+        XCTAssertTrue(editPayment.waitForExistence(timeout: 5))
+        editPayment.tap()
         XCTAssertTrue(app.textFields["payment.edit.amount"].waitForExistence(timeout: 5))
         app.buttons["取消"].tap()
     }
