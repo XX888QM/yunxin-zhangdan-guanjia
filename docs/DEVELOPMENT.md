@@ -185,7 +185,7 @@ project.yml                XcodeGen 工程定义
 - `Bill` 表示独立账期实例。计划账期唯一键为 `<plan UUID>:<occurrenceIndex>`；无计划旧账单为 `legacy:<bill UUID>`。`scheduledDueDate` 是规则原始日期，`dueDate` 是用户可编辑的实际日期。
 - 周期对账会补齐规则生效日起至今天的全部账期，并保留最近一个未来账期。计划编辑只替换纯净未来账期，不改历史、逾期、已还款、已编辑或跳过账期。
 - 账单状态由金额和日期实时计算；首页所有待还金额统一使用 `BillRules.remaining(amount:paid:)`。
-- 到期提醒标识遵循 `ccm.bill.<UUID>.day.<offset>`。逾期提醒按全局频率使用稳定 token：`od1`（每天一次）、`od2`（每两天一次）、`od3`（每天三次）；关闭逾期则不产生逾期标识。
+- 到期提醒标识遵循 `ccm.bill.<UUID>.day.<offset>`。待补催填为 `fill.0`/`fill.1`/`fill.3`（需 `CreditCard.statementDay`）。逾期提醒按全局频率使用稳定 token：`od1`（每天一次）、`od2`（每两天一次）、`od3`（每天三次）；关闭逾期则不产生逾期标识。
 - 本地通知采用差量对账：`NotificationScheduler.reconcile` 只处理 `ccm.bill.` 前缀，比较 identifier/标题/正文/触发时间后分类 unchanged / new / changed / stale；先 add/upsert，再删 stale。普通 reconcile **禁止** `removeAllPending`。某账单 add 失败时保留该账单旧通知，不影响其他账单。
 - 待发上限 60 条，由 `NotificationPlanAllocator` 公平分配：先每账单一条，再轮询到期前提醒，最后轮询逾期；输入相同结果稳定。
 - 全局偏好 `NotificationPreferences`（UserDefaults）：默认逾期「每天一次」、隐私「显示名称隐藏金额」。设置变更后立即差量重排。

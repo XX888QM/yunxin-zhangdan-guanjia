@@ -5,6 +5,8 @@ enum NotificationContentFormatter {
     enum Occasion: Sendable, Equatable {
         case preDue(month: Int, day: Int)
         case overdue(days: Int)
+        /// 出账日催填。`chase` 为 0 指出账当天，1/3 为第 1、3 天催填。
+        case fillAmount(chase: Int)
         case test
     }
 
@@ -33,6 +35,8 @@ enum NotificationContentFormatter {
                 days: days,
                 privacy: privacy
             )
+        case .fillAmount(let chase):
+            return fillAmount(billName: billName, chase: chase, privacy: privacy)
         case .test:
             return test(privacy: privacy)
         }
@@ -101,6 +105,25 @@ enum NotificationContentFormatter {
             return ("账单已逾期", "\(billName) 已逾期\(days)天，请尽快处理")
         case .hideNameAndAmount:
             return ("账单提醒", "你有一笔账单已逾期，请打开 App 查看")
+        }
+    }
+
+    private static func fillAmount(
+        billName: String,
+        chase: Int,
+        privacy: NotificationPrivacyMode
+    ) -> (String, String) {
+        switch privacy {
+        case .full, .hideAmount:
+            if chase == 0 {
+                return ("账单已出账", "\(billName) 本期账单已出，请填写金额")
+            }
+            return ("催填账单金额", "\(billName) 金额还没填，请打开 App 补上")
+        case .hideNameAndAmount:
+            if chase == 0 {
+                return ("账单提醒", "你有一笔账单已出账，请打开 App 填写金额")
+            }
+            return ("账单提醒", "你有一笔账单金额未填，请打开 App 查看")
         }
     }
 

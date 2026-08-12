@@ -22,6 +22,8 @@ struct BillReminderSnapshot: Sendable {
     let reminderOffsets: [Int]
     let reminderHour: Int
     let reminderMinute: Int
+    /// 1...31 时为信用卡出账日；缺省则不安排催填。
+    let statementDay: Int?
 
     init(
         billID: UUID,
@@ -31,7 +33,8 @@ struct BillReminderSnapshot: Sendable {
         amountPending: Bool = false,
         reminderOffsets: [Int] = [7, 3, 1, 0],
         reminderHour: Int = 9,
-        reminderMinute: Int = 0
+        reminderMinute: Int = 0,
+        statementDay: Int? = nil
     ) {
         self.billID = billID
         self.cardName = cardName
@@ -41,6 +44,7 @@ struct BillReminderSnapshot: Sendable {
         self.reminderOffsets = reminderOffsets
         self.reminderHour = reminderHour
         self.reminderMinute = reminderMinute
+        self.statementDay = statementDay
     }
 
     init(bill: Bill) {
@@ -52,6 +56,12 @@ struct BillReminderSnapshot: Sendable {
         reminderOffsets = bill.plan?.reminderOffsets ?? [7, 3, 1, 0]
         reminderHour = bill.plan?.reminderHour ?? 9
         reminderMinute = bill.plan?.reminderMinute ?? 0
+        let raw = bill.plan?.card?.statementDay ?? bill.card?.statementDay
+        if let raw, (1...31).contains(raw) {
+            statementDay = raw
+        } else {
+            statementDay = nil
+        }
     }
 }
 
@@ -153,6 +163,7 @@ final class NotificationScheduler {
     private static let threeTimesHours = [9, 12, 20]
     private static let overdueHorizonDays = 7
     private static let maxLeadDays = 10
+    static let fillChaseOffsets = [0, 1, 3]
     private static let presentationDelegate = NotificationPresentationDelegate()
 
     private let center: any NotificationCenterClient
@@ -243,12 +254,60 @@ final class NotificationScheduler {
             ))
         }
 
+        if snapshot.amountPending {
+            plans.append(contentsOf: fillAmountPlans(
+                for: snapshot,
+                currentDate: currentDate,
+                privacy: prefs.privacyMode
+            ))
+        }
+
         plans.append(contentsOf: overduePlans(
             for: snapshot,
             dueDayStart: dueDayStart,
             currentDate: currentDate,
             preferences: prefs
         ))
+        return plans
+    }
+
+    private func fillAmountPlans(
+        for snapshot: BillReminderSnapshot,
+        currentDate: Date,
+        privacy: NotificationPrivacyMode
+    ) -> [ReminderPlan] {
+        guard snapshot.amountPending, let statementDay = snapshot.statementDay else { return [] }
+        let statementDate = BillRules.statementDate(
+            forDueDate: snapshot.dueDate,
+            statementDay: statementDay,
+            calendar: calendar
+        )
+        var plans: [ReminderPlan] = []
+        for chase in Self.fillChaseOffsets {
+            guard let day = calendar.date(byAdding: .day, value: chase, to: statementDate),
+                  let fireDate = calendar.date(
+                    bySettingHour: snapshot.reminderHour,
+                    minute: snapshot.reminderMinute,
+                    second: 0,
+                    of: day
+                  ),
+                  fireDate > currentDate else { continue }
+            let content = NotificationContentFormatter.content(
+                billName: snapshot.cardName,
+                remainingAmount: snapshot.remainingAmount,
+                amountPending: true,
+                occasion: .fillAmount(chase: chase),
+                privacy: privacy
+            )
+            plans.append(ReminderPlan(
+                billID: snapshot.billID,
+                kind: .fillAmount,
+                identifier: Self.identifier(for: snapshot.billID, suffix: "fill.\(chase)"),
+                fireDate: fireDate,
+                title: content.title,
+                body: content.body
+            ))
+        }
         return plans
     }
 
@@ -718,6 +777,9 @@ final class NotificationScheduler {
     /// 所有历史/当前模式可能用到的标识（cancel 与 delivered 清理用）。
     static func allPossibleIdentifiers(for billID: UUID) -> [String] {
         var list = (0...maxLeadDays).map { identifier(for: billID, suffix: "day.\($0)") }
+        for chase in fillChaseOffsets {
+            list.append(identifier(for: billID, suffix: "fill.\(chase)"))
+        }
         for day in 1...overdueHorizonDays {
             for hour in threeTimesHours {
                 list.append(identifier(for: billID, suffix: "od.\(day).\(hour)"))

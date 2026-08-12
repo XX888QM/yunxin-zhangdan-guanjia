@@ -599,6 +599,8 @@ struct BillPlanFormView: View {
     @State private var errorMessage: String?
     @State private var postSaveWarning: String?
     @State private var isSaving = false
+    /// 信用卡账单日；0 表示未设置，不催填。
+    @State private var statementDay: Int
 
     init(
         kind: BillKind = .creditCard,
@@ -631,6 +633,14 @@ struct BillPlanFormView: View {
         _bankCardNumber = State(initialValue: plan?.bankCardNumber ?? "")
         _payeeName = State(initialValue: plan?.payeeName ?? "")
         _note = State(initialValue: plan?.note ?? "")
+        let existingDay = plan?.card?.statementDay
+        if plan == nil, (plan?.kind ?? kind) == .creditCard {
+            _statementDay = State(initialValue: existingDay ?? 15)
+        } else if let existingDay, PlanStatementCard.validDays.contains(existingDay) {
+            _statementDay = State(initialValue: existingDay)
+        } else {
+            _statementDay = State(initialValue: 0)
+        }
     }
 
     var body: some View {
@@ -700,8 +710,15 @@ struct BillPlanFormView: View {
                     .environment(\.locale, Locale(identifier: "zh-Hans-CN"))
             }
             recurrenceRow
+            if kind == .creditCard {
+                statementDayRow
+            }
         } footer: {
-            Text("「每期金额」留空 = 每期到期时再填（账单会显示为「待补金额」），适合每月金额不固定的信用卡。")
+            if kind == .creditCard {
+                Text("「每期金额」留空 = 待补金额。填写账单日后，出账当天和第 1、3 天会催你补金额；补完自动停止。")
+            } else {
+                Text("「每期金额」留空 = 每期到期时再填（账单会显示为「待补金额」），适合每月金额不固定的信用卡。")
+            }
         }
     }
 
@@ -727,6 +744,21 @@ struct BillPlanFormView: View {
         case .month: recurrenceInterval == 1 ? "每月" : "每\(recurrenceInterval)月"
         case .year: "每年"
         default: recurrenceInterval == 1 ? "每\(recurrenceUnit.unitName)" : "每\(recurrenceInterval)\(recurrenceUnit.unitName)"
+        }
+    }
+
+    private var statementDayRow: some View {
+        HStack {
+            Text("账单日")
+            Spacer()
+            Picker("账单日", selection: $statementDay) {
+                Text("未设置").tag(0)
+                ForEach(Array(PlanStatementCard.validDays), id: \.self) { day in
+                    Text("每月\(day)日").tag(day)
+                }
+            }
+            .labelsHidden()
+            .accessibilityIdentifier("plan.form.statementDay")
         }
     }
 
@@ -852,7 +884,6 @@ struct BillPlanFormView: View {
                 note: note
             ).validated()
 
-            let card = values.cardID.flatMap { id in cards.first { $0.id == id } }
             let resolvedCategory = values.category
             let cleanCard = try SensitiveReferenceFormatter.validateReference(
                 bankCardNumber,
@@ -879,7 +910,11 @@ struct BillPlanFormView: View {
                 plan.note = values.note
                 plan.bankCardNumber = cleanCard
                 plan.payeeName = cleanPayee
-                plan.card = card
+                PlanStatementCard.apply(
+                    to: plan,
+                    statementDay: kind == .creditCard && statementDay > 0 ? statementDay : nil,
+                    context: modelContext
+                )
             }
             let createdPlan: BillPlan?
             if plan == nil {
@@ -898,9 +933,14 @@ struct BillPlanFormView: View {
                     note: values.note,
                     bankCardNumber: cleanCard,
                     payeeName: cleanPayee,
-                    card: card
+                    card: nil
                 )
                 modelContext.insert(created)
+                PlanStatementCard.apply(
+                    to: created,
+                    statementDay: kind == .creditCard && statementDay > 0 ? statementDay : nil,
+                    context: modelContext
+                )
                 createdPlan = created
             } else {
                 createdPlan = nil
@@ -1095,6 +1135,101 @@ private extension ValidationError {
         case .invalidAmount: "请输入有效金额"
         case .negativeAmount: "金额不能小于 0"
         default: "请检查输入内容"
+        }
+    }
+}
+
+// MARK: - 待补金额：只问一个数
+
+struct PendingAmountFillSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.modelContext) private var modelContext
+    let bill: Bill
+    let notificationScheduler: NotificationScheduler
+
+    @State private var amountText = ""
+    @State private var errorMessage: String?
+    @State private var isSaving = false
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("本期应还金额", text: $amountText)
+                        .keyboardType(.decimalPad)
+                        .accessibilityIdentifier("bill.fill.amount")
+                } header: {
+                    Text(bill.displayName)
+                } footer: {
+                    Text("只填本期金额。保存后停止出账催填，还款日提醒仍按原设置。")
+                }
+                if let errorMessage {
+                    Text(errorMessage)
+                        .font(.footnote)
+                        .foregroundStyle(.red)
+                        .accessibilityIdentifier("bill.fill.error")
+                }
+            }
+            .navigationTitle("补充金额")
+            .navigationBarTitleDisplayMode(.inline)
+            .accessibilityIdentifier("amount.fill.sheet")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                        .disabled(isSaving)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存") { save() }
+                        .disabled(isSaving)
+                        .accessibilityIdentifier("bill.fill.save")
+                }
+            }
+        }
+    }
+
+    private func save() {
+        errorMessage = nil
+        guard let amount = strictDecimal(amountText), amount > 0 else {
+            errorMessage = "请输入大于 0 的金额"
+            return
+        }
+        let oldAmount = bill.amount
+        let oldPending = bill.amountPending
+        let oldEdited = bill.isEdited
+        let oldUpdated = bill.updatedAt
+        bill.amount = amount
+        bill.amountPending = false
+        bill.isEdited = true
+        bill.updatedAt = Date()
+        do {
+            try modelContext.save()
+            isSaving = true
+            Task {
+                do {
+                    try BillPlanCoordinator(modelContext: modelContext).reconcile()
+                } catch {
+                    isSaving = false
+                    errorMessage = "已保存，但账单更新失败，请重开 App 后再试。"
+                    return
+                }
+                let report = await NotificationCoordinator(
+                    modelContext: modelContext,
+                    scheduler: notificationScheduler
+                ).reconcile()
+                isSaving = false
+                guard report.isSuccessful else {
+                    errorMessage = "已保存，但提醒未生效，请稍后重试。"
+                    return
+                }
+                dismiss()
+            }
+        } catch {
+            modelContext.rollback()
+            bill.amount = oldAmount
+            bill.amountPending = oldPending
+            bill.isEdited = oldEdited
+            bill.updatedAt = oldUpdated
+            errorMessage = "保存失败，请稍后重试。"
         }
     }
 }

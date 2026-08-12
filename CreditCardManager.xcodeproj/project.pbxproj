@@ -35,6 +35,7 @@
 		B06DBB4D99B3706E008075BC /* OnboardingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 162A983ECB5282B837D2A0DC /* OnboardingView.swift */; };
 		B428F215C0AAE74C1363F909 /* SmokeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = EF55667B7051D260C8787003 /* SmokeTests.swift */; };
 		B75FC7A7BA7A4593BB7FAB91 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = B63DDDF3FDAD22D056134859 /* Assets.xcassets */; };
+		B910F57598FDB636CC09C114 /* PlanStatementCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = 16EED3C6B5822859D90E9B3F /* PlanStatementCard.swift */; };
 		BA238B328C321FFC06808F39 /* BillRulesTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D50251C7F342A815B4F1CFDB /* BillRulesTests.swift */; };
 		C188665CD30506DBA1352789 /* NotificationPreferences.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3F245136D69C8300ED466F7B /* NotificationPreferences.swift */; };
 		C2B4F33B4D7921A34B49F90A /* OccurrenceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9B666E527B529C77A67C62D8 /* OccurrenceTests.swift */; };
@@ -71,6 +72,7 @@
 		055D44F0E0E7CED538770970 /* AppSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppSession.swift; sourceTree = "<group>"; };
 		1593B8F610BA79986391AB07 /* SensitiveReferenceFormatter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SensitiveReferenceFormatter.swift; sourceTree = "<group>"; };
 		162A983ECB5282B837D2A0DC /* OnboardingView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OnboardingView.swift; sourceTree = "<group>"; };
+		16EED3C6B5822859D90E9B3F /* PlanStatementCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlanStatementCard.swift; sourceTree = "<group>"; };
 		1EEC4608E962FC82A1273EEB /* NotificationCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotificationCoordinator.swift; sourceTree = "<group>"; };
 		1EF7B1A88937A4F25EAF8E31 /* BillRules.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BillRules.swift; sourceTree = "<group>"; };
 		226E0D43630B9F3AC310F931 /* BillHistoryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BillHistoryView.swift; sourceTree = "<group>"; };
@@ -247,6 +249,7 @@
 				5527E1096E6ACCDAE2F65C93 /* NotificationContentFormatter.swift */,
 				AEB514EED508ECA71DE10DBB /* NotificationPlanAllocator.swift */,
 				3F245136D69C8300ED466F7B /* NotificationPreferences.swift */,
+				16EED3C6B5822859D90E9B3F /* PlanStatementCard.swift */,
 				52E933DEE32F646EA30652F5 /* PrivacyShieldPolicy.swift */,
 				1593B8F610BA79986391AB07 /* SensitiveReferenceFormatter.swift */,
 				9DBB9D0A9EFAE316B02A3DDB /* UnlockPromptPolicy.swift */,
@@ -410,6 +413,7 @@
 				F611DBA6CCB6261762BDF6A4 /* NotificationScheduler.swift in Sources */,
 				B06DBB4D99B3706E008075BC /* OnboardingView.swift in Sources */,
 				CD2D2FFD8D20A2BA44F3642B /* PaymentRecordCoordinator.swift in Sources */,
+				B910F57598FDB636CC09C114 /* PlanStatementCard.swift in Sources */,
 				49CEE238B733C3C5698C0EE1 /* PrivacyShieldPolicy.swift in Sources */,
 				2AA0D85C006BD38AF77CA72F /* PrivacyShieldWindowController.swift in Sources */,
 				7A95B991FC6F2CD173798CC7 /* SensitiveReferenceFormatter.swift in Sources */,

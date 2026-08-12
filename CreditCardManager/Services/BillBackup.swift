@@ -56,6 +56,8 @@ struct PlanBackupRecord: Codable {
     var payeeName: String?
     var scheduleEffectiveDate: Date?
     var scheduleBaseIndex: Int?
+    /// 可选；旧备份无此字段。仅信用卡出账催填使用。
+    var statementDay: Int?
     var bills: [BillBackupRecord]
 }
 
@@ -144,6 +146,10 @@ enum BillBackupService {
                 payeeName: plan.payeeName,
                 scheduleEffectiveDate: plan.scheduleEffectiveDate,
                 scheduleBaseIndex: plan.scheduleBaseIndex,
+                statementDay: {
+                    guard let day = plan.card?.statementDay, (1...31).contains(day) else { return nil }
+                    return day
+                }(),
                 bills: bills.filter { $0.plan?.id == plan.id }.map(record(for:))
             )
         }
@@ -215,6 +221,11 @@ enum BillBackupService {
             } else {
                 plan = makePlan(from: record)
                 modelContext.insert(plan)
+                PlanStatementCard.apply(
+                    to: plan,
+                    statementDay: record.statementDay,
+                    context: modelContext
+                )
                 planByID[record.id] = plan
                 planIsNew = true
                 added += 1

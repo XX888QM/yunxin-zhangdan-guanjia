@@ -58,6 +58,53 @@ final class BillRulesTests: XCTestCase {
         )
     }
 
+    func testStatementDateIsInverseOfDefaultDueDateWhenDueCrossesMonth() {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        let billing = calendar.date(from: DateComponents(year: 2026, month: 7, day: 1))!
+        let due = BillRules.defaultDueDate(
+            billingMonth: billing,
+            statementDay: 20,
+            dueDay: 8,
+            calendar: calendar
+        )
+        let statement = BillRules.statementDate(forDueDate: due, statementDay: 20, calendar: calendar)
+        XCTAssertEqual(calendar.component(.month, from: statement), 7)
+        XCTAssertEqual(calendar.component(.day, from: statement), 20)
+        XCTAssertEqual(calendar.component(.month, from: due), 8)
+        XCTAssertEqual(calendar.component(.day, from: due), 8)
+    }
+
+    func testStatementDateStaysInSameMonthWhenDueDayIsLater() {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        let due = calendar.date(from: DateComponents(year: 2026, month: 7, day: 25))!
+        let statement = BillRules.statementDate(forDueDate: due, statementDay: 10, calendar: calendar)
+        XCTAssertEqual(calendar.component(.month, from: statement), 7)
+        XCTAssertEqual(calendar.component(.day, from: statement), 10)
+    }
+
+    func testNextSevenDaysOutstandingIncludesTodayAndExcludesPending() {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        func day(_ value: Int) -> Date {
+            calendar.date(from: DateComponents(year: 2026, month: 7, day: value))!
+        }
+        let now = day(20)
+        let total = BillRules.nextSevenDaysOutstanding(
+            snapshots: [
+                DashboardBillSnapshot(amount: 100, paid: 0, dueDate: day(20), amountPending: false, skipped: false),
+                DashboardBillSnapshot(amount: 200, paid: 0, dueDate: day(27), amountPending: false, skipped: false),
+                DashboardBillSnapshot(amount: 300, paid: 0, dueDate: day(28), amountPending: false, skipped: false),
+                DashboardBillSnapshot(amount: 999, paid: 0, dueDate: day(22), amountPending: true, skipped: false),
+                DashboardBillSnapshot(amount: 50, paid: 0, dueDate: day(19), amountPending: false, skipped: false)
+            ],
+            now: now,
+            calendar: calendar
+        )
+        XCTAssertEqual(total, 300) // 20号100 + 27号200；28号超7天；待补不计；19号已过
+    }
+
     func testDefaultDueDateClampsToLeapYearMonthEnd() {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = TimeZone(secondsFromGMT: 0)!

@@ -115,6 +115,7 @@ final class CreditCardManagerUITests: XCTestCase {
         XCTAssertTrue(outstanding.label.contains("人民币 7,500 元"))
         XCTAssertTrue(current.label.contains("人民币 7,500 元"))
         XCTAssertTrue(app.staticTexts["dashboard.nextDue"].exists)
+        XCTAssertTrue(app.staticTexts["dashboard.nextSevenDays"].waitForExistence(timeout: 2))
         XCTAssertTrue(app.staticTexts["待补金额"].firstMatch.exists)
         XCTAssertTrue(app.staticTexts["房租"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts["招行信用卡"].waitForExistence(timeout: 5))
@@ -462,6 +463,22 @@ final class CreditCardManagerUITests: XCTestCase {
             app.descendants(matching: .any)["privacy.view.shield"].exists,
             "窗口级遮罩显示时不得同时有 privacy.view.shield"
         )
+    }
+
+    @MainActor
+    func testPendingAmountFillSheetOnlyAsksForAmount() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-ui-testing", "-ui-seed-dashboard", "-ui-notifications-authorized"]
+        app.launch()
+        completeOnboarding(in: app)
+
+        let fill = app.buttons["dashboard.bill.completeAmount"].firstMatch
+        XCTAssertTrue(fill.waitForExistence(timeout: 5))
+        fill.tap()
+        XCTAssertTrue(app.descendants(matching: .any)["amount.fill.sheet"].firstMatch.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.textFields["bill.fill.amount"].waitForExistence(timeout: 3))
+        XCTAssertFalse(app.textFields["bill.edit.dueDate"].exists)
+        XCTAssertFalse(app.datePickers["bill.edit.dueDate"].exists)
     }
 
     @MainActor

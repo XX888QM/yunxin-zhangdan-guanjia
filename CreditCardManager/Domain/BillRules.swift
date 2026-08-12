@@ -235,6 +235,44 @@ enum BillRules {
         return calendar.date(from: components)!
     }
 
+    /// 由还款日反推出账日：还款日大于账单日则同月，否则为上一月。
+    static func statementDate(
+        forDueDate dueDate: Date,
+        statementDay: Int,
+        calendar: Calendar
+    ) -> Date {
+        let dueDay = calendar.component(.day, from: dueDate)
+        let dueMonthStart = calendar.date(
+            from: calendar.dateComponents([.year, .month], from: dueDate)
+        )!
+        let offset = dueDay > statementDay ? 0 : -1
+        let targetMonth = calendar.date(byAdding: .month, value: offset, to: dueMonthStart)!
+        let lastDay = calendar.range(of: .day, in: .month, for: targetMonth)!.count
+        var components = calendar.dateComponents([.year, .month], from: targetMonth)
+        components.day = min(max(statementDay, 1), lastDay)
+        return calendar.date(from: components)!
+    }
+
+    /// 今天起 7 个自然日内（含今天）未还金额；待补金额不计入。
+    static func nextSevenDaysOutstanding(
+        snapshots: [DashboardBillSnapshot],
+        now: Date,
+        calendar: Calendar
+    ) -> Decimal {
+        let today = calendar.startOfDay(for: now)
+        guard let end = calendar.date(byAdding: .day, value: 7, to: today) else { return 0 }
+        var total: Decimal = 0
+        for snapshot in snapshots where !snapshot.skipped && !snapshot.amountPending {
+            let rem = remaining(amount: snapshot.amount, paid: snapshot.paid)
+            guard rem > 0 else { continue }
+            let due = calendar.startOfDay(for: snapshot.dueDate)
+            if due >= today, due <= end {
+                total += rem
+            }
+        }
+        return total
+    }
+
     static func monthlyTotals(
         snapshots: [BillStatisticsSnapshot],
         monthContaining monthDate: Date,

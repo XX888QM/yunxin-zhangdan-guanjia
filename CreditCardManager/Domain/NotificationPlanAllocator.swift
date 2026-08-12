@@ -2,6 +2,7 @@ import Foundation
 
 enum ReminderKind: String, Sendable, Equatable {
     case preDue
+    case fillAmount
     case overdue
 }
 
@@ -39,7 +40,7 @@ enum NotificationPlanAllocator {
 
         for billID in billIDs {
             let all = byBill[billID]!
-            let preDue = all.filter { $0.kind == .preDue }
+            let preDue = all.filter { $0.kind == .preDue || $0.kind == .fillAmount }
                 .sorted { ($0.fireDate, $0.identifier) < ($1.fireDate, $1.identifier) }
             let overdue = all.filter { $0.kind == .overdue }
                 .sorted { ($0.fireDate, $0.identifier) < ($1.fireDate, $1.identifier) }

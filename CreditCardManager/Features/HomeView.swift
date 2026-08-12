@@ -19,6 +19,7 @@ struct HomeView: View {
     @State private var pendingDeleteBill: Bill?
     @State private var editPlanTarget: BillPlan?
     @State private var editAmountBill: Bill?
+    @State private var fillAmountBill: Bill?
     @State private var navigateBill: Bill?
     @State private var actionMessage: String?
 
@@ -49,9 +50,26 @@ struct HomeView: View {
         dashboardSummary.currentMonthOutstanding
     }
 
-    /// 全部待还：待办范围内（逾期与本月）所有未还账期的剩余金额。
+    /// 本月及逾期待还：待办范围内所有未还账期的剩余金额。
     private var allOutstanding: Decimal {
         dashboardSummary.allOutstanding
+    }
+
+    /// 今天起 7 个自然日（含今天）的未还金额；跨月也算，待补不计入。
+    private var nextSevenDaysOutstanding: Decimal {
+        BillRules.nextSevenDaysOutstanding(
+            snapshots: bills.map {
+                DashboardBillSnapshot(
+                    amount: $0.amount,
+                    paid: $0.paidAmount,
+                    dueDate: $0.dueDate,
+                    amountPending: $0.amountPending,
+                    skipped: $0.isSkipped
+                )
+            },
+            now: Date(),
+            calendar: .current
+        )
     }
 
     private var nextBill: Bill? {
@@ -105,6 +123,7 @@ struct HomeView: View {
                         allOutstanding: allOutstanding,
                         currentOutstanding: currentOutstanding,
                         overdueOutstanding: dashboardSummary.overdueOutstanding,
+                        nextSevenDaysOutstanding: nextSevenDaysOutstanding,
                         pendingAmountCount: dashboardSummary.pendingAmountCount,
                         nextBill: nextBill
                     )
@@ -168,6 +187,9 @@ struct HomeView: View {
             .sheet(item: $editAmountBill) { bill in
                 BillAmountEditSheet(bill: bill, notificationScheduler: notificationScheduler)
                     .accessibilityIdentifier("amount.edit.sheet")
+            }
+            .sheet(item: $fillAmountBill) { bill in
+                PendingAmountFillSheet(bill: bill, notificationScheduler: notificationScheduler)
             }
 #if DEBUG
             .onAppear {
@@ -250,7 +272,7 @@ struct HomeView: View {
                 ForEach(bills) { bill in
                     DashboardBillCard(bill: bill) {
                         if bill.amountPending {
-                            editAmountBill = bill
+                            fillAmountBill = bill
                         } else {
                             repayChoiceBill = bill
                         }
@@ -391,6 +413,7 @@ private struct DashboardSummaryHeader: View {
     let allOutstanding: Decimal
     let currentOutstanding: Decimal
     let overdueOutstanding: Decimal
+    let nextSevenDaysOutstanding: Decimal
     let pendingAmountCount: Int
     let nextBill: Bill?
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -402,11 +425,16 @@ private struct DashboardSummaryHeader: View {
             } else {
                 HStack(alignment: .top, spacing: 16) { amounts }
             }
-            HStack(spacing: 20) {
+            HStack(spacing: 16) {
                 compactSummary(
                     "已逾期",
                     value: currency(overdueOutstanding),
                     identifier: "dashboard.overdue"
+                )
+                compactSummary(
+                    "7天内待还",
+                    value: currency(nextSevenDaysOutstanding),
+                    identifier: "dashboard.nextSevenDays"
                 )
                 compactSummary(
                     "待补金额",
@@ -450,7 +478,7 @@ private struct DashboardSummaryHeader: View {
 
     @ViewBuilder
     private var amounts: some View {
-        amountBlock("全部待还", allOutstanding, "dashboard.outstanding")
+        amountBlock("本月及逾期", allOutstanding, "dashboard.outstanding")
         amountBlock("本月待还", currentOutstanding, "dashboard.current")
     }
 

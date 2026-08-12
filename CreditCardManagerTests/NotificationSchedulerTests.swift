@@ -276,6 +276,78 @@ final class NotificationSchedulerTests: XCTestCase {
         XCTAssertFalse(center.pending.contains { $0.identifier.contains(".od3.") })
     }
 
+    func testFillAmountSchedulesStatementDayAndChaseDays() {
+        let now = date(2026, 7, 1, 8)
+        let scheduler = NotificationScheduler(
+            center: FakeNotificationCenterClient(),
+            calendar: calendar,
+            now: { now },
+            preferencesProvider: { self.prefs(overdue: .off, privacy: .hideAmount) }
+        )
+        // 还款 8/8、账单日 20 → 出账 7/20
+        let fills = scheduler.plans(for: BillReminderSnapshot(
+            billID: UUID(),
+            cardName: "招行",
+            dueDate: date(2026, 8, 8, 9),
+            remainingAmount: 0,
+            amountPending: true,
+            reminderOffsets: [0],
+            reminderHour: 9,
+            reminderMinute: 0,
+            statementDay: 20
+        )).filter { $0.kind == .fillAmount }
+        XCTAssertEqual(fills.count, 3)
+        XCTAssertEqual(fills.map(\.identifier).map { $0.split(separator: ".").last.map(String.init) }, ["0", "1", "3"])
+        XCTAssertEqual(calendar.startOfDay(for: fills[0].fireDate), calendar.startOfDay(for: date(2026, 7, 20, 0)))
+        XCTAssertEqual(calendar.startOfDay(for: fills[1].fireDate), calendar.startOfDay(for: date(2026, 7, 21, 0)))
+        XCTAssertEqual(calendar.startOfDay(for: fills[2].fireDate), calendar.startOfDay(for: date(2026, 7, 23, 0)))
+        XCTAssertTrue(fills[0].body.contains("招行"))
+        XCTAssertFalse(fills[0].body.contains("¥"))
+    }
+
+    func testFillAmountNotScheduledWithoutStatementDay() {
+        let scheduler = NotificationScheduler(
+            center: FakeNotificationCenterClient(),
+            calendar: calendar,
+            now: { self.date(2026, 7, 1, 0) },
+            preferencesProvider: { self.prefs(overdue: .off, privacy: .full) }
+        )
+        let fills = scheduler.plans(for: BillReminderSnapshot(
+            billID: UUID(), cardName: "招行", dueDate: date(2026, 8, 8, 9),
+            remainingAmount: 0, amountPending: true
+        )).filter { $0.kind == .fillAmount }
+        XCTAssertTrue(fills.isEmpty)
+    }
+
+    func testFilledBillStopsFillReminders() {
+        let scheduler = NotificationScheduler(
+            center: FakeNotificationCenterClient(),
+            calendar: calendar,
+            now: { self.date(2026, 7, 1, 0) },
+            preferencesProvider: { self.prefs(overdue: .off, privacy: .full) }
+        )
+        let fills = scheduler.plans(for: BillReminderSnapshot(
+            billID: UUID(), cardName: "招行", dueDate: date(2026, 8, 8, 9),
+            remainingAmount: 100, amountPending: false, statementDay: 20
+        )).filter { $0.kind == .fillAmount }
+        XCTAssertTrue(fills.isEmpty)
+    }
+
+    func testPrivateFillNotificationHidesBillName() {
+        let scheduler = NotificationScheduler(
+            center: FakeNotificationCenterClient(),
+            calendar: calendar,
+            now: { self.date(2026, 7, 1, 0) },
+            preferencesProvider: { self.prefs(overdue: .off, privacy: .hideNameAndAmount) }
+        )
+        let fill = scheduler.plans(for: BillReminderSnapshot(
+            billID: UUID(), cardName: "招行", dueDate: date(2026, 8, 8, 9),
+            remainingAmount: 0, amountPending: true, statementDay: 20
+        )).first { $0.kind == .fillAmount }
+        XCTAssertEqual(fill?.title, "账单提醒")
+        XCTAssertFalse(fill?.body.contains("招行") ?? true)
+    }
+
     func testPaidAndSkippedBillsScheduleNothing() {
         let scheduler = NotificationScheduler(
             center: FakeNotificationCenterClient(),
