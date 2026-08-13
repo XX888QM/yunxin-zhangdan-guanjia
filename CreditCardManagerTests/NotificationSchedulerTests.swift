@@ -506,6 +506,33 @@ final class NotificationSchedulerTests: XCTestCase {
         XCTAssertEqual(bCount, 2)
     }
 
+    func testFillRemindersNeverDisplaceRepaymentRemindersAtCapacity() {
+        let plans = (0..<20).flatMap { index -> [ReminderPlan] in
+            let id = UUID(uuidString: String(format: "00000000-0000-0000-0000-%012d", index))!
+            let fills = [0, 1, 3].map { chase in
+                ReminderPlan(
+                    billID: id, kind: .fillAmount,
+                    identifier: "ccm.bill.\(id.uuidString).fill.\(chase)",
+                    fireDate: date(2026, 7, 1 + chase, 9), title: "t", body: "b"
+                )
+            }
+            let repayments = [7, 3, 1, 0].map { offset in
+                ReminderPlan(
+                    billID: id, kind: .preDue,
+                    identifier: "ccm.bill.\(id.uuidString).day.\(offset)",
+                    fireDate: date(2026, 7, 20 - offset, 9), title: "t", body: "b"
+                )
+            }
+            return fills + repayments
+        }
+
+        let selected = NotificationPlanAllocator.select(plans: plans, limit: 60)
+
+        XCTAssertEqual(selected.count, 60)
+        XCTAssertTrue(selected.allSatisfy { $0.kind == .preDue })
+        XCTAssertEqual(Set(selected.map(\.billID)).count, 20)
+    }
+
     func testOverdueRemindersDoNotDisplaceAnotherBillsOnlyReminder() {
         let onlyBill = UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         let heavyBill = UUID(uuidString: "00000000-0000-0000-0000-000000000002")!

@@ -290,11 +290,15 @@ final class PersistenceTests: XCTestCase {
                 configurations: [ModelConfiguration(url: storeURL)]
             )
             let context = container.mainContext
-            let plan = BillPlan(
-                title: "房租", kind: .life, category: .rent, amountMode: .fixed,
-                fixedAmount: 6500, startDate: originalStart, recurrenceUnit: .month,
-                recurrenceInterval: 1
+            let card = CreditCard(
+                bankName: "原卡", nickname: "原卡", statementDay: 20, dueDay: 10
             )
+            let plan = BillPlan(
+                title: "原卡", kind: .creditCard, category: .creditCard, amountMode: .fixed,
+                fixedAmount: 6500, startDate: originalStart, recurrenceUnit: .month,
+                recurrenceInterval: 1, card: card
+            )
+            context.insert(card)
             context.insert(plan)
             try context.save()
             try BillPlanCoordinator(modelContext: context, calendar: cal, now: { today }).reconcile()
@@ -306,6 +310,7 @@ final class PersistenceTests: XCTestCase {
         )
         let context = container.mainContext
         let plan = try XCTUnwrap(try context.fetch(FetchDescriptor<BillPlan>()).first)
+        let originalCard = try XCTUnwrap(plan.card)
         let beforeIDs = Set(try context.fetch(FetchDescriptor<Bill>()).map(\.id))
         XCTAssertTrue(try context.fetch(FetchDescriptor<Bill>()).contains {
             cal.startOfDay(for: $0.scheduledDueDate) > cal.startOfDay(for: today)
@@ -319,12 +324,19 @@ final class PersistenceTests: XCTestCase {
             applyFields: { p in
                 p.title = "改成别的名字"
                 p.startDate = editedStart
+                PlanStatementCard.apply(to: p, statementDay: 25, context: context)
             },
             save: { throw PersistenceTestError.saveFailed }
         ))
 
-        XCTAssertEqual(plan.title, "房租", "计划名回滚")
+        XCTAssertEqual(plan.title, "原卡", "计划名回滚")
         XCTAssertEqual(plan.startDate, originalStart, "计划开始日回滚")
+        XCTAssertEqual(plan.card?.id, originalCard.id, "计划卡片关联回滚")
+        XCTAssertEqual(originalCard.bankName, "原卡", "卡片名称回滚")
+        XCTAssertEqual(originalCard.nickname, "原卡", "卡片昵称回滚")
+        XCTAssertEqual(originalCard.statementDay, 20, "账单日回滚")
+        XCTAssertEqual(originalCard.dueDay, 10, "还款日回滚")
+        XCTAssertTrue(plan.bills.allSatisfy { $0.card?.id == originalCard.id }, "账期卡片关联回滚")
         XCTAssertEqual(
             Set(try context.fetch(FetchDescriptor<Bill>()).map(\.id)),
             beforeIDs,
@@ -337,9 +349,43 @@ final class PersistenceTests: XCTestCase {
         )
         let rc = reopened.mainContext
         let reopenedPlan = try XCTUnwrap(try rc.fetch(FetchDescriptor<BillPlan>()).first)
-        XCTAssertEqual(reopenedPlan.title, "房租")
+        XCTAssertEqual(reopenedPlan.title, "原卡")
         XCTAssertEqual(reopenedPlan.startDate, originalStart)
+        XCTAssertEqual(reopenedPlan.card?.statementDay, 20)
+        XCTAssertEqual(reopenedPlan.card?.dueDay, 10)
         XCTAssertEqual(Set(try rc.fetch(FetchDescriptor<Bill>()).map(\.id)), beforeIDs)
+    }
+
+    @MainActor
+    func testRemovingStatementDayClearsExistingBillFallback() throws {
+        let container = try ModelContainer(
+            for: CreditCard.self, Bill.self, BillPlan.self, PaymentRecord.self,
+            configurations: ModelConfiguration(isStoredInMemoryOnly: true)
+        )
+        let context = container.mainContext
+        let dueDate = Date(timeIntervalSince1970: 1_786_838_400)
+        let card = CreditCard(bankName: "招行", nickname: "招行", statementDay: 20, dueDay: 8)
+        let plan = BillPlan(
+            title: "招行", kind: .creditCard, category: .creditCard,
+            amountMode: .perOccurrence, fixedAmount: nil, startDate: dueDate,
+            recurrenceUnit: .month, recurrenceInterval: 1, card: card
+        )
+        let bill = Bill(
+            billingMonth: dueDate, amount: 0, dueDate: dueDate,
+            amountPending: true, occurrenceIndex: 0,
+            occurrenceKey: Bill.occurrenceKey(planID: plan.id, index: 0),
+            plan: plan, card: card
+        )
+        context.insert(card)
+        context.insert(plan)
+        context.insert(bill)
+        try context.save()
+
+        PlanStatementCard.apply(to: plan, statementDay: nil, context: context)
+
+        XCTAssertNil(plan.card)
+        XCTAssertNil(bill.card)
+        XCTAssertNil(BillReminderSnapshot(bill: bill).statementDay)
     }
 
     // MARK: - v1 备份导入 legacy segment 规范化

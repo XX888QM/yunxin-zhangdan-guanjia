@@ -41,7 +41,12 @@ enum NotificationPlanAllocator {
         for billID in billIDs {
             let all = byBill[billID]!
             let preDue = all.filter { $0.kind == .preDue || $0.kind == .fillAmount }
-                .sorted { ($0.fireDate, $0.identifier) < ($1.fireDate, $1.identifier) }
+                .sorted {
+                    let lhsPriority = $0.kind == .preDue ? 0 : 1
+                    let rhsPriority = $1.kind == .preDue ? 0 : 1
+                    return (lhsPriority, $0.fireDate, $0.identifier)
+                        < (rhsPriority, $1.fireDate, $1.identifier)
+                }
             let overdue = all.filter { $0.kind == .overdue }
                 .sorted { ($0.fireDate, $0.identifier) < ($1.fireDate, $1.identifier) }
             remainingByBill[billID] = (preDue, overdue)

@@ -14,6 +14,11 @@ enum PlanStatementCard {
         guard plan.category == .creditCard,
               let day = statementDay,
               validDays.contains(day) else {
+            if let oldCard = plan.card {
+                for bill in plan.bills where bill.card?.id == oldCard.id {
+                    bill.card = nil
+                }
+            }
             plan.card = nil
             return
         }

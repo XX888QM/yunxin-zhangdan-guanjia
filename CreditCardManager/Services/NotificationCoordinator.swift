@@ -44,6 +44,29 @@ struct NotificationCoordinator {
 /// 计划字段快照：在套用编辑前捕获，失败时把内存对象还原到编辑前（rollback 只清磁盘，不还原属性编辑）。
 @MainActor
 private struct PlanFieldSnapshot {
+    private struct CardFields {
+        let card: CreditCard
+        let bankName: String
+        let nickname: String
+        let statementDay: Int
+        let dueDay: Int
+
+        init(_ card: CreditCard) {
+            self.card = card
+            bankName = card.bankName
+            nickname = card.nickname
+            statementDay = card.statementDay
+            dueDay = card.dueDay
+        }
+
+        func restore() {
+            card.bankName = bankName
+            card.nickname = nickname
+            card.statementDay = statementDay
+            card.dueDay = dueDay
+        }
+    }
+
     let title: String
     let kindRaw: String
     let categoryRaw: String
@@ -62,6 +85,8 @@ private struct PlanFieldSnapshot {
     let scheduleEffectiveDate: Date
     let scheduleBaseIndex: Int
     let card: CreditCard?
+    private let cardFields: CardFields?
+    private let billCards: [(Bill, CreditCard?)]
 
     init(_ plan: BillPlan) {
         title = plan.title
@@ -82,6 +107,8 @@ private struct PlanFieldSnapshot {
         scheduleEffectiveDate = plan.scheduleEffectiveDate
         scheduleBaseIndex = plan.scheduleBaseIndex
         card = plan.card
+        cardFields = plan.card.map(CardFields.init)
+        billCards = plan.bills.map { ($0, $0.card) }
     }
 
     func restore(to plan: BillPlan) {
@@ -102,6 +129,10 @@ private struct PlanFieldSnapshot {
         plan.payeeName = payeeName
         plan.scheduleEffectiveDate = scheduleEffectiveDate
         plan.scheduleBaseIndex = scheduleBaseIndex
+        cardFields?.restore()
+        for (bill, card) in billCards {
+            bill.card = card
+        }
         plan.card = card
     }
 }
