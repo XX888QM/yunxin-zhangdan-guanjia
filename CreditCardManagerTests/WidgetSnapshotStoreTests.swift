@@ -1,0 +1,130 @@
+import XCTest
+@testable import CreditCardManager
+
+final class WidgetSnapshotStoreTests: XCTestCase {
+    private var defaults: UserDefaults!
+    private var defaultsSuiteName: String!
+    private var calendar: Calendar!
+
+    override func setUp() {
+        super.setUp()
+        defaultsSuiteName = "WidgetSnapshotStoreTests.\(UUID().uuidString)"
+        defaults = UserDefaults(suiteName: defaultsSuiteName)!
+        calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+    }
+
+    override func tearDown() {
+        defaults.removePersistentDomain(forName: defaultsSuiteName)
+        defaults = nil
+        defaultsSuiteName = nil
+        super.tearDown()
+    }
+
+    @MainActor
+    func testSnapshotSortsLimitsAndCountsAllSevenDayBills() {
+        let now = date(20)
+        let snapshot = WidgetSnapshotStore.makeSnapshot(
+            bills: [
+                bill("第三", due: date(23), amount: 30),
+                bill("已还", due: date(21), amount: 10, paid: 10),
+                bill("第一", due: date(20), amount: 10),
+                bill("待补", due: date(21), amount: 0, pending: true),
+                bill("第二", due: date(22), amount: 20),
+                bill("第四", due: date(24), amount: 40),
+                bill("第七天", due: date(27), amount: 50)
+            ],
+            preferences: .init(overdueFrequency: .dailyOnce, privacyMode: .full),
+            now: now,
+            calendar: calendar
+        )
+
+        let display = snapshot.display(at: now, calendar: calendar)
+        XCTAssertEqual(display.bills.map(\.name), ["第一", "待补", "第二"])
+        XCTAssertEqual(display.sevenDayCount, 6)
+        XCTAssertNil(display.sevenDayTotal, "含待补金额时不能显示不完整合计")
+    }
+
+    @MainActor
+    func testSnapshotMasksPrivacyModes() {
+        let bills = [bill("房租", due: date(20), amount: 123)]
+        let hiddenAmount = WidgetSnapshotStore.makeSnapshot(
+            bills: bills,
+            preferences: .init(overdueFrequency: .dailyOnce, privacyMode: .hideAmount),
+            now: date(20), calendar: calendar
+        )
+        let hiddenAmountDisplay = hiddenAmount.display(at: date(20), calendar: calendar)
+        XCTAssertEqual(hiddenAmountDisplay.bills[0].name, "房租")
+        XCTAssertNil(hiddenAmountDisplay.bills[0].remainingAmount)
+        XCTAssertNil(hiddenAmountDisplay.sevenDayTotal)
+
+        let hiddenAll = WidgetSnapshotStore.makeSnapshot(
+            bills: bills,
+            preferences: .init(overdueFrequency: .dailyOnce, privacyMode: .hideNameAndAmount),
+            now: date(20), calendar: calendar
+        )
+        let hiddenAllDisplay = hiddenAll.display(at: date(20), calendar: calendar)
+        XCTAssertNil(hiddenAllDisplay.bills[0].name)
+        XCTAssertNil(hiddenAllDisplay.bills[0].remainingAmount)
+    }
+
+    @MainActor
+    func testCorruptDataFallsBackToEmptySnapshot() {
+        defaults.set(Data("not json".utf8), forKey: WidgetSnapshotStore.dataKey)
+        XCTAssertEqual(WidgetSnapshotStore.load(from: defaults), .empty)
+    }
+
+    @MainActor
+    func testSnapshotRoundTripsThroughInjectedDefaults() {
+        let source = WidgetSnapshot(
+            bills: [WidgetBillSnapshot(
+                id: UUID(), name: "房租", dueDate: date(21),
+                remainingAmount: 6_500, amountPending: false
+            )],
+            showsAmounts: true
+        )
+
+        WidgetSnapshotStore.save(source, to: defaults)
+
+        XCTAssertEqual(WidgetSnapshotStore.load(from: defaults), source)
+    }
+
+    @MainActor
+    func testSavingNewSnapshotRemovesLegacySensitiveCache() {
+        defaults.set(Data("old sensitive snapshot".utf8), forKey: WidgetSnapshotStore.legacyDataKey)
+
+        WidgetSnapshotStore.save(.empty, to: defaults)
+
+        XCTAssertNil(defaults.data(forKey: WidgetSnapshotStore.legacyDataKey))
+    }
+
+    @MainActor
+    func testDisplayWindowAdvancesWithoutOpeningApp() {
+        let archive = WidgetSnapshotStore.makeSnapshot(
+            bills: [
+                bill("今天", due: date(20), amount: 10),
+                bill("第七天", due: date(27), amount: 20),
+                bill("明天进入范围", due: date(28), amount: 30)
+            ],
+            preferences: .init(overdueFrequency: .dailyOnce, privacyMode: .full),
+            now: date(20),
+            calendar: calendar
+        )
+
+        XCTAssertEqual(
+            archive.display(at: date(20), calendar: calendar).bills.map(\.name),
+            ["今天", "第七天"]
+        )
+        let nextDay = archive.display(at: date(21), calendar: calendar)
+        XCTAssertEqual(nextDay.bills.map(\.name), ["第七天", "明天进入范围"])
+        XCTAssertEqual(nextDay.sevenDayTotal, 50)
+    }
+
+    private func bill(_ title: String, due: Date, amount: Decimal, paid: Decimal = 0, pending: Bool = false) -> Bill {
+        Bill(billingMonth: due, amount: amount, paidAmount: paid, dueDate: due, title: title, amountPending: pending, card: nil)
+    }
+
+    private func date(_ day: Int) -> Date {
+        calendar.date(from: DateComponents(year: 2026, month: 8, day: day))!
+    }
+}

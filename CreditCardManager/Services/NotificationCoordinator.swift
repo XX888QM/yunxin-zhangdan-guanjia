@@ -6,6 +6,9 @@ import OSLog
 struct NotificationCoordinator {
     let modelContext: ModelContext
     let scheduler: NotificationScheduler
+    var widgetRefresh: @MainActor ([Bill], NotificationPreferences) -> Void = { bills, preferences in
+        WidgetSnapshotStore.refresh(bills: bills, preferences: preferences)
+    }
 
     func reconcile() async -> NotificationReconcileReport {
         do {
@@ -20,7 +23,12 @@ struct NotificationCoordinator {
                     cleanupOnlyBillIDs.insert(bill.id)
                 }
             }
-            return await scheduler.reconcile(snapshots, cleanupOnlyBillIDs: cleanupOnlyBillIDs)
+            // Widget 是数据库的派生只读快照；通知系统失败不能让旧金额或旧隐私设置继续残留。
+            widgetRefresh(allBills, scheduler.currentPreferences())
+            return await scheduler.reconcile(
+                snapshots,
+                cleanupOnlyBillIDs: cleanupOnlyBillIDs
+            )
         } catch {
             var report = NotificationReconcileReport()
             report.failures.append(NotificationReconcileFailure(

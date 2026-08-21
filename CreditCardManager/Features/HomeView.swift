@@ -1,3 +1,4 @@
+import Accessibility
 import Charts
 import SwiftData
 import SwiftUI
@@ -5,6 +6,7 @@ import UIKit
 import UserNotifications
 
 struct HomeView: View {
+    @Environment(AppNavigationModel.self) private var navigation
     @Environment(\.openURL) private var openURL
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.modelContext) private var modelContext
@@ -15,7 +17,6 @@ struct HomeView: View {
     @State private var notificationStatus: UNAuthorizationStatus = .notDetermined
     @State private var showsAddBill = false
     @State private var repaymentBill: Bill?
-    @State private var repayChoiceBill: Bill?
     @State private var pendingDeleteBill: Bill?
     @State private var editPlanTarget: BillPlan?
     @State private var editAmountBill: Bill?
@@ -167,18 +168,6 @@ struct HomeView: View {
                 }
                 .accessibilityIdentifier("repayment.sheet")
             }
-            .alert(
-                "记录还款",
-                isPresented: Binding(
-                    get: { repayChoiceBill != nil },
-                    set: { if !$0 { repayChoiceBill = nil } }
-                ),
-                presenting: repayChoiceBill
-            ) { bill in
-                Button("全部还清") { markFullyPaid(bill) }
-                Button("部分还清") { repaymentBill = bill }
-                Button("取消", role: .cancel) {}
-            }
             .sheet(item: $editPlanTarget) { plan in
                 NavigationStack {
                     BillPlanFormView(plan: plan, notificationScheduler: notificationScheduler)
@@ -270,11 +259,11 @@ struct HomeView: View {
         if !bills.isEmpty {
             Section {
                 ForEach(bills) { bill in
-                    DashboardBillCard(bill: bill) {
+                    DashboardBillCard(bill: bill, onOpen: { navigateBill = bill }) {
                         if bill.amountPending {
                             fillAmountBill = bill
                         } else {
-                            repayChoiceBill = bill
+                            repaymentBill = bill
                         }
                     }
                     .contentShape(Rectangle())
@@ -338,31 +327,6 @@ struct HomeView: View {
         }
     }
 
-    private func markFullyPaid(_ bill: Bill) {
-        Task {
-            do {
-                let remaining = BillRules.remaining(amount: bill.amount, paid: bill.paidAmount)
-                guard remaining > 0 else { return }
-                let result = try await PaymentRecordCoordinator(modelContext: modelContext)
-                    .addAndReconcile(
-                        to: bill,
-                        amount: remaining,
-                        paidAt: Date(),
-                        notificationScheduler: notificationScheduler
-                    )
-                if result.postSaveReport.scheduleErrorMessage != nil {
-                    actionMessage = "还款已记录，但下一期生成失败，重开 App 会自动补上。"
-                } else if !result.postSaveReport.notificationReport.isSuccessful {
-                    actionMessage = "还款已记录，提醒未生效。"
-                }
-            } catch let error as PaymentRecordError {
-                actionMessage = error.errorDescription ?? "还款保存失败，请稍后重试。"
-            } catch {
-                actionMessage = "还款保存失败，请稍后重试。"
-            }
-        }
-    }
-
     private var emptyState: some View {
         ContentUnavailableView {
             Label(bills.isEmpty ? "还没有账单" : "本月暂无待办", systemImage: "tray")
@@ -371,15 +335,8 @@ struct HomeView: View {
                 ? "添加信用卡还款、房租、话费等账单，到期自动提醒你还款"
                 : "未来月份账单已保留，进入对应月份后会自动出现在这里")
         } actions: {
-            Button {
-                showsAddBill = true
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "plus")
-                    Text("添加第一笔账单")
-                }
-                .font(.body.weight(.semibold))
-                .padding(.horizontal, 8)
+            Button(bills.isEmpty ? "添加第一笔账单" : "查看全部账单") {
+                if bills.isEmpty { navigation.showAddBill() } else { navigation.showBills() }
             }
             .buttonStyle(.borderedProminent)
             .buttonBorderShape(.capsule)
@@ -432,9 +389,9 @@ private struct DashboardSummaryHeader: View {
                     identifier: "dashboard.overdue"
                 )
                 compactSummary(
-                    "7天内待还",
-                    value: currency(nextSevenDaysOutstanding),
-                    identifier: "dashboard.nextSevenDays"
+                    "本月待还",
+                    value: currency(currentOutstanding),
+                    identifier: "dashboard.current"
                 )
                 compactSummary(
                     "待补金额",
@@ -479,7 +436,7 @@ private struct DashboardSummaryHeader: View {
     @ViewBuilder
     private var amounts: some View {
         amountBlock("本月及逾期", allOutstanding, "dashboard.outstanding")
-        amountBlock("本月待还", currentOutstanding, "dashboard.current")
+        amountBlock("7天内待还", nextSevenDaysOutstanding, "dashboard.nextSevenDays")
     }
 
     private func amountBlock(_ title: String, _ amount: Decimal, _ identifier: String) -> some View {
@@ -529,6 +486,7 @@ private struct DashboardSummaryHeader: View {
 
 private struct DashboardBillCard: View {
     let bill: Bill
+    let onOpen: () -> Void
     let onRepay: () -> Void
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
@@ -571,6 +529,10 @@ private struct DashboardBillCard: View {
                 .stroke(Color.primary.opacity(0.05), lineWidth: 1)
         )
         .shadow(color: .black.opacity(0.05), radius: 8, x: 0, y: 2)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("\(bill.displayName)，\(bill.amountPending ? "待补金额" : "待还 \(spokenCurrency(remaining))")，\(countdownText)")
+        .accessibilityHint("双击查看账单详情")
+        .accessibilityAction(named: "查看详情", onOpen)
     }
 
     private var reminderIcon: some View {
@@ -690,6 +652,7 @@ enum BudgetPreference {
 }
 
 struct StatisticsView: View {
+    @Environment(AppNavigationModel.self) private var navigation
     @Query(sort: \Bill.dueDate) private var bills: [Bill]
     @AppStorage(BudgetPreference.key) private var monthlyBudget = 0.0
 
@@ -743,6 +706,16 @@ struct StatisticsView: View {
     var body: some View {
         NavigationStack {
             List {
+                if bills.isEmpty {
+                    ContentUnavailableView {
+                        Label("还没有统计数据", systemImage: "chart.bar")
+                    } description: {
+                        Text("添加账单后，这里会显示还款情况")
+                    } actions: {
+                        Button("添加账单") { navigation.showAddBill() }
+                    }
+                    .accessibilityIdentifier("statistics.empty")
+                } else {
                 Section {
                     VStack(alignment: .leading, spacing: 8) {
                         Label("本月结论", systemImage: "sparkles")
@@ -778,12 +751,27 @@ struct StatisticsView: View {
                             )
                             .foregroundStyle(by: .value("分类", statCategoryName(item.category)))
                             .cornerRadius(4)
+                            .accessibilityLabel(statCategoryName(item.category))
+                            .accessibilityValue(spokenCurrency(item.amount))
                         }
                     .frame(height: 240)
-                    .accessibilityLabel("本月分类占比，\(categoryTotals.map { "\(statCategoryName($0.category)) \(currency($0.amount))" }.joined(separator: "，"))")
+                    .accessibilityLabel("本月分类占比")
+                    .accessibilityChartDescriptor(CategoryChartAudioDescriptor(
+                        values: categoryTotals.map {
+                            CategoryChartAudioValue(
+                                label: statCategoryName($0.category),
+                                amount: amountDouble($0.amount)
+                            )
+                        }
+                    ))
                     .accessibilityIdentifier("statistics.categoryChart")
+                    ForEach(categoryTotals, id: \.category) { item in
+                        let ratio = currentTotals.due > 0 ? amountDouble(item.amount) / amountDouble(currentTotals.due) * 100 : 0
+                        LabeledContent(statCategoryName(item.category), value: "\(currency(item.amount))，\(ratio.formatted(.number.precision(.fractionLength(0))))%")
+                    }
                     }
                 }
+                if recentMonths.filter({ $0.due > 0 || $0.paid > 0 }).count >= 2 {
                 Section("最近六个月应还与已还") {
                     Chart {
                         ForEach(recentMonths) { totals in
@@ -793,17 +781,32 @@ struct StatisticsView: View {
                             )
                             .position(by: .value("类型", "应还"))
                             .foregroundStyle(by: .value("类型", "应还"))
+                            .accessibilityLabel("\(monthLabel(totals.month))应还")
+                            .accessibilityValue(spokenCurrency(totals.due))
                             BarMark(
                                 x: .value("月份", monthLabel(totals.month)),
                                 y: .value("金额", amountDouble(totals.paid))
                             )
                             .position(by: .value("类型", "已还"))
                             .foregroundStyle(by: .value("类型", "已还"))
+                            .accessibilityLabel("\(monthLabel(totals.month))已还")
+                            .accessibilityValue(spokenCurrency(totals.paid))
                         }
                     }
                     .frame(height: 220)
-                    .accessibilityLabel("最近六个月应还与已还趋势")
+                    .accessibilityLabel("最近六个月应还与已还趋势，\(recentMonths.map { "\(monthLabel($0.month))应还\(currency($0.due))，已还\(currency($0.paid))" }.joined(separator: "；"))")
+                    .accessibilityChartDescriptor(MonthlyChartAudioDescriptor(
+                        values: recentMonths.map {
+                            MonthlyChartAudioValue(
+                                month: monthLabel($0.month),
+                                due: amountDouble($0.due),
+                                paid: amountDouble($0.paid)
+                            )
+                        }
+                    ))
                     .accessibilityIdentifier("statistics.chart")
+                }
+                }
                 }
             }
             .contentMargins(.bottom, 88, for: .scrollContent)
@@ -887,6 +890,88 @@ struct StatisticsView: View {
     private func amountDouble(_ amount: Decimal) -> Double {
         (amount as NSDecimalNumber).doubleValue
     }
+}
+
+private struct CategoryChartAudioValue {
+    let label: String
+    let amount: Double
+}
+
+private struct CategoryChartAudioDescriptor: AXChartDescriptorRepresentable {
+    let values: [CategoryChartAudioValue]
+
+    func makeChartDescriptor() -> AXChartDescriptor {
+        let labels = values.map(\.label)
+        let maximum = max(values.map(\.amount).max() ?? 0, 1)
+        let xAxis = AXCategoricalDataAxisDescriptor(title: "账单分类", categoryOrder: labels)
+        let yAxis = AXNumericDataAxisDescriptor(
+            title: "应还金额",
+            range: 0...maximum,
+            gridlinePositions: [],
+            valueDescriptionProvider: chartCurrency
+        )
+        let series = AXDataSeriesDescriptor(
+            name: "本月分类应还",
+            isContinuous: false,
+            dataPoints: values.map {
+                AXDataPoint(x: $0.label, y: $0.amount, label: $0.label)
+            }
+        )
+        let descriptor = AXChartDescriptor(
+            title: "本月分类占比",
+            summary: values.map { "\($0.label) \(chartCurrency($0.amount))" }.joined(separator: "，"),
+            xAxis: xAxis,
+            yAxis: yAxis,
+            series: [series]
+        )
+        descriptor.contentDirection = .radialClockwise
+        return descriptor
+    }
+}
+
+private struct MonthlyChartAudioValue {
+    let month: String
+    let due: Double
+    let paid: Double
+}
+
+private struct MonthlyChartAudioDescriptor: AXChartDescriptorRepresentable {
+    let values: [MonthlyChartAudioValue]
+
+    func makeChartDescriptor() -> AXChartDescriptor {
+        let labels = values.map(\.month)
+        let maximum = max(values.flatMap { [$0.due, $0.paid] }.max() ?? 0, 1)
+        let xAxis = AXCategoricalDataAxisDescriptor(title: "月份", categoryOrder: labels)
+        let yAxis = AXNumericDataAxisDescriptor(
+            title: "金额",
+            range: 0...maximum,
+            gridlinePositions: [],
+            valueDescriptionProvider: chartCurrency
+        )
+        let dueSeries = AXDataSeriesDescriptor(
+            name: "应还",
+            isContinuous: false,
+            dataPoints: values.map { AXDataPoint(x: $0.month, y: $0.due) }
+        )
+        let paidSeries = AXDataSeriesDescriptor(
+            name: "已还",
+            isContinuous: false,
+            dataPoints: values.map { AXDataPoint(x: $0.month, y: $0.paid) }
+        )
+        return AXChartDescriptor(
+            title: "最近六个月应还与已还",
+            summary: values.map {
+                "\($0.month)应还\(chartCurrency($0.due))，已还\(chartCurrency($0.paid))"
+            }.joined(separator: "；"),
+            xAxis: xAxis,
+            yAxis: yAxis,
+            series: [dueSeries, paidSeries]
+        )
+    }
+}
+
+private func chartCurrency(_ value: Double) -> String {
+    "人民币 \(value.formatted(.number.grouping(.automatic).precision(.fractionLength(0...2)))) 元"
 }
 
 private func currency(_ amount: Decimal) -> String {

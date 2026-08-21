@@ -1,6 +1,17 @@
 import Foundation
 import UserNotifications
 
+private final class NotificationResponseBox: @unchecked Sendable {
+    let response: UNNotificationResponse
+    init(_ response: UNNotificationResponse) { self.response = response }
+}
+
+private final class NotificationCompletionBox: @unchecked Sendable {
+    private let completion: () -> Void
+    init(_ completion: @escaping () -> Void) { self.completion = completion }
+    func call() { completion() }
+}
+
 @MainActor
 protocol NotificationCenterClient: Sendable {
     func authorizationStatus() async -> UNAuthorizationStatus
@@ -100,6 +111,9 @@ struct NotificationRequestSignature: Hashable, Sendable {
     let hour: Int
     let minute: Int
     let timeZoneIdentifier: String
+    let categoryIdentifier: String
+    let billID: String
+    let route: String
 }
 
 @MainActor
@@ -143,9 +157,11 @@ final class SystemNotificationCenterClient: NotificationCenterClient {
     }
 }
 
+@MainActor
 final class NotificationPresentationDelegate: NSObject, UNUserNotificationCenterDelegate,
     @unchecked Sendable {
-    static let presentationOptions: UNNotificationPresentationOptions = [.banner, .sound]
+    nonisolated static let presentationOptions: UNNotificationPresentationOptions = [.banner, .sound]
+    var responseHandler: ((UNNotificationResponse) async -> Void)?
 
     nonisolated func userNotificationCenter(
         _ center: UNUserNotificationCenter,
@@ -154,12 +170,32 @@ final class NotificationPresentationDelegate: NSObject, UNUserNotificationCenter
     ) {
         completionHandler(Self.presentationOptions)
     }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse,
+        withCompletionHandler completionHandler: @escaping () -> Void
+    ) {
+        let responseBox = NotificationResponseBox(response)
+        let completionBox = NotificationCompletionBox(completionHandler)
+        Task { @MainActor [weak self] in
+            await self?.responseHandler?(responseBox.response)
+            completionBox.call()
+        }
+    }
 }
 
 @MainActor
 final class NotificationScheduler {
     static let identifierPrefix = "ccm.bill."
     static let testIdentifier = "ccm.test"
+    static let snoozeIdentifierPrefix = "ccm.snooze."
+    static let notificationCategoryIdentifier = "ccm.bill.actions"
+    static let openBillActionIdentifier = "ccm.openBill"
+    static let snoozeActionIdentifier = "ccm.snoozeOneHour"
+    static let confirmPaidActionIdentifier = "ccm.confirmPaid"
+    static let billIDUserInfoKey = "ccm.billID"
+    static let routeUserInfoKey = "ccm.route"
     private static let threeTimesHours = [9, 12, 20]
     private static let overdueHorizonDays = 7
     private static let maxLeadDays = 10
@@ -171,6 +207,7 @@ final class NotificationScheduler {
     private let now: () -> Date
     private let preferencesProvider: () -> NotificationPreferences
     private var operationTail: Task<Void, Never>?
+    private weak var navigation: AppNavigationModel?
 
     init(
         center: any NotificationCenterClient = SystemNotificationCenterClient(),
@@ -182,10 +219,30 @@ final class NotificationScheduler {
         self.calendar = calendar
         self.now = now
         self.preferencesProvider = preferencesProvider
+        Self.presentationDelegate.responseHandler = { [weak self] response in
+            await self?.handle(response)
+        }
     }
 
     static func installForegroundPresentation() {
-        UNUserNotificationCenter.current().delegate = presentationDelegate
+        let center = UNUserNotificationCenter.current()
+        center.delegate = presentationDelegate
+        center.setNotificationCategories([
+            UNNotificationCategory(
+                identifier: notificationCategoryIdentifier,
+                actions: [
+                    UNNotificationAction(identifier: openBillActionIdentifier, title: "打开账单", options: [.foreground]),
+                    UNNotificationAction(identifier: snoozeActionIdentifier, title: "1小时后提醒", options: [.foreground]),
+                    UNNotificationAction(identifier: confirmPaidActionIdentifier, title: "确认已还清", options: [.foreground])
+                ],
+                intentIdentifiers: [],
+                options: []
+            )
+        ])
+    }
+
+    func setNavigationModel(_ navigation: AppNavigationModel) {
+        self.navigation = navigation
     }
 
     func requestPermission() async throws -> Bool {
@@ -203,6 +260,10 @@ final class NotificationScheduler {
 
     func authorizationStatus() async -> UNAuthorizationStatus {
         await center.authorizationStatus()
+    }
+
+    func currentPreferences() -> NotificationPreferences {
+        preferencesProvider()
     }
 
     /// 当前已安排的 `ccm.bill.` 前缀待发通知数量（串行于 reconcile/cancel 之后）。
@@ -512,8 +573,12 @@ final class NotificationScheduler {
         let selectedPlans = NotificationPlanAllocator.select(plans: allPlans)
         var report = NotificationReconcileReport(targetCount: selectedPlans.count)
 
-        let existing = await center.pendingRequests()
-            .filter { $0.identifier.hasPrefix(Self.identifierPrefix) }
+        let pending = await center.pendingRequests()
+        report.failures.append(contentsOf: await sanitizeSnoozeRequests(
+            pending,
+            privacy: preferences.privacyMode
+        ))
+        let existing = pending.filter { $0.identifier.hasPrefix(Self.identifierPrefix) }
         let existingByID = Dictionary(uniqueKeysWithValues: existing.map { ($0.identifier, $0) })
         let targetByID = Dictionary(uniqueKeysWithValues: selectedPlans.map { ($0.identifier, $0) })
         let targetIDs = Set(targetByID.keys)
@@ -646,6 +711,48 @@ final class NotificationScheduler {
         return report
     }
 
+    /// Snooze 不参与 60 条公平分配，但隐私收紧时必须重写旧正文，不能遗留完整金额/名称。
+    private func sanitizeSnoozeRequests(
+        _ pending: [UNNotificationRequest],
+        privacy: NotificationPrivacyMode
+    ) async -> [NotificationReconcileFailure] {
+        guard privacy != .full else { return [] }
+        var failures: [NotificationReconcileFailure] = []
+        for request in pending where request.identifier.hasPrefix(Self.snoozeIdentifierPrefix) {
+            let text = NotificationContentFormatter.snooze(
+                sourceTitle: request.content.title,
+                sourceBody: request.content.body,
+                privacy: privacy
+            )
+            guard request.content.title != text.title || request.content.body != text.body else {
+                continue
+            }
+            let content = UNMutableNotificationContent()
+            content.title = text.title
+            content.body = text.body
+            content.sound = request.content.sound
+            content.categoryIdentifier = Self.notificationCategoryIdentifier
+            content.userInfo = request.content.userInfo
+            center.removePending(ids: [request.identifier])
+            do {
+                try await center.add(UNNotificationRequest(
+                    identifier: request.identifier,
+                    content: content,
+                    trigger: request.trigger
+                ))
+            } catch {
+                let rawBillID = request.content.userInfo[Self.billIDUserInfoKey] as? String
+                failures.append(NotificationReconcileFailure(
+                    billID: rawBillID.flatMap(UUID.init(uuidString:)),
+                    identifier: request.identifier,
+                    stage: .add,
+                    message: error.localizedDescription
+                ))
+            }
+        }
+        return failures
+    }
+
     @discardableResult
     func cancel(billIDs: [UUID]) -> Task<Void, Never> {
         let ids = billIDs.flatMap { Self.allPossibleIdentifiers(for: $0) }
@@ -715,6 +822,8 @@ final class NotificationScheduler {
         content.title = plan.title
         content.body = plan.body
         content.sound = .default
+        content.categoryIdentifier = Self.notificationCategoryIdentifier
+        content.userInfo = Self.userInfo(for: plan.billID)
         var components = calendar.dateComponents(
             [.year, .month, .day, .hour, .minute],
             from: plan.fireDate
@@ -741,7 +850,10 @@ final class NotificationScheduler {
             day: components.day ?? 0,
             hour: components.hour ?? 0,
             minute: components.minute ?? 0,
-            timeZoneIdentifier: calendar.timeZone.identifier
+            timeZoneIdentifier: calendar.timeZone.identifier,
+            categoryIdentifier: Self.notificationCategoryIdentifier,
+            billID: plan.billID.uuidString,
+            route: Self.routeURL(for: plan.billID).absoluteString
         )
     }
 
@@ -759,8 +871,75 @@ final class NotificationScheduler {
             day: components?.day ?? 0,
             hour: components?.hour ?? 0,
             minute: components?.minute ?? 0,
-            timeZoneIdentifier: tz
+            timeZoneIdentifier: tz,
+            categoryIdentifier: request.content.categoryIdentifier,
+            billID: request.content.userInfo[Self.billIDUserInfoKey] as? String ?? "",
+            route: request.content.userInfo[Self.routeUserInfoKey] as? String ?? ""
         )
+    }
+
+    private static func userInfo(for billID: UUID) -> [AnyHashable: Any] {
+        [
+            billIDUserInfoKey: billID.uuidString,
+            routeUserInfoKey: routeURL(for: billID).absoluteString
+        ]
+    }
+
+    private static func routeURL(for billID: UUID) -> URL {
+        URL(string: "ccm://bill/\(billID.uuidString)")!
+    }
+
+    private func handle(_ response: UNNotificationResponse) async {
+        guard let rawBillID = response.notification.request.content.userInfo[Self.billIDUserInfoKey] as? String,
+              let billID = UUID(uuidString: rawBillID) else { return }
+        if let route = Self.route(forNotificationAction: response.actionIdentifier, billID: billID) {
+            // “确认已还清”也只生成路由；真正写账仍需用户在 App 内点保存。
+            navigation?.handle(route)
+        } else if response.actionIdentifier == Self.snoozeActionIdentifier {
+            let scheduled = await scheduleSnooze(
+                for: billID,
+                from: response.notification.request.content
+            )
+            navigation?.showMessage(scheduled ? "已延后 1 小时提醒。" : "延后提醒失败，请稍后重试。")
+        }
+    }
+
+    static func route(forNotificationAction actionIdentifier: String, billID: UUID) -> AppRoute? {
+        switch actionIdentifier {
+        case UNNotificationDefaultActionIdentifier, openBillActionIdentifier:
+            .bill(billID, .view)
+        case confirmPaidActionIdentifier:
+            .bill(billID, .confirmPaid)
+        default:
+            nil
+        }
+    }
+
+    func scheduleSnooze(for billID: UUID, from source: UNNotificationContent) async -> Bool {
+        let text = NotificationContentFormatter.snooze(
+            sourceTitle: source.title,
+            sourceBody: source.body,
+            privacy: preferencesProvider().privacyMode
+        )
+        let content = UNMutableNotificationContent()
+        content.title = text.title
+        content.body = text.body
+        content.sound = source.sound
+        content.categoryIdentifier = Self.notificationCategoryIdentifier
+        content.userInfo = Self.userInfo(for: billID)
+        let request = UNNotificationRequest(
+            identifier: Self.snoozeIdentifier(for: billID),
+            content: content,
+            trigger: UNTimeIntervalNotificationTrigger(timeInterval: 3_600, repeats: false)
+        )
+        return await enqueueMutation { [center] in
+            do {
+                try await center.add(request)
+                return true
+            } catch {
+                return false
+            }
+        }.value
     }
 
     static func identifier(for billID: UUID, suffix: String) -> String {
@@ -774,9 +953,14 @@ final class NotificationScheduler {
         return UUID(uuidString: String(uuidPart))
     }
 
+    static func snoozeIdentifier(for billID: UUID) -> String {
+        "\(snoozeIdentifierPrefix)\(billID.uuidString)"
+    }
+
     /// 所有历史/当前模式可能用到的标识（cancel 与 delivered 清理用）。
     static func allPossibleIdentifiers(for billID: UUID) -> [String] {
-        var list = (0...maxLeadDays).map { identifier(for: billID, suffix: "day.\($0)") }
+        var list = [snoozeIdentifier(for: billID)]
+        list += (0...maxLeadDays).map { identifier(for: billID, suffix: "day.\($0)") }
         for chase in fillChaseOffsets {
             list.append(identifier(for: billID, suffix: "fill.\(chase)"))
         }

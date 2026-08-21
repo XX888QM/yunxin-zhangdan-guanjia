@@ -2,12 +2,19 @@ import SwiftData
 import SwiftUI
 
 struct BillHistoryView: View {
+    @Environment(AppNavigationModel.self) private var navigation
     @Query(sort: \Bill.dueDate, order: .reverse) private var bills: [Bill]
     let notificationScheduler: NotificationScheduler
 
     @State private var searchText = ""
     @State private var filter: BillHistoryFilter = .all
     @State private var showsAddBill = false
+    @State private var displayMode: BillHistoryDisplayMode = .list
+    @State private var calendarMonth = Date()
+    @State private var selectedBill: Bill?
+    @State private var selectedDay: SelectedCalendarDay?
+    @State private var routedRepaymentBill: Bill?
+    @State private var routeMessage: String?
 
     private var filteredBills: [Bill] {
         bills.filter { bill in
@@ -22,14 +29,7 @@ struct BillHistoryView: View {
         NavigationStack {
             Group {
                 if filteredBills.isEmpty {
-                    ContentUnavailableView(
-                        searchText.isEmpty && filter == .all ? "还没有账单" : "没有符合条件的账单",
-                        systemImage: "doc.text.magnifyingglass",
-                        description: Text(searchText.isEmpty && filter == .all
-                            ? "添加账单后，可在这里查看全部历史账期"
-                            : "换个关键词或筛选条件试试")
-                    )
-                    .accessibilityIdentifier("bills.empty")
+                    emptyState
                 } else {
                     List {
                         Section {
@@ -40,19 +40,31 @@ struct BillHistoryView: View {
                             }
                             .pickerStyle(.menu)
                             .accessibilityIdentifier("bills.filter")
+
+                            Picker("显示方式", selection: $displayMode) {
+                                ForEach(BillHistoryDisplayMode.allCases) { mode in
+                                    Label(mode.title, systemImage: mode.symbol).tag(mode)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+                            .accessibilityIdentifier("bills.displayMode")
                         }
 
-                        Section("共 \(filteredBills.count) 个账期") {
-                            ForEach(filteredBills) { bill in
-                                NavigationLink {
-                                    BillOccurrenceDetailView(
-                                        bill: bill,
-                                        notificationScheduler: notificationScheduler
-                                    )
-                                } label: {
-                                    BillHistoryRow(bill: bill)
+                        if displayMode == .calendar {
+                            calendarSection
+                        } else {
+                            Section("共 \(filteredBills.count) 个账期") {
+                                ForEach(filteredBills) { bill in
+                                    NavigationLink {
+                                        BillOccurrenceDetailView(
+                                            bill: bill,
+                                            notificationScheduler: notificationScheduler
+                                        )
+                                    } label: {
+                                        BillHistoryRow(bill: bill)
+                                    }
+                                    .accessibilityIdentifier("bills.row")
                                 }
-                                .accessibilityIdentifier("bills.row")
                             }
                         }
                     }
@@ -61,6 +73,31 @@ struct BillHistoryView: View {
             }
             .navigationTitle("账单")
             .searchable(text: $searchText, prompt: "搜索账单名称或备注")
+            .navigationDestination(item: $selectedBill) { bill in
+                BillOccurrenceDetailView(bill: bill, notificationScheduler: notificationScheduler)
+            }
+            .sheet(item: $selectedDay) { selection in
+                NavigationStack {
+                    List(selection.bills) { bill in
+                        NavigationLink {
+                            BillOccurrenceDetailView(
+                                bill: bill,
+                                notificationScheduler: notificationScheduler
+                            )
+                        } label: {
+                            BillHistoryRow(bill: bill)
+                        }
+                        .accessibilityIdentifier("bills.calendar.day.row")
+                    }
+                    .navigationTitle(selection.date.formatted(.dateTime.month().day()))
+                    .navigationBarTitleDisplayMode(.inline)
+                }
+            }
+            .sheet(item: $routedRepaymentBill) { bill in
+                NavigationStack {
+                    RepaymentSheet(bill: bill, notificationScheduler: notificationScheduler)
+                }
+            }
             .accessibilityIdentifier("bills.history")
             .toolbar {
                 ToolbarItemGroup(placement: .topBarTrailing) {
@@ -88,8 +125,137 @@ struct BillHistoryView: View {
                     }
                 }
             }
+            .alert(
+                "无法打开账单",
+                isPresented: Binding(
+                    get: { routeMessage != nil },
+                    set: { if !$0 { routeMessage = nil } }
+                )
+            ) {
+                Button("好", role: .cancel) {}
+            } message: {
+                Text(routeMessage ?? "")
+            }
+            .onChange(of: navigation.route, initial: true) { _, _ in
+                consumeNavigationRoute()
+            }
+            .onChange(of: bills.map(\.id)) { _, _ in
+                consumeNavigationRoute()
+            }
         }
     }
+
+    private var emptyState: some View {
+        let isTrulyEmpty = searchText.isEmpty && filter == .all
+        return ContentUnavailableView(
+            isTrulyEmpty ? "还没有账单" : "没有符合条件的账单",
+            systemImage: "doc.text.magnifyingglass",
+            description: Text(isTrulyEmpty
+                ? "添加账单后，可在这里查看全部历史账期"
+                : "换个关键词或筛选条件试试")
+        )
+        .accessibilityIdentifier("bills.empty")
+    }
+
+    private func consumeNavigationRoute() {
+        guard let route = navigation.route else { return }
+        switch route {
+        case .addBill:
+            _ = navigation.consumeRoute()
+            showsAddBill = true
+        case let .bill(id, intent):
+            guard let bill = bills.first(where: { $0.id == id }) else {
+                _ = navigation.consumeRoute()
+                routeMessage = "这笔账单不存在或已被删除。"
+                return
+            }
+            _ = navigation.consumeRoute()
+            selectedBill = bill
+            if intent == .confirmPaid {
+                routedRepaymentBill = bill
+            }
+        }
+    }
+
+    private var calendarSection: some View {
+        Section {
+            HStack {
+                Button { calendarMonth = Calendar.current.date(byAdding: .month, value: -1, to: calendarMonth) ?? calendarMonth } label: {
+                    Image(systemName: "chevron.left")
+                }
+                Spacer()
+                Text(calendarMonth.formatted(.dateTime.year().month().locale(Locale(identifier: "zh-Hans-CN"))))
+                    .font(.headline)
+                Spacer()
+                Button { calendarMonth = Calendar.current.date(byAdding: .month, value: 1, to: calendarMonth) ?? calendarMonth } label: {
+                    Image(systemName: "chevron.right")
+                }
+            }
+            .accessibilityIdentifier("bills.calendar.month")
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 4), count: 7), spacing: 8) {
+                ForEach(["日", "一", "二", "三", "四", "五", "六"], id: \.self) {
+                    Text($0).font(.caption).foregroundStyle(.secondary)
+                }
+                ForEach(calendarDays, id: \.self) { date in
+                    calendarDay(date)
+                }
+            }
+        } header: {
+            Text("月历（点日期查看账单）")
+        }
+    }
+
+    private var calendarDays: [Date] {
+        let calendar = gridCalendar
+        guard let interval = calendar.dateInterval(of: .month, for: calendarMonth),
+              let days = calendar.range(of: .day, in: .month, for: calendarMonth) else {
+            return []
+        }
+        let weekday = calendar.component(.weekday, from: interval.start)
+        let leading = (weekday - calendar.firstWeekday + 7) % 7
+        return (0..<(leading + days.count)).compactMap {
+            calendar.date(byAdding: .day, value: $0 - leading, to: interval.start)
+        }
+    }
+
+    private func calendarDay(_ date: Date) -> some View {
+        let calendar = gridCalendar
+        let bills = filteredBills.filter { calendar.isDate($0.dueDate, inSameDayAs: date) }
+        return Button {
+            selectedDay = SelectedCalendarDay(date: date, bills: bills)
+        } label: {
+            VStack(spacing: 2) {
+                Text("\(calendar.component(.day, from: date))")
+                    .font(.subheadline.weight(bills.isEmpty ? .regular : .bold))
+                Circle().fill(bills.isEmpty ? .clear : .blue).frame(width: 5, height: 5)
+            }
+            .frame(maxWidth: .infinity, minHeight: 34)
+            .background(bills.isEmpty ? Color.clear : Color.blue.opacity(0.12), in: RoundedRectangle(cornerRadius: 7))
+        }
+        .buttonStyle(.plain)
+        .disabled(bills.isEmpty)
+        .accessibilityLabel("\(date.formatted(.dateTime.month().day()))，\(bills.isEmpty ? "无账单" : "\(bills.count) 笔账单")")
+        .accessibilityIdentifier(bills.isEmpty ? "bills.calendar.emptyDay" : "bills.calendar.day")
+    }
+
+    private var gridCalendar: Calendar {
+        var calendar = Calendar.current
+        calendar.firstWeekday = 1 // 表头固定为“日、一、二…”
+        return calendar
+    }
+}
+
+private struct SelectedCalendarDay: Identifiable {
+    let date: Date
+    let bills: [Bill]
+    var id: Date { date }
+}
+
+private enum BillHistoryDisplayMode: String, CaseIterable, Identifiable {
+    case list, calendar
+    var id: Self { self }
+    var title: String { self == .list ? "列表" : "月历" }
+    var symbol: String { self == .list ? "list.bullet" : "calendar" }
 }
 
 private enum BillHistoryFilter: String, CaseIterable, Identifiable {
@@ -144,7 +310,7 @@ private struct BillHistoryRow: View {
             }
         }
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(bill.displayName)，\(bill.historyStatusTitle)，到期日 \(bill.dueDate.formatted(date: .numeric, time: .omitted))")
+        .accessibilityLabel("\(bill.displayName)，\(bill.amountPending ? "待补金额" : "本期金额 \(historySpokenCurrency(bill.amount))")，\(bill.historyStatusTitle)，到期日 \(bill.dueDate.formatted(date: .numeric, time: .omitted))")
     }
 }
 
@@ -313,6 +479,7 @@ struct BillOccurrenceDetailView: View {
             }
         }
     }
+
 
     private func void(_ payment: PaymentRecord) {
         Task {
@@ -499,4 +666,8 @@ private func historyCurrency(_ amount: Decimal) -> String {
             .precision(.fractionLength(0...2))
             .locale(Locale(identifier: "zh_CN"))
     )
+}
+
+private func historySpokenCurrency(_ amount: Decimal) -> String {
+    "人民币 \(amount.formatted(.number.precision(.fractionLength(0...2)))) 元"
 }

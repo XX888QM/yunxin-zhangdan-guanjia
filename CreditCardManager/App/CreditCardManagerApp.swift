@@ -90,6 +90,7 @@ final class AppDataStore: ObservableObject {
 struct CreditCardManagerApp: App {
     @StateObject private var session: AppSession
     @StateObject private var dataStore: AppDataStore
+    @State private var navigation: AppNavigationModel
 
     private let notificationScheduler: NotificationScheduler
     private let requestsSystemPermission: Bool
@@ -98,7 +99,8 @@ struct CreditCardManagerApp: App {
     private let appStorageDefaults: UserDefaults
 
     init() {
-        NotificationScheduler.installForegroundPresentation()
+        let navigation = AppNavigationModel()
+        _navigation = State(initialValue: navigation)
 
         let arguments = ProcessInfo.processInfo.arguments
 #if DEBUG
@@ -198,6 +200,8 @@ struct CreditCardManagerApp: App {
             preferencesProvider: preferencesProvider
         )
 #endif
+        notificationScheduler.setNavigationModel(navigation)
+        NotificationScheduler.installForegroundPresentation()
         requestsSystemPermission = !isUITesting
 
         _session = StateObject(wrappedValue: AppSession(
@@ -233,6 +237,7 @@ struct CreditCardManagerApp: App {
                 if let container = dataStore.container {
                     AppRootView(
                         session: session,
+                        navigation: navigation,
                         notificationScheduler: notificationScheduler,
                         requestsSystemPermission: requestsSystemPermission,
                         enableWindowShieldTestTrigger: enableWindowShieldTestTrigger
@@ -243,6 +248,10 @@ struct CreditCardManagerApp: App {
                 }
             }
             .defaultAppStorage(appStorageDefaults)
+            .onOpenURL { url in
+                guard let route = AppRoute.parse(url: url) else { return }
+                navigation.handle(route)
+            }
         }
     }
 

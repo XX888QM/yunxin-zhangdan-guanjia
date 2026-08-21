@@ -40,6 +40,7 @@ struct AppRootView: View {
     @State private var hostWindowScene: UIWindowScene?
     @ObservedObject private var session: AppSession
     @ObservedObject private var appLock: AppLockService
+    private let navigation: AppNavigationModel
 
     @AppStorage(AppTheme.storageKey) private var appTheme = AppTheme.system.rawValue
 
@@ -50,12 +51,14 @@ struct AppRootView: View {
 
     init(
         session: AppSession,
+        navigation: AppNavigationModel,
         notificationScheduler: NotificationScheduler,
         requestsSystemPermission: Bool,
         forcePrivacyShield: Bool = false,
         enableWindowShieldTestTrigger: Bool = false
     ) {
         self.session = session
+        self.navigation = navigation
         appLock = session.appLock
         self.notificationScheduler = notificationScheduler
         self.requestsSystemPermission = requestsSystemPermission
@@ -89,7 +92,8 @@ struct AppRootView: View {
             } else if session.canShowProtectedContent {
                 RootTabView(
                     session: session,
-                    notificationScheduler: notificationScheduler
+                    notificationScheduler: notificationScheduler,
+                    navigation: navigation
                 )
             } else {
                 lockView
@@ -292,26 +296,31 @@ struct PrivacyShieldView: View {
 struct RootTabView: View {
     @ObservedObject var session: AppSession
     let notificationScheduler: NotificationScheduler
+    let navigation: AppNavigationModel
 
     var body: some View {
-        TabView {
+        @Bindable var navigation = navigation
+        TabView(selection: $navigation.selectedTab) {
             HomeView(notificationScheduler: notificationScheduler)
                 .tabItem {
                     Label("待办", systemImage: "checklist")
                         .accessibilityIdentifier("tab.todo")
                 }
+                .tag(AppTab.todo)
 
             BillHistoryView(notificationScheduler: notificationScheduler)
                 .tabItem {
                     Label("账单", systemImage: "list.bullet.rectangle")
                         .accessibilityIdentifier("tab.bills")
                 }
+                .tag(AppTab.bills)
 
             StatisticsView()
                 .tabItem {
                     Label("统计", systemImage: "chart.bar")
                         .accessibilityIdentifier("tab.statistics")
                 }
+                .tag(AppTab.statistics)
 
             SettingsView(
                 session: session,
@@ -321,6 +330,19 @@ struct RootTabView: View {
                     Label("我的", systemImage: "person.crop.circle")
                         .accessibilityIdentifier("tab.profile")
                 }
+                .tag(AppTab.profile)
+        }
+        .environment(navigation)
+        .alert(
+            "提醒",
+            isPresented: Binding(
+                get: { navigation.transientMessage != nil },
+                set: { if !$0 { navigation.transientMessage = nil } }
+            )
+        ) {
+            Button("好", role: .cancel) {}
+        } message: {
+            Text(navigation.transientMessage ?? "")
         }
     }
 }

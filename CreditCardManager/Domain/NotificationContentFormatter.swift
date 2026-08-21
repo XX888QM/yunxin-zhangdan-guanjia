@@ -52,6 +52,18 @@ enum NotificationContentFormatter {
         )
     }
 
+    /// 延后提醒来自一条已投递通知；隐私设置可能已收紧，不能原样复用旧敏感正文。
+    static func snooze(
+        sourceTitle: String,
+        sourceBody: String,
+        privacy: NotificationPrivacyMode
+    ) -> (title: String, body: String) {
+        guard privacy == .full else {
+            return ("账单提醒", "你有一笔账单待处理，请打开 App 查看")
+        }
+        return (sourceTitle, sourceBody)
+    }
+
     private static func amountPhrase(remaining: Decimal, amountPending: Bool) -> String? {
         if amountPending { return "金额待填写" }
         if remaining <= 0 { return nil }

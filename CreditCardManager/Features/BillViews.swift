@@ -255,6 +255,8 @@ struct RepaymentSheet: View {
     @State private var postSaveWarningTitle = ""
     @State private var isSaving = false
     @State private var didSave = false
+    @FocusState private var amountFocused: Bool
+    @State private var isFullPayment = true
 
     var body: some View {
         Form {
@@ -271,9 +273,22 @@ struct RepaymentSheet: View {
                 LabeledContent("待还金额", value: "¥\(remaining)")
                     .accessibilityLabel("待还金额，\(spokenCurrency(remaining))")
                     .accessibilityIdentifier("bill.repayment.remaining")
-                TextField("本次还款金额", text: $amountText)
-                    .keyboardType(.decimalPad)
-                    .accessibilityIdentifier("bill.repayment.amount")
+                Picker("还款方式", selection: $isFullPayment) {
+                    Text("全部还清").tag(true)
+                    Text("部分还款").tag(false)
+                }
+                .pickerStyle(.segmented)
+                .accessibilityIdentifier("bill.repayment.mode")
+                if isFullPayment {
+                    LabeledContent("本次还款金额", value: "¥\(remaining)")
+                        .accessibilityLabel("本次还款金额，\(spokenCurrency(remaining))")
+                        .accessibilityIdentifier("bill.repayment.fullAmount")
+                } else {
+                    TextField("本次还款金额", text: $amountText)
+                        .keyboardType(.decimalPad)
+                        .focused($amountFocused)
+                        .accessibilityIdentifier("bill.repayment.amount")
+                }
                 DatePicker(
                     "还款日期",
                     selection: $paidAt,
@@ -344,6 +359,14 @@ struct RepaymentSheet: View {
             Text(postSaveWarning ?? "")
         }
         .interactiveDismissDisabled(isSaving)
+        .onAppear {
+            amountText = String(describing: remaining)
+            amountFocused = false
+        }
+        .onChange(of: isFullPayment) { _, full in
+            amountText = full ? String(describing: remaining) : ""
+            amountFocused = !full
+        }
     }
 
     private var remaining: Decimal {
@@ -353,7 +376,12 @@ struct RepaymentSheet: View {
     private func save() {
         guard !isSaving, !didSave else { return }
         errorMessage = nil
-        guard let payment = strictDecimal(amountText), payment > 0 else {
+        let payment: Decimal
+        if isFullPayment {
+            payment = remaining
+        } else if let partial = strictDecimal(amountText), partial > 0 {
+            payment = partial
+        } else {
             errorMessage = "请输入大于 0 的还款金额"
             return
         }
@@ -581,6 +609,7 @@ struct BillPlanFormView: View {
     private let plan: BillPlan?
     private let kind: BillKind
     private let category: BillCategory
+    private let isCopy: Bool
     private let notificationScheduler: NotificationScheduler
     private let onFinish: (() -> Void)?
 
@@ -601,40 +630,49 @@ struct BillPlanFormView: View {
     @State private var isSaving = false
     /// 信用卡账单日；0 表示未设置，不催填。
     @State private var statementDay: Int
+    @State private var showsMoreInfo: Bool
 
     init(
         kind: BillKind = .creditCard,
         category: BillCategory = .creditCard,
         plan: BillPlan? = nil,
+        copying: Bool = false,
         notificationScheduler: NotificationScheduler,
         onFinish: (() -> Void)? = nil
     ) {
-        self.plan = plan
-        self.kind = plan?.kind ?? kind
-        let resolvedCategory = plan?.category ?? category
+        let source = plan
+        self.plan = copying ? nil : plan
+        self.kind = source?.kind ?? kind
+        let resolvedCategory = source?.category ?? category
         self.category = resolvedCategory
+        self.isCopy = copying
         self.notificationScheduler = notificationScheduler
         self.onFinish = onFinish
         let config = resolvedCategory.formConfig
-        _title = State(initialValue: plan?.title ?? config.defaultName)
-        _selectedCardID = State(initialValue: plan?.card?.id)
-        _amountText = State(initialValue: plan?.fixedAmount.map { String(describing: $0) } ?? "")
-        _startDate = State(initialValue: plan?.startDate ?? Date())
-        _recurrenceUnit = State(initialValue: plan?.recurrenceUnit ?? config.recurrence)
-        _recurrenceInterval = State(initialValue: plan.map { max(1, $0.recurrenceInterval) } ?? 1)
-        _reminderOffset = State(initialValue: plan?.reminderOffsets.first ?? ReminderDefaults.offset)
+        _title = State(initialValue: copying ? "\(source?.title ?? config.defaultName) 副本" : (source?.title ?? config.defaultName))
+        _selectedCardID = State(initialValue: copying ? nil : source?.card?.id)
+        _amountText = State(initialValue: source?.fixedAmount.map { String(describing: $0) } ?? "")
+        _startDate = State(initialValue: copying ? Date() : (source?.startDate ?? Date()))
+        _recurrenceUnit = State(initialValue: source?.recurrenceUnit ?? config.recurrence)
+        _recurrenceInterval = State(initialValue: source.map { max(1, $0.recurrenceInterval) } ?? 1)
+        _reminderOffset = State(initialValue: source?.reminderOffsets.first ?? ReminderDefaults.offset)
         let calendar = Calendar.current
         _reminderTime = State(initialValue: calendar.date(
             from: DateComponents(
-                hour: plan?.reminderHour ?? ReminderDefaults.hour,
-                minute: plan?.reminderMinute ?? ReminderDefaults.minute
+                hour: source?.reminderHour ?? ReminderDefaults.hour,
+                minute: source?.reminderMinute ?? ReminderDefaults.minute
             )
         ) ?? Date())
-        _bankCardNumber = State(initialValue: plan?.bankCardNumber ?? "")
-        _payeeName = State(initialValue: plan?.payeeName ?? "")
-        _note = State(initialValue: plan?.note ?? "")
-        let existingDay = plan?.card?.statementDay
-        if plan == nil, (plan?.kind ?? kind) == .creditCard {
+        _bankCardNumber = State(initialValue: source?.bankCardNumber ?? "")
+        _payeeName = State(initialValue: source?.payeeName ?? "")
+        _note = State(initialValue: source?.note ?? "")
+        _showsMoreInfo = State(initialValue:
+            !(source?.bankCardNumber ?? "").isEmpty
+                || !(source?.payeeName ?? "").isEmpty
+                || !(source?.note ?? "").isEmpty
+        )
+        let existingDay = source?.card?.statementDay
+        if self.plan == nil, (source?.kind ?? kind) == .creditCard {
             _statementDay = State(initialValue: existingDay ?? 15)
         } else if let existingDay, PlanStatementCard.validDays.contains(existingDay) {
             _statementDay = State(initialValue: existingDay)
@@ -646,6 +684,7 @@ struct BillPlanFormView: View {
     var body: some View {
         Form {
             mainSection
+            reminderSection
             advancedSection
             if let errorMessage {
                 Section {
@@ -675,6 +714,7 @@ struct BillPlanFormView: View {
 
     private var navigationTitle: String {
         if plan != nil { return "编辑账单" }
+        if isCopy { return "复制账单计划" }
         return category == .custom ? "自定义账单" : category.title
     }
 
@@ -695,7 +735,7 @@ struct BillPlanFormView: View {
                 withAnimation { showDatePicker.toggle() }
             } label: {
                 HStack {
-                    Text("还款日期").foregroundStyle(.primary)
+                    Text(kind == .creditCard ? "首次还款日" : "首次到期日").foregroundStyle(.primary)
                     Spacer()
                     Text(dateText(startDate)).foregroundStyle(.secondary)
                     Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)
@@ -717,7 +757,7 @@ struct BillPlanFormView: View {
             if kind == .creditCard {
                 Text("「每期金额」留空 = 待补金额。填写账单日后，出账当天和第 1、3 天会催你补金额；补完自动停止。")
             } else {
-                Text("「每期金额」留空 = 每期到期时再填（账单会显示为「待补金额」），适合每月金额不固定的信用卡。")
+                Text("「每期金额」留空 = 每期到期时再填（账单会显示为「待补金额」），适合每月金额不固定的账单。")
             }
         }
     }
@@ -784,8 +824,8 @@ struct BillPlanFormView: View {
         }
     }
 
-    private var advancedSection: some View {
-        Section {
+    private var reminderSection: some View {
+        Section("提醒设置") {
             HStack {
                 Text("提醒时间")
                 Spacer()
@@ -801,39 +841,45 @@ struct BillPlanFormView: View {
                     .labelsHidden()
                     .accessibilityIdentifier("plan.form.reminderTime")
             }
+        }
+    }
 
-            if let field1 = category.formConfig.field1 {
-                fieldRow(field1.label) {
-                    TextField(field1.placeholder, text: $bankCardNumber)
-                        .keyboardType(field1.numeric ? .numberPad : .default)
-                        .multilineTextAlignment(.trailing)
-                        .accessibilityIdentifier("plan.form.bankCard")
-                        .onChange(of: bankCardNumber) { _, newValue in
-                            // 仅数字字段实时剥除非 ASCII 数字；宽带/保险/自定义保留中间空格
-                            let sanitized = SensitiveReferenceFormatter.sanitizeLiveInput(
-                                newValue,
-                                category: category
-                            )
-                            if sanitized != newValue {
-                                bankCardNumber = sanitized
+    private var advancedSection: some View {
+        Section {
+            DisclosureGroup("更多信息（选填）", isExpanded: $showsMoreInfo) {
+                if let field1 = category.formConfig.field1 {
+                    fieldRow("\(field1.label)（选填）") {
+                        TextField(field1.placeholder, text: $bankCardNumber)
+                            .keyboardType(field1.numeric ? .numberPad : .default)
+                            .multilineTextAlignment(.trailing)
+                            .accessibilityIdentifier("plan.form.bankCard")
+                            .onChange(of: bankCardNumber) { _, newValue in
+                                // 仅数字字段实时剥除非 ASCII 数字；宽带/保险/自定义保留中间空格
+                                let sanitized = SensitiveReferenceFormatter.sanitizeLiveInput(
+                                    newValue,
+                                    category: category
+                                )
+                                if sanitized != newValue {
+                                    bankCardNumber = sanitized
+                                }
                             }
-                        }
+                    }
                 }
-            }
-            if let field2 = category.formConfig.field2 {
-                fieldRow(field2.label) {
-                    TextField(field2.placeholder, text: $payeeName)
-                        .multilineTextAlignment(.trailing)
-                        .accessibilityIdentifier("plan.form.payee")
+                if let field2 = category.formConfig.field2 {
+                    fieldRow("\(field2.label)（选填）") {
+                        TextField(field2.placeholder, text: $payeeName)
+                            .multilineTextAlignment(.trailing)
+                            .accessibilityIdentifier("plan.form.payee")
+                    }
                 }
-            }
-            fieldRow("备注信息") {
-                TextField(
-                    "备注不超过\(SensitiveReferenceFormatter.noteMaxLength)个字",
-                    text: $note
-                )
-                .multilineTextAlignment(.trailing)
-                .accessibilityIdentifier("plan.form.note")
+                fieldRow("备注（选填）") {
+                    TextField(
+                        "备注不超过\(SensitiveReferenceFormatter.noteMaxLength)个字",
+                        text: $note
+                    )
+                    .multilineTextAlignment(.trailing)
+                    .accessibilityIdentifier("plan.form.note")
+                }
             }
         }
     }
@@ -1150,6 +1196,7 @@ struct PendingAmountFillSheet: View {
     @State private var amountText = ""
     @State private var errorMessage: String?
     @State private var isSaving = false
+    @FocusState private var amountFocused: Bool
 
     var body: some View {
         NavigationStack {
@@ -1157,6 +1204,7 @@ struct PendingAmountFillSheet: View {
                 Section {
                     TextField("本期应还金额", text: $amountText)
                         .keyboardType(.decimalPad)
+                        .focused($amountFocused)
                         .accessibilityIdentifier("bill.fill.amount")
                 } header: {
                     Text(bill.displayName)
@@ -1185,6 +1233,9 @@ struct PendingAmountFillSheet: View {
                 }
             }
         }
+        .onAppear { amountFocused = true }
+        .presentationDetents([.medium])
+        .presentationDragIndicator(.visible)
     }
 
     private func save() {
@@ -1375,6 +1426,7 @@ struct BillPlanDetailView: View {
     private let calendar = Calendar.current
     @State private var repaymentBill: Bill?
     @State private var editPlan = false
+    @State private var copyPlan = false
     @State private var showDeleteConfirm = false
     @State private var message: String?
 
@@ -1408,15 +1460,21 @@ struct BillPlanDetailView: View {
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
                     Button("编辑账单") { editPlan = true }
+                    Button("复制计划") { copyPlan = true }
                     Button("删除", role: .destructive) { showDeleteConfirm = true }
                 } label: {
                     Image(systemName: "ellipsis")
                 }
+                .accessibilityLabel("账单计划操作")
+                .accessibilityIdentifier("plan.detail.menu")
                 .accessibilityIdentifier("plan.detail.menu")
             }
         }
         .navigationDestination(isPresented: $editPlan) {
             BillPlanFormView(plan: plan, notificationScheduler: notificationScheduler)
+        }
+        .navigationDestination(isPresented: $copyPlan) {
+            BillPlanFormView(plan: plan, copying: true, notificationScheduler: notificationScheduler)
         }
         .alert("删除账单", isPresented: $showDeleteConfirm) {
             Button("删除", role: .destructive) { deletePlan() }
@@ -1596,36 +1654,24 @@ struct BillPlanDetailView: View {
     }
 
     private var bottomBar: some View {
-        HStack(spacing: 16) {
-            Button { if let bill = openBill { markPaid(bill) } } label: {
-                VStack(spacing: 4) {
-                    Image(systemName: "arrow.right.circle").font(.title3)
-                    Text("标记已还清").font(.caption2)
-                }
-                .foregroundStyle(markPaidDisabled ? Color.secondary : Color.accentColor)
-            }
-            .disabled(markPaidDisabled)
-            .accessibilityIdentifier("plan.detail.markPaid")
-
-            Button { repaymentBill = openBill } label: {
-                Text("还款")
-                    .font(.headline)
-                    .foregroundStyle(.white)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 16)
-                    .background(markPaidDisabled ? Color.gray : Color.blue, in: RoundedRectangle(cornerRadius: 12))
-            }
-            .buttonStyle(.plain)
-            .disabled(markPaidDisabled)
-            .accessibilityIdentifier("plan.detail.repay")
+        Button { repaymentBill = openBill } label: {
+            Text("记录还款")
+                .font(.headline)
+                .foregroundStyle(.white)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 16)
+                .background(repaymentDisabled ? Color.gray : Color.blue, in: RoundedRectangle(cornerRadius: 12))
         }
+        .buttonStyle(.plain)
+        .disabled(repaymentDisabled)
+        .accessibilityIdentifier("plan.detail.repay")
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
         .background(.bar)
     }
 
-    /// 待补金额（金额未填）时禁止标记已还清/还款，避免按 0 元结清，引导用户先「修改」填金额。
-    private var markPaidDisabled: Bool {
+    /// 待补金额（金额未填）时禁止还款，避免按 0 元结清，引导用户先「修改」填金额。
+    private var repaymentDisabled: Bool {
         openBill == nil || openBill?.amountPending == true
     }
 
@@ -1684,30 +1730,6 @@ struct BillPlanDetailView: View {
         dismiss()
     }
 
-    private func markPaid(_ bill: Bill) {
-        Task {
-            do {
-                let remaining = BillRules.remaining(amount: bill.amount, paid: bill.paidAmount)
-                guard remaining > 0 else { return }
-                let result = try await PaymentRecordCoordinator(modelContext: modelContext)
-                    .addAndReconcile(
-                        to: bill,
-                        amount: remaining,
-                        paidAt: Date(),
-                        notificationScheduler: notificationScheduler
-                    )
-                if result.postSaveReport.scheduleErrorMessage != nil {
-                    message = "还款已记录，但下一期生成失败，重开 App 会自动补上。"
-                } else if !result.postSaveReport.notificationReport.isSuccessful {
-                    message = "还款已记录，提醒未生效，请稍后重试。"
-                }
-            } catch let error as PaymentRecordError {
-                message = error.errorDescription ?? "标记失败，请稍后重试。"
-            } catch {
-                message = "标记失败，请稍后重试。"
-            }
-        }
-    }
 }
 
 // MARK: - 账单计划列表（“我的”入口）
@@ -1715,15 +1737,19 @@ struct BillPlanDetailView: View {
 struct BillPlanListView: View {
     @Query(sort: \BillPlan.title) private var plans: [BillPlan]
     let notificationScheduler: NotificationScheduler
+    @State private var showsAddPlan = false
 
     var body: some View {
         Group {
             if plans.isEmpty {
-                ContentUnavailableView(
-                    "还没有账单计划",
-                    systemImage: "list.bullet.rectangle",
-                    description: Text("在账单页添加账单后，这里会显示计划")
-                )
+                ContentUnavailableView {
+                    Label("还没有账单计划", systemImage: "list.bullet.rectangle")
+                } description: {
+                    Text("添加后会自动生成每期账单")
+                } actions: {
+                    Button("添加计划") { showsAddPlan = true }
+                }
+                .accessibilityIdentifier("plan.list.empty")
             } else {
                 List {
                     ForEach(plans) { plan in
@@ -1743,5 +1769,12 @@ struct BillPlanListView: View {
             }
         }
         .navigationTitle("账单计划")
+        .fullScreenCover(isPresented: $showsAddPlan) {
+            NavigationStack {
+                AddBillFlowView(notificationScheduler: notificationScheduler) {
+                    showsAddPlan = false
+                }
+            }
+        }
     }
 }
