@@ -183,7 +183,7 @@ project.yml                XcodeGen 工程定义
 ## 8. 数据、通知和权限约定
 
 - 金额统一使用 `Decimal`，首版仅按人民币汇总。
-- SwiftData 当前使用 `AppSchemaV2`，通过 `AppSchemaMigrationPlan` 从 V1 经可空唯一键过渡 Schema 迁移；禁止删除旧 Store、失败后新建空库或要求用户重录。
+- SwiftData 当前使用 `AppSchemaV3`，通过 `AppSchemaMigrationPlan` 从 V1 经 V1.5 / V2 迁移到 V3；禁止删除旧 Store、失败后新建空库或要求用户重录。
 - `Bill` 表示独立账期实例。计划账期唯一键为 `<plan UUID>:<occurrenceIndex>`；无计划旧账单为 `legacy:<bill UUID>`。`scheduledDueDate` 是规则原始日期，`dueDate` 是用户可编辑的实际日期。
 - 周期对账会补齐规则生效日起至今天的全部账期，并保留最近一个未来账期。计划编辑只替换纯净未来账期，不改历史、逾期、已还款、已编辑或跳过账期。
 - 账单状态由金额和日期实时计算；首页所有待还金额统一使用 `BillRules.remaining(amount:paid:)`。
