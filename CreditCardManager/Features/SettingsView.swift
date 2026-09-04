@@ -80,7 +80,15 @@ struct SettingsView: View {
                 contentType: .json,
                 defaultFilename: "云鑫账单备份"
             ) { result in
-                if case .success = result { message = "备份已导出。" }
+                switch result {
+                case .success:
+                    message = "备份已导出。"
+                case .failure(let error):
+                    message = fileOperationFailureMessage(
+                        error,
+                        fallback: "备份导出失败，请重试。"
+                    )
+                }
                 exportFile = nil
             }
             .fileImporter(
@@ -238,11 +246,19 @@ struct SettingsView: View {
 
     private func handleImport(_ result: Result<URL, Error>) {
         message = nil
-        guard case .success(let url) = result else { return }
+        guard case .success(let url) = result else {
+            if case .failure(let error) = result {
+                message = fileOperationFailureMessage(
+                    error,
+                    fallback: "无法选择备份文件，请重试。"
+                )
+            }
+            return
+        }
         let didAccess = url.startAccessingSecurityScopedResource()
         defer { if didAccess { url.stopAccessingSecurityScopedResource() } }
         do {
-            let data = try Data(contentsOf: url)
+            let data = try BillBackupService.readImportData(from: url)
             // 先解析校验（含版本校验），弹确认框预览条数，用户确认后再写入
             pendingImport = try BillBackupService.decode(data)
         } catch let error as BackupError {
@@ -321,6 +337,16 @@ struct SettingsView: View {
             }
         }
     }
+}
+
+func fileOperationFailureMessage(_ error: Error, fallback: String) -> String? {
+    if error is CancellationError { return nil }
+    let error = error as NSError
+    if error.domain == NSCocoaErrorDomain,
+       error.code == CocoaError.Code.userCancelled.rawValue {
+        return nil
+    }
+    return fallback
 }
 
 /// 默认提醒设置，存 UserDefaults，新建账单时自动带上。
@@ -561,6 +587,7 @@ enum LocalDataDeletion {
             },
             save: { try modelContext.save() },
             rollback: { modelContext.rollback() },
+            afterSave: { WidgetSnapshotStore.clear() },
             cancelNotifications: { billIDs in
                 await notificationScheduler.cancel(billIDs: billIDs).value
             }
@@ -572,6 +599,7 @@ enum LocalDataDeletion {
         delete: () -> Void,
         save: () throws -> Void,
         rollback: () -> Void,
+        afterSave: () -> Void = {},
         cancelNotifications: ([UUID]) async -> Void
     ) async throws {
         delete()
@@ -581,6 +609,7 @@ enum LocalDataDeletion {
             rollback()
             throw error
         }
+        afterSave()
         await cancelNotifications(billIDs)
     }
 }

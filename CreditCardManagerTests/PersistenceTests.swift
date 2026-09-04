@@ -1,4 +1,5 @@
 import SwiftData
+import SwiftUI
 import UserNotifications
 import XCTest
 @testable import CreditCardManager
@@ -268,6 +269,69 @@ final class PersistenceTests: XCTestCase {
             restoredBill.occurrenceKey,
             Bill.occurrenceKey(planID: restoredPlan.id, index: 4)
         )
+    }
+
+    @MainActor
+    func testBackupRoundTripPreservesStatementDay31ForPlanCardBillAndReminderSnapshot() throws {
+        let source = try ModelContainer(
+            for: CreditCard.self, Bill.self, BillPlan.self, PaymentRecord.self,
+            configurations: ModelConfiguration(isStoredInMemoryOnly: true)
+        )
+        let sourceContext = source.mainContext
+        let scheduled = Date(timeIntervalSince1970: 1_780_000_000)
+        let card = CreditCard(
+            bankName: "云鑫信用卡",
+            nickname: "31日卡",
+            statementDay: 31,
+            dueDay: 8
+        )
+        let plan = BillPlan(
+            title: "31日卡账单",
+            kind: .creditCard,
+            category: .creditCard,
+            amountMode: .fixed,
+            fixedAmount: 1_000,
+            startDate: scheduled,
+            recurrenceUnit: .month,
+            recurrenceInterval: 1,
+            card: card
+        )
+        let bill = Bill(
+            billingMonth: scheduled,
+            amount: 1_000,
+            dueDate: scheduled,
+            title: plan.title,
+            occurrenceIndex: 0,
+            scheduledDueDate: scheduled,
+            occurrenceKey: Bill.occurrenceKey(planID: plan.id, index: 0),
+            plan: plan,
+            card: card
+        )
+        sourceContext.insert(card)
+        sourceContext.insert(plan)
+        sourceContext.insert(bill)
+        try sourceContext.save()
+
+        let data = try BillBackupService.exportData(modelContext: sourceContext, now: scheduled)
+        let document = try BillBackupService.decode(data)
+        let target = try ModelContainer(
+            for: CreditCard.self, Bill.self, BillPlan.self, PaymentRecord.self,
+            configurations: ModelConfiguration(isStoredInMemoryOnly: true)
+        )
+        XCTAssertEqual(
+            try BillBackupService.restore(document, modelContext: target.mainContext),
+            2
+        )
+
+        let restoredPlan = try XCTUnwrap(
+            try target.mainContext.fetch(FetchDescriptor<BillPlan>()).first
+        )
+        let restoredBill = try XCTUnwrap(
+            try target.mainContext.fetch(FetchDescriptor<Bill>()).first
+        )
+        XCTAssertEqual(restoredPlan.card?.statementDay, 31)
+        XCTAssertEqual(restoredBill.card?.statementDay, 31)
+        XCTAssertEqual(BillReminderSnapshot(bill: restoredBill).statementDay, 31)
     }
 
     /// 单次 save 边界：编辑计划时若最终 save 失败，计划字段与账期改动必须整体回滚，磁盘也不留半成品。
@@ -541,6 +605,75 @@ final class PersistenceTests: XCTestCase {
         XCTAssertTrue(scheduledAfter.contains(ymd(cal, 2026, 8, 1)), "当前规则新账期未被阻塞")
         let all = try context.fetch(FetchDescriptor<Bill>())
         XCTAssertEqual(Set(all.map(\.occurrenceKey)).count, all.count, "occurrenceKey 全局唯一")
+    }
+
+    @MainActor
+    func testV1BackupWithExistingRecentBillIDRejectsGenerationBeforePersistingPlan() throws {
+        let recent = Date()
+        let ancient = Date(timeIntervalSince1970: -2_208_988_800)
+        let existingBillID = UUID()
+        let document = BillBackupDocumentModel(
+            version: 1,
+            exportedAt: recent,
+            plans: [PlanBackupRecord(
+                id: UUID(),
+                title: "超限日计划",
+                kindRaw: BillKind.life.rawValue,
+                categoryRaw: BillCategory.rent.rawValue,
+                amountModeRaw: AmountMode.fixed.rawValue,
+                fixedAmount: 1_000,
+                startDate: ancient,
+                recurrenceUnitRaw: RecurrenceUnit.day.rawValue,
+                recurrenceInterval: 1,
+                reminderOffsetsRaw: "3,0",
+                reminderHour: 9,
+                reminderMinute: 0,
+                isActive: true,
+                note: nil,
+                bankCardNumber: nil,
+                payeeName: nil,
+                scheduleEffectiveDate: nil,
+                scheduleBaseIndex: nil,
+                statementDay: nil,
+                bills: [v1BillRecord(
+                    id: existingBillID,
+                    dueDate: recent,
+                    amount: 1_000,
+                    paid: 0,
+                    title: "近期账单"
+                )]
+            )],
+            looseBills: []
+        )
+        let target = try ModelContainer(
+            for: CreditCard.self, Bill.self, BillPlan.self, PaymentRecord.self,
+            configurations: ModelConfiguration(isStoredInMemoryOnly: true)
+        )
+        let context = target.mainContext
+        let existingBill = Bill(
+            id: existingBillID,
+            billingMonth: recent,
+            amount: 1_000,
+            dueDate: recent,
+            title: "原有近期账单",
+            card: nil
+        )
+        context.insert(existingBill)
+        try context.save()
+
+        XCTAssertThrowsError(
+            try BillBackupService.restore(document, modelContext: context)
+        ) { error in
+            guard case BackupError.tooManyGeneratedOccurrences = error else {
+                return XCTFail("应先返回 tooManyGeneratedOccurrences，实际为 \(error)")
+            }
+        }
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<BillPlan>()), 0)
+        let preservedBill = try XCTUnwrap(
+            try context.fetch(FetchDescriptor<Bill>()).first { $0.id == existingBillID }
+        )
+        XCTAssertEqual(preservedBill.title, "原有近期账单")
+        XCTAssertEqual(preservedBill.amount, 1_000)
     }
 
     /// reconcile 自身 save 失败：整体 rollback，已有账单身份零改动、无新账期残留、磁盘不落脏。
@@ -900,6 +1033,7 @@ final class PersistenceTests: XCTestCase {
         let billID = UUID()
         var didDelete = false
         var didRollback = false
+        var didRunAfterSave = false
         var cancelledBillIDs: [UUID] = []
 
         do {
@@ -908,6 +1042,7 @@ final class PersistenceTests: XCTestCase {
                 delete: { didDelete = true },
                 save: { throw PersistenceTestError.saveFailed },
                 rollback: { didRollback = true },
+                afterSave: { didRunAfterSave = true },
                 cancelNotifications: { cancelledBillIDs = $0 }
             )
             XCTFail("保存失败时应该抛出错误")
@@ -917,7 +1052,24 @@ final class PersistenceTests: XCTestCase {
 
         XCTAssertTrue(didDelete)
         XCTAssertTrue(didRollback)
+        XCTAssertFalse(didRunAfterSave)
         XCTAssertTrue(cancelledBillIDs.isEmpty)
+    }
+
+    @MainActor
+    func testDeleteAllRunsWidgetCleanupAfterSaveBeforeNotificationCancellation() async throws {
+        var events: [String] = []
+
+        try await LocalDataDeletion.perform(
+            billIDs: [UUID()],
+            delete: { events.append("delete") },
+            save: { events.append("save") },
+            rollback: { events.append("rollback") },
+            afterSave: { events.append("widget") },
+            cancelNotifications: { _ in events.append("notifications") }
+        )
+
+        XCTAssertEqual(events, ["delete", "save", "widget", "notifications"])
     }
 
     @MainActor
@@ -1375,6 +1527,52 @@ final class PersistenceTests: XCTestCase {
         XCTAssertEqual(restorableBill.occurrenceKey, restorableIdentity.3)
         XCTAssertTrue(center.events.isEmpty)
         XCTAssertTrue(center.removedDeliveredIDs.isEmpty)
+    }
+
+    @MainActor
+    func testNotificationLifecycleReturnsPromptWhenOccurrenceGenerationExceedsLimit() async throws {
+        let appGroupDefaults = try XCTUnwrap(
+            UserDefaults(suiteName: WidgetSnapshotStore.appGroupID)
+        )
+        let previousSnapshot = appGroupDefaults.object(forKey: WidgetSnapshotStore.dataKey)
+        let previousLegacySnapshot = appGroupDefaults.object(forKey: WidgetSnapshotStore.legacyDataKey)
+        defer {
+            if let previousSnapshot {
+                appGroupDefaults.set(previousSnapshot, forKey: WidgetSnapshotStore.dataKey)
+            } else {
+                appGroupDefaults.removeObject(forKey: WidgetSnapshotStore.dataKey)
+            }
+            if let previousLegacySnapshot {
+                appGroupDefaults.set(previousLegacySnapshot, forKey: WidgetSnapshotStore.legacyDataKey)
+            } else {
+                appGroupDefaults.removeObject(forKey: WidgetSnapshotStore.legacyDataKey)
+            }
+        }
+
+        let container = try ModelContainer(
+            for: CreditCard.self, Bill.self, BillPlan.self, PaymentRecord.self,
+            configurations: ModelConfiguration(isStoredInMemoryOnly: true)
+        )
+        let context = container.mainContext
+        context.insert(BillPlan(
+            title: "超限日计划",
+            kind: .life,
+            category: .rent,
+            amountMode: .fixed,
+            fixedAmount: 1_000,
+            startDate: Date(timeIntervalSince1970: -2_208_988_800),
+            recurrenceUnit: .day,
+            recurrenceInterval: 1
+        ))
+        try context.save()
+
+        let scheduler = NotificationScheduler(center: PersistenceNotificationCenter())
+        let prompt = await NotificationLifecycle.reconcileIfActive(
+            .active,
+            modelContext: context,
+            scheduler: scheduler
+        )
+        XCTAssertFalse(prompt?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
     }
 }
 

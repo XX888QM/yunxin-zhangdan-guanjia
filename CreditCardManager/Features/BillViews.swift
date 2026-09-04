@@ -1008,7 +1008,8 @@ struct BillPlanFormView: View {
                 } catch {
                     // 单次 save 失败：coordinator 已整体回滚，计划字段与账期都恢复；输入仍在表单里
                     isSaving = false
-                    errorMessage = "保存失败，输入内容仍保留，请稍后重试。"
+                    errorMessage = (error as? ScheduleIntegrityError)?.errorDescription
+                        ?? "保存失败，输入内容仍保留，请稍后重试。"
                     return
                 }
                 let reminderErrors = await NotificationCoordinator(

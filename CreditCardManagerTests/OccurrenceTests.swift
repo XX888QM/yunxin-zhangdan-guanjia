@@ -223,6 +223,51 @@ final class OccurrenceTests: XCTestCase {
     }
 
     @MainActor
+    func testInstallNewPlanRejectsMoreThan2000DerivedOccurrencesWithoutSavingBills() throws {
+        let (container, plan) = try makePlan(
+            start: date(2020, 1, 1),
+            recurrence: .day
+        )
+        let context = container.mainContext
+
+        XCTAssertThrowsError(try BillPlanCoordinator(
+            modelContext: context,
+            calendar: calendar,
+            now: { self.date(2025, 6, 22) }
+        ).installNewPlan(plan, asOf: date(2025, 6, 22)))
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<Bill>()), 0)
+    }
+
+    @MainActor
+    func testReconcileRejectsAggregateDerivedOccurrenceLimitBeforeInsertingAnyBills() throws {
+        let container = try ModelContainer(
+            for: CreditCard.self, Bill.self, BillPlan.self, PaymentRecord.self,
+            configurations: ModelConfiguration(isStoredInMemoryOnly: true)
+        )
+        let context = container.mainContext
+        for index in 0..<3 {
+            context.insert(BillPlan(
+                title: "日计划\(index)",
+                kind: .life,
+                category: .custom,
+                amountMode: .fixed,
+                fixedAmount: 1,
+                startDate: date(2022, 1, 1),
+                recurrenceUnit: .day,
+                recurrenceInterval: 1
+            ))
+        }
+        try context.save()
+
+        XCTAssertThrowsError(try BillPlanCoordinator(
+            modelContext: context,
+            calendar: calendar,
+            now: { self.date(2026, 9, 4) }
+        ).reconcile())
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<Bill>()), 0)
+    }
+
+    @MainActor
     func testEditingOneTimePlanFromFutureToTodayKeepsOneOccurrence() throws {
         let today = date(2026, 7, 23)
         let (container, plan) = try makePlan(start: date(2026, 8, 1), recurrence: .none)

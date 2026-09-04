@@ -452,6 +452,128 @@ final class PaymentRecordTests: XCTestCase {
     }
 
     @MainActor
+    func testImportReaderAcceptsExactLimitAndRejectsOneExtraByte() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let exact = directory.appendingPathComponent("exact.json")
+        try Data(count: BillBackupService.maximumImportBytes).write(to: exact)
+        XCTAssertEqual(
+            try BillBackupService.readImportData(from: exact).count,
+            BillBackupService.maximumImportBytes
+        )
+
+        let oversized = directory.appendingPathComponent("oversized.json")
+        try Data(count: BillBackupService.maximumImportBytes + 1).write(to: oversized)
+        XCTAssertThrowsError(try BillBackupService.readImportData(from: oversized)) { error in
+            guard case BackupError.backupTooLarge = error else {
+                return XCTFail("应返回 backupTooLarge，实际为 \(error)")
+            }
+        }
+    }
+
+    @MainActor
+    func testBackupRejectsSinglePlanExceedingDerivedOccurrenceLimitBeforeWriting() throws {
+        var plan = validPlanRecord(id: UUID(), bills: [])
+        plan.startDate = date(2021, 1, 1)
+        plan.scheduleEffectiveDate = plan.startDate
+        plan.recurrenceUnitRaw = RecurrenceUnit.day.rawValue
+        plan.recurrenceInterval = 1
+        plan.isActive = true
+
+        try assertRestoreRejectedWithoutWrites(BillBackupDocumentModel(
+            version: 3,
+            exportedAt: date(2026, 8, 7),
+            plans: [plan],
+            looseBills: []
+        ))
+    }
+
+    @MainActor
+    func testBackupRejectsAggregateDerivedOccurrenceLimitBeforeWriting() throws {
+        let plans = (0..<3).map { _ in
+            var plan = validPlanRecord(id: UUID(), bills: [])
+            plan.startDate = date(2022, 1, 1)
+            plan.scheduleEffectiveDate = plan.startDate
+            plan.recurrenceUnitRaw = RecurrenceUnit.day.rawValue
+            plan.recurrenceInterval = 1
+            plan.isActive = true
+            return plan
+        }
+
+        try assertRestoreRejectedWithoutWrites(BillBackupDocumentModel(
+            version: 3,
+            exportedAt: date(2026, 8, 7),
+            plans: plans,
+            looseBills: []
+        ))
+    }
+
+    @MainActor
+    func testBackupAllowsInactiveV1PlanWithoutGeneratingOccurrences() throws {
+        var plan = validPlanRecord(id: UUID(), bills: [])
+        plan.startDate = date(1900, 1, 1)
+        plan.scheduleEffectiveDate = nil
+        plan.scheduleBaseIndex = nil
+        plan.recurrenceUnitRaw = RecurrenceUnit.day.rawValue
+        plan.recurrenceInterval = 1
+        plan.isActive = false
+
+        let target = try makeContainer()
+        XCTAssertEqual(try BillBackupService.restore(BillBackupDocumentModel(
+            version: 1,
+            exportedAt: date(2026, 8, 7),
+            plans: [plan],
+            looseBills: []
+        ), modelContext: target.mainContext), 1)
+        let restored = try XCTUnwrap(
+            try target.mainContext.fetch(FetchDescriptor<BillPlan>()).first
+        )
+        XCTAssertFalse(restored.isActive)
+        XCTAssertEqual(try target.mainContext.fetchCount(FetchDescriptor<Bill>()), 0)
+    }
+
+    @MainActor
+    func testBackupDoesNotRejectIgnoredScheduleForExistingPlanID() throws {
+        let target = try makeContainer()
+        let context = target.mainContext
+        let planID = UUID()
+        let localPlan = BillPlan(
+            id: planID,
+            title: "本地计划",
+            kind: .life,
+            category: .rent,
+            amountMode: .fixed,
+            fixedAmount: 500,
+            startDate: date(2026, 8, 20),
+            recurrenceUnit: .month,
+            recurrenceInterval: 1
+        )
+        context.insert(localPlan)
+        try context.save()
+
+        var ignored = validPlanRecord(id: planID, bills: [])
+        ignored.startDate = date(1900, 1, 1)
+        ignored.scheduleEffectiveDate = ignored.startDate
+        ignored.recurrenceUnitRaw = RecurrenceUnit.day.rawValue
+        ignored.recurrenceInterval = 1
+
+        XCTAssertEqual(try BillBackupService.restore(
+            BillBackupDocumentModel(
+                version: 3,
+                exportedAt: date(2026, 8, 7),
+                plans: [ignored],
+                looseBills: []
+            ),
+            modelContext: context
+        ), 0)
+        XCTAssertEqual(localPlan.title, "本地计划")
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<Bill>()), 0)
+    }
+
+    @MainActor
     func testBackupRejectsDuplicateIDsAndOccurrenceKeysBeforeWriting() throws {
         let duplicateBill = validV3Bill()
         try assertRestoreRejectedWithoutWrites(BillBackupDocumentModel(
@@ -495,6 +617,7 @@ final class PaymentRecordTests: XCTestCase {
             ("非法周期", { $0.recurrenceInterval = 0 }),
             ("非法提醒时间", { $0.reminderHour = 24 }),
             ("非法提醒偏移", { $0.reminderOffsetsRaw = "3,,0" }),
+            ("非法账单日", { $0.statementDay = 32 }),
             ("完整敏感卡号", { $0.bankCardNumber = "6222021234567890" }),
             ("V2+ 缺计划账期边界", { $0.scheduleEffectiveDate = nil })
         ]

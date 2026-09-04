@@ -74,6 +74,7 @@ enum BackupError: LocalizedError {
     case unsupportedVersion(Int)
     case backupTooLarge
     case tooManyRecords
+    case tooManyGeneratedOccurrences
     case duplicateIdentifier
     case duplicateOccurrenceKey
     case invalidContent
@@ -90,6 +91,8 @@ enum BackupError: LocalizedError {
             "备份文件过大，未导入任何数据。"
         case .tooManyRecords:
             "备份中的记录数量异常，未导入任何数据。"
+        case .tooManyGeneratedOccurrences:
+            "备份中的账单计划会生成过多账期，未导入任何数据。"
         case .duplicateIdentifier:
             "备份中存在重复记录，未导入任何数据。"
         case .duplicateOccurrenceKey:
@@ -122,6 +125,21 @@ enum BillBackupService {
     private static let earliestAllowedDate = Date(timeIntervalSince1970: -2_208_988_800) // 1900-01-01
     private static let latestAllowedDate = Date(timeIntervalSince1970: 10_413_792_000) // 2300-01-01
 
+    static func readImportData(from url: URL) throws -> Data {
+        let file = try FileHandle(forReadingFrom: url)
+        defer { try? file.close() }
+        var data = Data()
+        while data.count <= maximumImportBytes {
+            let remaining = maximumImportBytes + 1 - data.count
+            guard let chunk = try file.read(upToCount: min(64 * 1024, remaining)),
+                  !chunk.isEmpty else {
+                return data
+            }
+            data.append(chunk)
+        }
+        throw BackupError.backupTooLarge
+    }
+
     static func exportData(modelContext: ModelContext, now: Date) throws -> Data {
         let plans = try modelContext.fetch(FetchDescriptor<BillPlan>())
         let bills = try modelContext.fetch(FetchDescriptor<Bill>())
@@ -147,7 +165,8 @@ enum BillBackupService {
                 scheduleEffectiveDate: plan.scheduleEffectiveDate,
                 scheduleBaseIndex: plan.scheduleBaseIndex,
                 statementDay: {
-                    guard let day = plan.card?.statementDay, (1...31).contains(day) else { return nil }
+                    guard let day = plan.card?.statementDay,
+                          PlanStatementCard.validDays.contains(day) else { return nil }
                     return day
                 }(),
                 bills: bills.filter { $0.plan?.id == plan.id }.map(record(for:))
@@ -204,6 +223,14 @@ enum BillBackupService {
             existingOccurrenceKeys: existingOccurrenceKeys,
             existingPaymentIDs: existingPaymentIDs
         )
+        try validateGenerationBudget(
+            in: document,
+            excludingPlanIDs: Set(existingPlans.map(\.id)),
+            existingBillIDs: existingBillIDs,
+            existingOccurrenceKeys: existingOccurrenceKeys,
+            now: Date(),
+            calendar: calendar
+        )
         // 各计划已有 V2 账单的最小 occurrenceIndex：导入到已存在计划时，负 index 段从它之下继续。
         var existingIndexFloorByPlan: [UUID: Int] = [:]
         for bill in existingBills {
@@ -231,8 +258,11 @@ enum BillBackupService {
                 added += 1
             }
             var imported: [Bill] = []
-            for billRecord in record.bills where !existingBillIDs.contains(billRecord.id)
-                && billRecord.occurrenceKey.map({ !existingOccurrenceKeys.contains($0) }) != false {
+            for billRecord in record.bills where shouldRestore(
+                billRecord,
+                existingBillIDs: existingBillIDs,
+                existingOccurrenceKeys: existingOccurrenceKeys
+            ) {
                 let bill = makeBill(
                     from: billRecord,
                     plan: plan,
@@ -263,8 +293,11 @@ enum BillBackupService {
             }
         }
 
-        for billRecord in document.looseBills where !existingBillIDs.contains(billRecord.id)
-            && billRecord.occurrenceKey.map({ !existingOccurrenceKeys.contains($0) }) != false {
+        for billRecord in document.looseBills where shouldRestore(
+            billRecord,
+            existingBillIDs: existingBillIDs,
+            existingOccurrenceKeys: existingOccurrenceKeys
+        ) {
             let bill = makeBill(
                 from: billRecord,
                 plan: nil,
@@ -425,7 +458,7 @@ enum BillBackupService {
             createdAt: record.createdAt ?? Date(),
             updatedAt: record.updatedAt,
             plan: plan,
-            card: nil
+            card: plan?.card
         )
     }
 
@@ -532,11 +565,88 @@ enum BillBackupService {
         }
     }
 
+    private static func validateGenerationBudget(
+        in document: BillBackupDocumentModel,
+        excludingPlanIDs: Set<UUID>,
+        existingBillIDs: Set<UUID>,
+        existingOccurrenceKeys: Set<String>,
+        now: Date,
+        calendar: Calendar
+    ) throws {
+        let today = calendar.startOfDay(for: now)
+        var total = 0
+        for record in document.plans where record.isActive && !excludingPlanIDs.contains(record.id) {
+            let restoredBills = record.bills.filter {
+                shouldRestore(
+                    $0,
+                    existingBillIDs: existingBillIDs,
+                    existingOccurrenceKeys: existingOccurrenceKeys
+                )
+            }
+            let rule = RecurrenceRule(
+                startDate: record.startDate,
+                unit: RecurrenceUnit(rawValue: record.recurrenceUnitRaw) ?? .none,
+                interval: max(1, record.recurrenceInterval)
+            )
+            let scheduleEffectiveDate: Date
+            let scheduleBaseIndex: Int
+            let existingIndexes: Set<Int>
+            if document.version == 1 {
+                let segment = LegacyScheduleSegment.freshSegment(
+                    planID: record.id,
+                    planStartDate: record.startDate,
+                    bills: restoredBills.map { ($0.id, $0.dueDate) },
+                    calendar: calendar
+                )
+                scheduleEffectiveDate = segment.effectiveDate
+                scheduleBaseIndex = segment.baseIndex
+                existingIndexes = Set(segment.assignments.map(\.identity.occurrenceIndex))
+            } else {
+                scheduleEffectiveDate = record.scheduleEffectiveDate ?? record.startDate
+                scheduleBaseIndex = record.scheduleBaseIndex ?? 0
+                existingIndexes = Set(restoredBills.compactMap(\.occurrenceIndex))
+            }
+
+            do {
+                let missing = try BillPlanCoordinator.generationProjection(
+                    planID: record.id,
+                    rule: rule,
+                    scheduleEffectiveDate: scheduleEffectiveDate,
+                    scheduleBaseIndex: scheduleBaseIndex,
+                    existingOccurrenceIndexes: existingIndexes,
+                    today: today,
+                    calendar: calendar
+                )?.missingCount ?? 0
+                let (nextTotal, overflow) = total.addingReportingOverflow(missing)
+                guard !overflow,
+                      nextTotal <= BillPlanCoordinator.maximumNewOccurrencesPerOperation else {
+                    throw BackupError.tooManyGeneratedOccurrences
+                }
+                total = nextTotal
+            } catch is ScheduleIntegrityError {
+                throw BackupError.tooManyGeneratedOccurrences
+            }
+        }
+    }
+
+    private static func shouldRestore(
+        _ record: BillBackupRecord,
+        existingBillIDs: Set<UUID>,
+        existingOccurrenceKeys: Set<String>
+    ) -> Bool {
+        !existingBillIDs.contains(record.id)
+            && record.occurrenceKey.map { !existingOccurrenceKeys.contains($0) } != false
+    }
+
     private static func validate(_ record: PlanBackupRecord, version: Int) throws {
+        let hasValidStatementDay = record.statementDay.map {
+            PlanStatementCard.validDays.contains($0)
+        } ?? true
         guard BillKind(rawValue: record.kindRaw) != nil,
               let category = BillCategory(rawValue: record.categoryRaw),
               let amountMode = AmountMode(rawValue: record.amountModeRaw),
               let recurrenceUnit = RecurrenceUnit(rawValue: record.recurrenceUnitRaw),
+              hasValidStatementDay,
               isAllowedDate(record.startDate),
               (1...999).contains(record.recurrenceInterval),
               recurrenceUnit != .none || record.recurrenceInterval == 1,

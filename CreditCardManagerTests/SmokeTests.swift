@@ -7,6 +7,20 @@ final class SmokeTests: XCTestCase {
         XCTAssertEqual(AppIdentity.displayName, "云鑫账单管家")
     }
 
+    func testFileOperationFeedbackSuppressesOnlyUserCancellation() {
+        XCTAssertNil(fileOperationFailureMessage(
+            CocoaError(.userCancelled),
+            fallback: "操作失败"
+        ))
+        XCTAssertEqual(
+            fileOperationFailureMessage(
+                CocoaError(.fileReadNoSuchFile),
+                fallback: "操作失败"
+            ),
+            "操作失败"
+        )
+    }
+
     @MainActor
     func testDataStoreCanRetryAfterContainerLoadFailure() throws {
         enum LoadError: Error { case unavailable }

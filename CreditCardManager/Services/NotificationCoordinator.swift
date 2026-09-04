@@ -147,6 +147,15 @@ private struct PlanFieldSnapshot {
 
 @MainActor
 struct BillPlanCoordinator {
+    static let maximumNewOccurrencesPerPlan = 2_000
+    static let maximumNewOccurrencesPerOperation = 5_000
+
+    struct GenerationProjection {
+        let firstSourceIndex: Int
+        let sourceIndexes: ClosedRange<Int>
+        let missingCount: Int
+    }
+
     let modelContext: ModelContext
     var calendar: Calendar = .current
     var now: () -> Date = Date.init
@@ -165,17 +174,38 @@ struct BillPlanCoordinator {
             billsByPlan[planID, default: []].append(bill)
         }
         let today = calendar.startOfDay(for: now())
-        var changed = false
-
+        var projectedTotal = 0
         for plan in plans {
-            changed = try ensureOccurrences(
-                for: plan,
-                existing: billsByPlan[plan.id] ?? [],
-                today: today
-            ) || changed
+            let planBills = billsByPlan[plan.id] ?? []
+            guard hasLegalOccurrenceIdentity(planBills, plan: plan),
+                  let projection = try Self.generationProjection(
+                    planID: plan.id,
+                    rule: plan.recurrenceRule,
+                    scheduleEffectiveDate: plan.scheduleEffectiveDate,
+                    scheduleBaseIndex: plan.scheduleBaseIndex,
+                    existingOccurrenceIndexes: Set(planBills.map(\.occurrenceIndex)),
+                    today: today,
+                    calendar: calendar
+                  ) else { continue }
+            let (nextTotal, overflow) = projectedTotal.addingReportingOverflow(
+                projection.missingCount
+            )
+            guard !overflow, nextTotal <= Self.maximumNewOccurrencesPerOperation else {
+                throw ScheduleIntegrityError.generationLimitExceeded(planID: plan.id)
+            }
+            projectedTotal = nextTotal
         }
-        guard changed else { return }
+
         do {
+            var changed = false
+            for plan in plans {
+                changed = try ensureOccurrences(
+                    for: plan,
+                    existing: billsByPlan[plan.id] ?? [],
+                    today: today
+                ) || changed
+            }
+            guard changed else { return }
             if let save { try save() } else { try modelContext.save() }
         } catch {
             modelContext.rollback()
@@ -261,33 +291,21 @@ struct BillPlanCoordinator {
             )
             return false
         }
+        var existingIndexes = Set(existing.map(\.occurrenceIndex))
+        guard let projection = try Self.generationProjection(
+            planID: plan.id,
+            rule: plan.recurrenceRule,
+            scheduleEffectiveDate: plan.scheduleEffectiveDate,
+            scheduleBaseIndex: plan.scheduleBaseIndex,
+            existingOccurrenceIndexes: existingIndexes,
+            today: today,
+            calendar: calendar
+        ) else { return false }
         let timestamp = now()
         var changed = false
-        let lowerBound = max(plan.startDate, plan.scheduleEffectiveDate)
-        guard let firstSourceIndex = RecurrenceCalculator.firstOccurrenceIndex(
-            rule: plan.recurrenceRule,
-            onOrAfter: lowerBound,
-            calendar: calendar
-        ) else { return changed }
-
-        let sourceIndexes: ClosedRange<Int>
-        if plan.recurrenceUnit == .none {
-            // 一次性计划任何时刻恰好一个账期：已存在就不再生成第二个（幂等 + 保护已还/已编辑账期）。
-            guard existing.isEmpty else { return changed }
-            sourceIndexes = firstSourceIndex...firstSourceIndex
-        } else {
-            let tomorrow = calendar.date(byAdding: .day, value: 1, to: today) ?? today
-            guard let nextFutureIndex = RecurrenceCalculator.firstOccurrenceIndex(
-                rule: plan.recurrenceRule,
-                onOrAfter: tomorrow,
-                calendar: calendar
-            ) else { return changed }
-            sourceIndexes = firstSourceIndex...max(firstSourceIndex, nextFutureIndex)
-        }
-
-        var existingIndexes = Set(existing.map(\.occurrenceIndex))
-        for sourceIndex in sourceIndexes {
-            let occurrenceIndex = plan.scheduleBaseIndex + sourceIndex - firstSourceIndex
+        for sourceIndex in projection.sourceIndexes {
+            let occurrenceIndex = plan.scheduleBaseIndex
+                + sourceIndex - projection.firstSourceIndex
             guard !existingIndexes.contains(occurrenceIndex),
                   let sourceOccurrence = RecurrenceCalculator.occurrence(
                     rule: plan.recurrenceRule,
@@ -310,6 +328,55 @@ struct BillPlanCoordinator {
         return changed
     }
 
+    static func generationProjection(
+        planID: UUID,
+        rule: RecurrenceRule,
+        scheduleEffectiveDate: Date,
+        scheduleBaseIndex: Int,
+        existingOccurrenceIndexes: Set<Int>,
+        today: Date,
+        calendar: Calendar
+    ) throws -> GenerationProjection? {
+        if rule.unit == .none, !existingOccurrenceIndexes.isEmpty { return nil }
+        let lowerBound = max(rule.startDate, scheduleEffectiveDate)
+        guard let firstSourceIndex = RecurrenceCalculator.firstOccurrenceIndex(
+            rule: rule,
+            onOrAfter: lowerBound,
+            calendar: calendar
+        ) else { return nil }
+
+        let lastSourceIndex: Int
+        if rule.unit == .none {
+            lastSourceIndex = firstSourceIndex
+        } else {
+            let tomorrow = calendar.date(byAdding: .day, value: 1, to: today) ?? today
+            guard let nextFutureIndex = RecurrenceCalculator.firstOccurrenceIndex(
+                rule: rule,
+                onOrAfter: tomorrow,
+                calendar: calendar
+            ) else { return nil }
+            lastSourceIndex = max(firstSourceIndex, nextFutureIndex)
+        }
+
+        let sourceIndexes = firstSourceIndex...lastSourceIndex
+        let span = lastSourceIndex - firstSourceIndex
+        let (lastOccurrenceIndex, overflow) = scheduleBaseIndex.addingReportingOverflow(span)
+        guard !overflow else {
+            throw ScheduleIntegrityError.generationLimitExceeded(planID: planID)
+        }
+        let targetIndexes = scheduleBaseIndex...lastOccurrenceIndex
+        let existingCount = existingOccurrenceIndexes.lazy.filter(targetIndexes.contains).count
+        let missingCount = max(0, sourceIndexes.count - existingCount)
+        guard missingCount <= maximumNewOccurrencesPerPlan else {
+            throw ScheduleIntegrityError.generationLimitExceeded(planID: planID)
+        }
+        return GenerationProjection(
+            firstSourceIndex: firstSourceIndex,
+            sourceIndexes: sourceIndexes,
+            missingCount: missingCount
+        )
+    }
+
     /// 合法的计划账期身份：occurrenceKey 必须等于 `<planID>:<occurrenceIndex>`。
     /// 迁移与 v1 备份导入已统一赋予该身份（含导入到已存在计划的负 index 段），因此运行期只需校验。
     private func hasLegalOccurrenceIdentity(_ bills: [Bill], plan: BillPlan) -> Bool {
@@ -319,11 +386,14 @@ struct BillPlanCoordinator {
 
 enum ScheduleIntegrityError: LocalizedError {
     case illegalOccurrenceIdentity(planID: UUID)
+    case generationLimitExceeded(planID: UUID)
 
     var errorDescription: String? {
         switch self {
         case .illegalOccurrenceIdentity:
             "账期身份异常，无法安全重排，请稍后重试或从备份恢复。"
+        case .generationLimitExceeded:
+            "账期数量异常，已停止生成，请检查计划日期和周期。"
         }
     }
 }
@@ -334,19 +404,22 @@ enum NotificationLifecycle {
         _ scenePhase: ScenePhase,
         modelContext: ModelContext,
         scheduler: NotificationScheduler
-    ) async {
-        guard scenePhase == .active else { return }
+    ) async -> String? {
+        guard scenePhase == .active else { return nil }
+        var userMessage: String?
         do {
             try BillPlanCoordinator(modelContext: modelContext).reconcile()
         } catch {
             Logger.persistence.error(
                 "周期账期对账失败: \(String(describing: error), privacy: .public)"
             )
+            userMessage = (error as? ScheduleIntegrityError)?.errorDescription
         }
         _ = await NotificationCoordinator(
             modelContext: modelContext,
             scheduler: scheduler
         ).reconcile()
+        return userMessage
     }
 }
 

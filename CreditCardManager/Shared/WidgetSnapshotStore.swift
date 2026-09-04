@@ -105,5 +105,14 @@ enum WidgetSnapshotStore {
         save(makeSnapshot(bills: bills, preferences: preferences))
         WidgetCenter.shared.reloadAllTimelines()
     }
+
+    static func clear(
+        from defaults: UserDefaults? = UserDefaults(suiteName: appGroupID),
+        reload: () -> Void = { WidgetCenter.shared.reloadAllTimelines() }
+    ) {
+        defaults?.removeObject(forKey: dataKey)
+        defaults?.removeObject(forKey: legacyDataKey)
+        reload()
+    }
 #endif
 }

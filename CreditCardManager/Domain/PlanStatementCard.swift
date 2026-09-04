@@ -3,7 +3,7 @@ import SwiftData
 
 /// 信用卡计划把账单日落到已有 `CreditCard.statementDay`，不改 Schema。
 enum PlanStatementCard {
-    static let validDays = 1...28
+    static let validDays = 1...31
 
     /// `nil` 或非法天数：断开计划与卡片（不删除卡片，避免 cascade 误删账期）。
     static func apply(

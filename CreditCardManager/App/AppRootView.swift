@@ -152,11 +152,13 @@ struct AppRootView: View {
         case .active:
             privacyWindow.hide()
             Task {
-                await NotificationLifecycle.reconcileIfActive(
+                if let message = await NotificationLifecycle.reconcileIfActive(
                     newPhase,
                     modelContext: modelContext,
                     scheduler: notificationScheduler
-                )
+                ) {
+                    navigation.showMessage(message)
+                }
             }
             if session.hasCompletedOnboarding,
                unlockPrompt.shouldAutoPrompt(

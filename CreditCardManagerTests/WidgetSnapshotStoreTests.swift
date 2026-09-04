@@ -1,3 +1,5 @@
+import SwiftData
+import UserNotifications
 import XCTest
 @testable import CreditCardManager
 
@@ -99,6 +101,76 @@ final class WidgetSnapshotStoreTests: XCTestCase {
     }
 
     @MainActor
+    func testDeleteAllClearsDefaultAppGroupWidgetSnapshot() async throws {
+        let appGroupDefaults = try XCTUnwrap(
+            UserDefaults(suiteName: WidgetSnapshotStore.appGroupID)
+        )
+        let previousSnapshot = appGroupDefaults.object(forKey: WidgetSnapshotStore.dataKey)
+        let previousLegacySnapshot = appGroupDefaults.object(forKey: WidgetSnapshotStore.legacyDataKey)
+        defer {
+            if let previousSnapshot {
+                appGroupDefaults.set(previousSnapshot, forKey: WidgetSnapshotStore.dataKey)
+            } else {
+                appGroupDefaults.removeObject(forKey: WidgetSnapshotStore.dataKey)
+            }
+            if let previousLegacySnapshot {
+                appGroupDefaults.set(previousLegacySnapshot, forKey: WidgetSnapshotStore.legacyDataKey)
+            } else {
+                appGroupDefaults.removeObject(forKey: WidgetSnapshotStore.legacyDataKey)
+            }
+        }
+
+        let snapshot = WidgetSnapshot(
+            bills: [WidgetBillSnapshot(
+                id: UUID(),
+                name: "待清除账单",
+                dueDate: date(20),
+                remainingAmount: 1_234,
+                amountPending: false
+            )],
+            showsAmounts: true
+        )
+        WidgetSnapshotStore.save(snapshot, to: appGroupDefaults)
+        appGroupDefaults.set(Data("legacy snapshot".utf8), forKey: WidgetSnapshotStore.legacyDataKey)
+        XCTAssertEqual(WidgetSnapshotStore.load(from: appGroupDefaults), snapshot)
+        appGroupDefaults.set(Data("legacy snapshot".utf8), forKey: WidgetSnapshotStore.legacyDataKey)
+
+        let container = try ModelContainer(
+            for: CreditCard.self, Bill.self, BillPlan.self, PaymentRecord.self,
+            configurations: ModelConfiguration(isStoredInMemoryOnly: true)
+        )
+        let context = container.mainContext
+        let card = CreditCard(
+            bankName: "清空测试卡",
+            nickname: "清空测试卡",
+            statementDay: 20,
+            dueDay: 8
+        )
+        let bill = Bill(
+            billingMonth: date(20),
+            amount: 1_234,
+            dueDate: date(20),
+            card: card
+        )
+        context.insert(card)
+        context.insert(bill)
+        try context.save()
+
+        let scheduler = NotificationScheduler(center: WidgetDeletionNotificationCenter())
+        try await LocalDataDeletion.deleteAll(
+            bills: [bill],
+            plans: [],
+            cards: [card],
+            modelContext: context,
+            notificationScheduler: scheduler
+        )
+
+        XCTAssertNil(appGroupDefaults.data(forKey: WidgetSnapshotStore.dataKey))
+        XCTAssertNil(appGroupDefaults.data(forKey: WidgetSnapshotStore.legacyDataKey))
+        XCTAssertEqual(WidgetSnapshotStore.load(from: appGroupDefaults), .empty)
+    }
+
+    @MainActor
     func testDisplayWindowAdvancesWithoutOpeningApp() {
         let archive = WidgetSnapshotStore.makeSnapshot(
             bills: [
@@ -127,4 +199,16 @@ final class WidgetSnapshotStoreTests: XCTestCase {
     private func date(_ day: Int) -> Date {
         calendar.date(from: DateComponents(year: 2026, month: 8, day: day))!
     }
+}
+
+@MainActor
+private final class WidgetDeletionNotificationCenter: NotificationCenterClient {
+    func authorizationStatus() async -> UNAuthorizationStatus { .authorized }
+    func requestAuthorization(options: UNAuthorizationOptions) async throws -> Bool { true }
+    func add(_ request: UNNotificationRequest) async throws {}
+    func pendingRequests() async -> [UNNotificationRequest] { [] }
+    func removePending(ids: [String]) {}
+    func removeDelivered(ids: [String]) {}
+    func removeAllPending() {}
+    func removeAllDelivered() {}
 }
