@@ -11,7 +11,7 @@
 | UI / 数据 | SwiftUI / SwiftData |
 | 系统能力 | UserNotifications / LocalAuthentication / WidgetKit / App Groups |
 | Bundle ID | `com.yunxin.creditcardmanager` |
-| 版本 | `1.0.4 (5)` |
+| 版本 | `1.0.5 (7)` |
 | 设备方向 | iPhone 竖屏 |
 
 除 Apple 系统框架外，项目没有第三方运行时或测试依赖。`project.yml` 是工程配置的事实来源，显式固定 Xcode 版本、工程格式和中文产品名，避免不同 XcodeGen 默认值产生无关工程差异；生成的 `CreditCardManager.xcodeproj` 一并纳入 Git，方便直接打开。
@@ -197,7 +197,7 @@ project.yml                XcodeGen 工程定义
 - 通知拒绝不影响记账；用户可在设置页跳转系统设置。
 - 单测重点：`CreditCardManagerTests/NotificationSchedulerTests`（频率、隐私、公平分配、差量同步、并发 cancel）。
 - Face ID 是可选应用锁，不用于支付或登录。
-- 删除账单或全部数据时，先成功保存数据库变更，再取消对应本地通知，避免数据丢失时提醒也被提前删除。
+- 删除账单时先成功保存数据库变更，再取消对应本地通知；清空全部数据成功后清 Widget 缓存和本 App 全部待发/已投递通知。保存失败不提前删除提醒。
 
 ## 9. 常见问题
 

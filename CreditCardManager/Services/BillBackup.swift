@@ -119,8 +119,6 @@ enum BillBackupService {
     static let maximumBillCount = 50_000
     static let maximumPaymentCount = 100_000
 
-    private static let maximumAmount = Decimal(string: "999999999999.99")!
-    private static let maximumBillNoteLength = 1_000
     private static let maximumOccurrenceIndexMagnitude = 10_000_000
     private static let earliestAllowedDate = Date(timeIntervalSince1970: -2_208_988_800) // 1900-01-01
     private static let latestAllowedDate = Date(timeIntervalSince1970: 10_413_792_000) // 2300-01-01
@@ -180,11 +178,14 @@ enum BillBackupService {
             plans: planRecords,
             looseBills: loose
         )
-        try validatePaymentLedgers(in: document)
+        // 导出也做完整校验；不向用户提供本 App 会拒绝恢复的文件。
+        try validateImportDocument(document)
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        return try encoder.encode(document)
+        let data = try encoder.encode(document)
+        guard data.count <= maximumImportBytes else { throw BackupError.backupTooLarge }
+        return data
     }
 
     /// 解析并校验备份文件（含版本校验），供导入前预览确认。
@@ -746,7 +747,7 @@ enum BillBackupService {
                 try validateOptionalText(title, maxLength: SensitiveReferenceFormatter.titleMaxLength)
                 _ = try SensitiveReferenceFormatter.validateTitle(title)
             }
-            try validateOptionalText(record.note, maxLength: maximumBillNoteLength)
+            try validateOptionalText(record.note, maxLength: BillInputRules.maximumNoteLength)
         } catch {
             throw BackupError.invalidContent
         }
@@ -893,7 +894,7 @@ enum BillBackupService {
     }
 
     private static func isAllowedAmount(_ amount: Decimal) -> Bool {
-        amount.isFinite && amount >= 0 && amount <= maximumAmount
+        BillInputRules.isAllowedAmount(amount)
     }
 
     private static func isAllowedPositiveAmount(_ amount: Decimal) -> Bool {

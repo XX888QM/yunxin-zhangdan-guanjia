@@ -78,16 +78,8 @@ struct BillFormView: View {
                     .accessibilityIdentifier("bill.form.dueDate")
 
                 TextField("备注（可选）", text: $note, axis: .vertical)
+                    .lineLimit(1...5)
                     .accessibilityIdentifier("bill.form.note")
-            }
-
-            if let errorMessage {
-                Section {
-                    Text(errorMessage)
-                        .font(.footnote)
-                        .foregroundStyle(.red)
-                        .accessibilityIdentifier("bill.form.error")
-                }
             }
 
             if isSaving {
@@ -124,6 +116,14 @@ struct BillFormView: View {
         }
         .interactiveDismissDisabled(isSaving)
         .navigationBarBackButtonHidden(isSaving)
+        .alert("提示", isPresented: Binding(
+            get: { errorMessage != nil },
+            set: { if !$0 { errorMessage = nil } }
+        )) {
+            Button("好") { errorMessage = nil }
+        } message: {
+            Text(errorMessage ?? "").accessibilityIdentifier("bill.form.error")
+        }
         .alert(
             "提醒未生效",
             isPresented: Binding(
@@ -195,14 +195,16 @@ struct BillFormView: View {
             ).validated(card: card)
 
             if let bill {
-                bill.card = card
-                bill.billingMonth = value.billingMonth
-                bill.amount = value.amount
-                bill.dueDate = value.dueDate
-                bill.note = value.note
-                bill.isEdited = true
-                bill.updatedAt = Date()
-                if bill.amountPending, value.amount > 0 { bill.amountPending = false }
+                try BillEditTransaction.perform(bill: bill, modelContext: modelContext) {
+                    bill.card = card
+                    bill.billingMonth = value.billingMonth
+                    bill.amount = value.amount
+                    bill.dueDate = value.dueDate
+                    bill.note = value.note
+                    bill.isEdited = true
+                    bill.updatedAt = Date()
+                    if bill.amountPending, value.amount > 0 { bill.amountPending = false }
+                }
             } else {
                 modelContext.insert(Bill(
                     billingMonth: value.billingMonth,
@@ -211,8 +213,8 @@ struct BillFormView: View {
                     note: value.note,
                     card: card
                 ))
+                try modelContext.save()
             }
-            try modelContext.save()
             isSaving = true
             Task {
                 let reminderSucceeded = await NotificationCoordinator(
@@ -229,8 +231,10 @@ struct BillFormView: View {
             }
         } catch let error as ValidationError {
             errorMessage = error.billMessage
+        } catch let error as SensitiveReferenceError {
+            errorMessage = error.errorDescription
         } catch {
-            modelContext.rollback()
+            if bill == nil { modelContext.rollback() }
             errorMessage = "保存失败，输入内容仍保留，请稍后重试。"
         }
     }
@@ -379,7 +383,7 @@ struct RepaymentSheet: View {
         let payment: Decimal
         if isFullPayment {
             payment = remaining
-        } else if let partial = strictDecimal(amountText), partial > 0 {
+        } else if let partial = BillInputRules.decimal(from: amountText), partial > 0 {
             payment = partial
         } else {
             errorMessage = "请输入大于 0 的还款金额"
@@ -421,14 +425,6 @@ struct RepaymentSheet: View {
             }
         }
     }
-}
-
-private func strictDecimal(_ text: String) -> Decimal? {
-    let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
-    let scanner = Scanner(string: value)
-    scanner.locale = Locale.current
-    guard !value.isEmpty, scanner.scanDecimal() != nil, scanner.isAtEnd else { return nil }
-    return Decimal(string: value, locale: .current)
 }
 
 private func spokenCurrency(_ amount: Decimal) -> String {
@@ -1241,20 +1237,17 @@ struct PendingAmountFillSheet: View {
 
     private func save() {
         errorMessage = nil
-        guard let amount = strictDecimal(amountText), amount > 0 else {
+        guard let amount = BillInputRules.decimal(from: amountText), amount > 0 else {
             errorMessage = "请输入大于 0 的金额"
             return
         }
-        let oldAmount = bill.amount
-        let oldPending = bill.amountPending
-        let oldEdited = bill.isEdited
-        let oldUpdated = bill.updatedAt
-        bill.amount = amount
-        bill.amountPending = false
-        bill.isEdited = true
-        bill.updatedAt = Date()
         do {
-            try modelContext.save()
+            try BillEditTransaction.perform(bill: bill, modelContext: modelContext) {
+                bill.amount = amount
+                bill.amountPending = false
+                bill.isEdited = true
+                bill.updatedAt = Date()
+            }
             isSaving = true
             Task {
                 do {
@@ -1275,12 +1268,11 @@ struct PendingAmountFillSheet: View {
                 }
                 dismiss()
             }
+        } catch let error as ValidationError {
+            errorMessage = error.billMessage
+        } catch let error as SensitiveReferenceError {
+            errorMessage = error.errorDescription
         } catch {
-            modelContext.rollback()
-            bill.amount = oldAmount
-            bill.amountPending = oldPending
-            bill.isEdited = oldEdited
-            bill.updatedAt = oldUpdated
             errorMessage = "保存失败，请稍后重试。"
         }
     }
@@ -1298,6 +1290,7 @@ struct BillAmountEditSheet: View {
     @State private var dueDate: Date
     @State private var note: String
     @State private var errorMessage: String?
+    @State private var isSaving = false
 
     init(bill: Bill, notificationScheduler: NotificationScheduler) {
         self.bill = bill
@@ -1326,6 +1319,7 @@ struct BillAmountEditSheet: View {
                 }
                 Section("备注") {
                     TextField("备注（可选）", text: $note, axis: .vertical)
+                        .lineLimit(1...5)
                         .accessibilityIdentifier("bill.edit.note")
                 }
 #if DEBUG
@@ -1343,19 +1337,27 @@ struct BillAmountEditSheet: View {
                     }
                 }
 #endif
-                if let errorMessage {
-                    Text(errorMessage).font(.footnote).foregroundStyle(.red)
-                }
             }
             .navigationTitle("修改账单")
             .navigationBarTitleDisplayMode(.inline)
             .accessibilityIdentifier("amount.edit.sheet")
+            .interactiveDismissDisabled(isSaving)
+            .alert("提示", isPresented: Binding(
+                get: { errorMessage != nil },
+                set: { if !$0 { errorMessage = nil } }
+            )) {
+                Button("好") { errorMessage = nil }
+            } message: {
+                Text(errorMessage ?? "").accessibilityIdentifier("bill.edit.error")
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { dismiss() }
+                        .disabled(isSaving)
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存") { save() }
+                        .disabled(isSaving)
                 }
             }
         }
@@ -1363,7 +1365,7 @@ struct BillAmountEditSheet: View {
 
     private func save() {
         errorMessage = nil
-        guard let amount = strictDecimal(amountText), amount >= 0 else {
+        guard let amount = BillInputRules.decimal(from: amountText), amount >= 0 else {
             errorMessage = "请输入有效金额"
             return
         }
@@ -1372,21 +1374,18 @@ struct BillAmountEditSheet: View {
             return
         }
 
-        let oldAmount = bill.amount
-        let oldAmountPending = bill.amountPending
-        let oldDueDate = bill.dueDate
-        let oldIsEdited = bill.isEdited
-        let oldNote = bill.note
-        let oldUpdatedAt = bill.updatedAt
-        bill.amount = amount
-        bill.amountPending = false
-        bill.dueDate = Calendar.current.startOfDay(for: dueDate)
-        bill.isEdited = true
-        bill.note = note.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
-        bill.updatedAt = Date()
         do {
-            try modelContext.save()
+            try BillEditTransaction.perform(bill: bill, modelContext: modelContext) {
+                bill.amount = amount
+                bill.amountPending = false
+                bill.dueDate = Calendar.current.startOfDay(for: dueDate)
+                bill.isEdited = true
+                bill.note = note
+                bill.updatedAt = Date()
+            }
+            isSaving = true
             Task {
+                defer { isSaving = false }
                 do {
                     try BillPlanCoordinator(modelContext: modelContext).reconcile()
                 } catch {
@@ -1403,14 +1402,11 @@ struct BillAmountEditSheet: View {
                 }
                 dismiss()
             }
+        } catch let error as ValidationError {
+            errorMessage = error.billMessage
+        } catch let error as SensitiveReferenceError {
+            errorMessage = error.errorDescription
         } catch {
-            modelContext.rollback()
-            bill.amount = oldAmount
-            bill.amountPending = oldAmountPending
-            bill.dueDate = oldDueDate
-            bill.isEdited = oldIsEdited
-            bill.note = oldNote
-            bill.updatedAt = oldUpdatedAt
             errorMessage = "保存失败，请稍后重试。"
         }
     }

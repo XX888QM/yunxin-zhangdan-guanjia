@@ -479,6 +479,32 @@ final class CreditCardManagerUITests: XCTestCase {
     }
 
     @MainActor
+    func testLongBillNoteKeepsValidationVisibleAndCancelPreservesBill() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-ui-testing", "-ui-seed-multiple-occurrences", "-ui-notifications-authorized"]
+        app.launch()
+        completeOnboarding(in: app)
+        app.tabBars.buttons["账单"].tap()
+        app.buttons.matching(identifier: "bills.row").firstMatch.tap()
+        app.buttons["bill.occurrence.edit"].tap()
+        let note = app.descendants(matching: .any)["bill.edit.note"].firstMatch
+        type(String(repeating: "x", count: 1001), into: note)
+        app.buttons["保存"].tap()
+        let error = app.alerts["提示"].staticTexts["备注不能超过 1000 个字"]
+        XCTAssertTrue(error.waitForExistence(timeout: 3))
+        XCTAssertTrue(error.isHittable, "长备注不能把保存失败提示挤出屏幕")
+        XCTAssertTrue(error.label.contains("1000"))
+        let screenshot = XCTAttachment(screenshot: app.screenshot())
+        screenshot.lifetime = .keepAlways
+        add(screenshot)
+        app.alerts["提示"].buttons["好"].tap()
+        app.buttons["取消"].tap()
+        app.buttons["bill.occurrence.edit"].tap()
+        XCTAssertFalse((note.value as? String ?? "").contains("xxx"), "取消不能写入失败的备注")
+        app.buttons["取消"].tap()
+    }
+
+    @MainActor
     func testAmountEditShowsReadOnlyPaidAmount() {
         let app = XCUIApplication()
         app.launchArguments = [
@@ -661,8 +687,31 @@ final class CreditCardManagerUITests: XCTestCase {
         let editPayment = app.buttons["编辑"]
         XCTAssertTrue(editPayment.waitForExistence(timeout: 5))
         editPayment.tap()
-        XCTAssertTrue(app.textFields["payment.edit.amount"].waitForExistence(timeout: 5))
+        let paymentAmount = app.textFields["payment.edit.amount"]
+        XCTAssertTrue(paymentAmount.waitForExistence(timeout: 5))
+        let originalAmount = paymentAmount.value as? String ?? ""
+        paymentAmount.tap()
+        paymentAmount.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: originalAmount.count) + "100abc")
+        app.buttons["payment.edit.save"].tap()
+        let error = app.staticTexts["payment.edit.error"]
+        XCTAssertTrue(error.waitForExistence(timeout: 3))
+        XCTAssertTrue(error.isHittable)
+        XCTAssertEqual(error.label, "请输入大于 0 的还款金额")
+        let errorScreenshot = XCTAttachment(screenshot: app.screenshot())
+        errorScreenshot.lifetime = .keepAlways
+        add(errorScreenshot)
         app.buttons["取消"].tap()
+        payment.swipeLeft()
+        app.buttons["编辑"].tap()
+        XCTAssertEqual(paymentAmount.value as? String, originalAmount, "无效金额及取消不能修改还款")
+        paymentAmount.tap()
+        paymentAmount.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: originalAmount.count) + "2100.25")
+        app.buttons["payment.edit.save"].tap()
+        XCTAssertTrue(paymentAmount.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "已还、¥2,100.25")).firstMatch.exists)
+        let savedScreenshot = XCTAttachment(screenshot: app.screenshot())
+        savedScreenshot.lifetime = .keepAlways
+        add(savedScreenshot)
     }
 
     @MainActor

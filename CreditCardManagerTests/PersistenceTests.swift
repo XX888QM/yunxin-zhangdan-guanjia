@@ -1073,7 +1073,7 @@ final class PersistenceTests: XCTestCase {
     }
 
     @MainActor
-    func testDeleteAllPersistsAfterReopeningAndCancelsOnlyDeletedBillIDs() async throws {
+    func testDeleteAllPersistsAfterReopeningAndCancelsAllNotifications() async throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(
@@ -1142,17 +1142,8 @@ final class PersistenceTests: XCTestCase {
         XCTAssertEqual(try reopened.mainContext.fetchCount(FetchDescriptor<CreditCard>()), 0)
         XCTAssertEqual(try reopened.mainContext.fetchCount(FetchDescriptor<Bill>()), 0)
 
-        let cancelledPendingIdentifiers = Set(center.removedPendingIDs)
-        let cancelledDeliveredIdentifiers = Set(center.removedDeliveredIDs)
-        for billID in [firstBillID, secondBillID] {
-            for offset in [7, 3, 1, 0] {
-                let identifier = "ccm.bill.\(billID.uuidString).day.\(offset)"
-                XCTAssertTrue(cancelledPendingIdentifiers.contains(identifier))
-                XCTAssertTrue(cancelledDeliveredIdentifiers.contains(identifier))
-            }
-        }
-        XCTAssertFalse(center.didRemoveAllPending)
-        XCTAssertFalse(center.didRemoveAllDelivered)
+        XCTAssertTrue(center.didRemoveAllPending)
+        XCTAssertTrue(center.didRemoveAllDelivered)
     }
 
     @MainActor

@@ -1,5 +1,31 @@
 import Foundation
 
+/// 输入与备份共用边界，避免保存了本 App 无法恢复的数据。
+enum BillInputRules {
+    static let maximumAmount = Decimal(string: "999999999999.99")!
+    static let maximumNoteLength = 1_000
+
+    static func decimal(from raw: String, locale: Locale = .current) -> Decimal? {
+        let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let scanner = Scanner(string: value)
+        scanner.locale = locale
+        guard !value.isEmpty, scanner.scanDecimal() != nil, scanner.isAtEnd else { return nil }
+        return Decimal(string: value, locale: locale)
+    }
+
+    static func isAllowedAmount(_ amount: Decimal) -> Bool {
+        amount.isFinite && amount >= 0 && amount <= maximumAmount
+    }
+
+    static func validatedNote(_ raw: String) throws -> String? {
+        let note = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard note.count <= maximumNoteLength else {
+            throw SensitiveReferenceError.tooLong("备注", max: maximumNoteLength)
+        }
+        return note.isEmpty ? nil : note
+    }
+}
+
 enum ValidationError: Error, Equatable {
     case invalidAmount
     case negativeAmount
@@ -28,6 +54,7 @@ struct BillDraft {
         }
         let paidAmount = try paidAmountText.optionalDecimal() ?? 0
         guard amount >= 0, paidAmount >= 0 else { throw ValidationError.negativeAmount }
+        guard BillInputRules.isAllowedAmount(amount) else { throw ValidationError.invalidAmount }
         guard paidAmount <= amount else { throw ValidationError.paidAmountExceedsAmount }
 
         let calendar = Calendar.current
@@ -47,7 +74,7 @@ struct BillDraft {
                     calendar: calendar
                 )
             } ?? billingMonth,
-            note.trimmed.nilIfEmpty
+            try BillInputRules.validatedNote(note)
         )
     }
 }
@@ -91,6 +118,9 @@ struct BillPlanDraft {
         let parsedAmount = try amountText.optionalDecimal()
         if amountMode == .fixed, parsedAmount == nil { throw ValidationError.invalidAmount }
         if let parsedAmount, parsedAmount < 0 { throw ValidationError.negativeAmount }
+        if let parsedAmount, !BillInputRules.isAllowedAmount(parsedAmount) {
+            throw ValidationError.invalidAmount
+        }
         guard (0...23).contains(reminderHour), (0...59).contains(reminderMinute) else {
             throw ValidationError.invalidReminderTime
         }
@@ -126,11 +156,7 @@ private extension String {
     func optionalDecimal() throws -> Decimal? {
         let value = trimmed
         guard !value.isEmpty else { return nil }
-        let scanner = Scanner(string: value)
-        scanner.locale = Locale.current
-        guard scanner.scanDecimal() != nil,
-              scanner.isAtEnd,
-              let decimal = Decimal(string: value, locale: .current) else {
+        guard let decimal = BillInputRules.decimal(from: value) else {
             throw ValidationError.invalidAmount
         }
         return decimal

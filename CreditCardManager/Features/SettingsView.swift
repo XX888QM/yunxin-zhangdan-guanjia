@@ -240,7 +240,7 @@ struct SettingsView: View {
             let data = try BillBackupService.exportData(modelContext: modelContext, now: Date())
             exportFile = BillBackupFile(data: data)
         } catch {
-            message = "导出失败，请稍后重试。"
+            message = "未生成备份。请检查账单金额、备注长度和还款流水，或确认数据量未超过导入上限后重试。"
         }
     }
 
@@ -588,8 +588,8 @@ enum LocalDataDeletion {
             save: { try modelContext.save() },
             rollback: { modelContext.rollback() },
             afterSave: { WidgetSnapshotStore.clear() },
-            cancelNotifications: { billIDs in
-                await notificationScheduler.cancel(billIDs: billIDs).value
+            cancelNotifications: { _ in
+                await notificationScheduler.cancelAll().value
             }
         )
     }

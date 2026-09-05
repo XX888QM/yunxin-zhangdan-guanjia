@@ -589,7 +589,7 @@ private struct PaymentRecordEditSheet: View {
 
     private func save() {
         errorMessage = nil
-        guard let amount = Decimal(string: amountText, locale: .current), amount > 0 else {
+        guard let amount = BillInputRules.decimal(from: amountText), amount > 0 else {
             errorMessage = "请输入大于 0 的还款金额"
             return
         }

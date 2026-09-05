@@ -256,7 +256,9 @@ struct PaymentRecordCoordinator {
     }
 
     private func validatePositiveAmount(_ amount: Decimal) throws {
-        guard amount > 0 else { throw PaymentRecordError.invalidAmount }
+        guard BillInputRules.isAllowedAmount(amount), amount > 0 else {
+            throw PaymentRecordError.invalidAmount
+        }
     }
 
     private func validatePaymentDate(_ date: Date) throws {
