@@ -366,6 +366,9 @@ final class PersistenceTests: XCTestCase {
             context.insert(plan)
             try context.save()
             try BillPlanCoordinator(modelContext: context, calendar: cal, now: { today }).reconcile()
+            // 同卡的独立账单不属于被编辑计划，恢复卡片反向集合时也不能丢失。
+            context.insert(Bill(billingMonth: originalStart, amount: 99, dueDate: today, card: card))
+            try context.save()
         }
 
         let container = try ModelContainer(
@@ -376,6 +379,8 @@ final class PersistenceTests: XCTestCase {
         let plan = try XCTUnwrap(try context.fetch(FetchDescriptor<BillPlan>()).first)
         let originalCard = try XCTUnwrap(plan.card)
         let beforeIDs = Set(try context.fetch(FetchDescriptor<Bill>()).map(\.id))
+        let beforePlanIDs = Set(plan.bills.map(\.id))
+        let beforeCardIDs = Set(originalCard.bills.map(\.id))
         XCTAssertTrue(try context.fetch(FetchDescriptor<Bill>()).contains {
             cal.startOfDay(for: $0.scheduledDueDate) > cal.startOfDay(for: today)
         }, "编辑前应存在纯净未来账期")
@@ -401,6 +406,8 @@ final class PersistenceTests: XCTestCase {
         XCTAssertEqual(originalCard.statementDay, 20, "账单日回滚")
         XCTAssertEqual(originalCard.dueDay, 10, "还款日回滚")
         XCTAssertTrue(plan.bills.allSatisfy { $0.card?.id == originalCard.id }, "账期卡片关联回滚")
+        XCTAssertEqual(plan.bills.count, beforePlanIDs.count, "计划关系不能残留回滚时已撤销的新账期")
+        XCTAssertEqual(originalCard.bills.count, beforeCardIDs.count, "卡片关系不能残留回滚时已撤销的新账期")
         XCTAssertEqual(
             Set(try context.fetch(FetchDescriptor<Bill>()).map(\.id)),
             beforeIDs,
@@ -419,6 +426,8 @@ final class PersistenceTests: XCTestCase {
         XCTAssertEqual(reopenedPlan.startDate, originalStart)
         XCTAssertEqual(reopenedPlan.card?.statementDay, 20)
         XCTAssertEqual(reopenedPlan.card?.dueDay, 10)
+        XCTAssertEqual(Set(reopenedPlan.bills.map(\.id)), beforePlanIDs)
+        XCTAssertEqual(Set(try XCTUnwrap(reopenedPlan.card).bills.map(\.id)), beforeCardIDs)
         XCTAssertEqual(Set(try rc.fetch(FetchDescriptor<Bill>()).map(\.id)), beforeIDs)
     }
 

@@ -117,6 +117,7 @@ private struct PlanFieldSnapshot {
 
     private struct CardFields {
         let card: CreditCard
+        let bills: [Bill]
         let bankName: String
         let nickname: String
         let statementDay: Int
@@ -124,7 +125,7 @@ private struct PlanFieldSnapshot {
 
         init(_ card: CreditCard) {
             // 关系改动前先物化反向集合，避免 rollback 恢复未加载的关系值时崩溃。
-            _ = card.bills.count
+            bills = card.bills
             self.card = card
             bankName = card.bankName
             nickname = card.nickname
@@ -133,6 +134,7 @@ private struct PlanFieldSnapshot {
         }
 
         func restore() {
+            card.bills = bills
             card.bankName = bankName
             card.nickname = nickname
             card.statementDay = statementDay
@@ -187,6 +189,8 @@ private struct PlanFieldSnapshot {
     }
 
     func restore(to plan: BillPlan, context: ModelContext? = nil) {
+        // 旧系统 rollback 会在反向集合残留已撤销的新对象，下一次保存前还原原成员。
+        plan.bills = billCards.map(\.0)
         plan.title = title
         plan.kindRaw = kindRaw
         plan.categoryRaw = categoryRaw
