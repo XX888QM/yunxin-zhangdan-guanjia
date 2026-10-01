@@ -612,6 +612,7 @@ struct BillPlanFormView: View {
     @State private var title: String
     @State private var selectedCardID: UUID?
     @State private var amountText: String
+    @State private var amountMode: AmountMode
     @State private var startDate: Date
     @State private var showDatePicker = false
     @State private var recurrenceUnit: RecurrenceUnit
@@ -648,6 +649,7 @@ struct BillPlanFormView: View {
         _title = State(initialValue: copying ? "\(source?.title ?? config.defaultName) 副本" : (source?.title ?? config.defaultName))
         _selectedCardID = State(initialValue: copying ? nil : source?.card?.id)
         _amountText = State(initialValue: source?.fixedAmount.map { String(describing: $0) } ?? "")
+        _amountMode = State(initialValue: source?.amountMode ?? .perOccurrence)
         _startDate = State(initialValue: copying ? Date() : (source?.startDate ?? Date()))
         _recurrenceUnit = State(initialValue: source?.recurrenceUnit ?? config.recurrence)
         _recurrenceInterval = State(initialValue: source.map { max(1, $0.recurrenceInterval) } ?? 1)
@@ -668,9 +670,7 @@ struct BillPlanFormView: View {
                 || !(source?.note ?? "").isEmpty
         )
         let existingDay = source?.card?.statementDay
-        if self.plan == nil, (source?.kind ?? kind) == .creditCard {
-            _statementDay = State(initialValue: existingDay ?? 15)
-        } else if let existingDay, PlanStatementCard.validDays.contains(existingDay) {
+        if let existingDay, PlanStatementCard.validDays.contains(existingDay) {
             _statementDay = State(initialValue: existingDay)
         } else {
             _statementDay = State(initialValue: 0)
@@ -709,7 +709,7 @@ struct BillPlanFormView: View {
     }
 
     private var navigationTitle: String {
-        if plan != nil { return "编辑账单" }
+        if plan != nil { return "编辑计划规则" }
         if isCopy { return "复制账单计划" }
         return category == .custom ? "自定义账单" : category.title
     }
@@ -721,11 +721,22 @@ struct BillPlanFormView: View {
                     .multilineTextAlignment(.trailing)
                     .accessibilityIdentifier("plan.form.title")
             }
-            fieldRow("每期金额") {
-                TextField("请输入金额", text: $amountText)
-                    .keyboardType(.decimalPad)
-                    .multilineTextAlignment(.trailing)
-                    .accessibilityIdentifier("plan.form.amount")
+            if kind == .creditCard {
+                Picker("金额规则", selection: $amountMode) {
+                    Text("每期单独填写").tag(AmountMode.perOccurrence)
+                    Text("每期固定金额").tag(AmountMode.fixed)
+                }
+                .accessibilityIdentifier("plan.form.amountMode")
+            }
+            if kind != .creditCard || plan == nil || amountMode == .fixed {
+                fieldRow(kind == .creditCard
+                         ? (amountMode == .fixed ? "每期固定金额" : "首期金额（选填）")
+                         : "每期金额") {
+                    TextField("请输入金额", text: $amountText)
+                        .keyboardType(.decimalPad)
+                        .multilineTextAlignment(.trailing)
+                        .accessibilityIdentifier("plan.form.amount")
+                }
             }
             Button {
                 withAnimation { showDatePicker.toggle() }
@@ -751,7 +762,13 @@ struct BillPlanFormView: View {
             }
         } footer: {
             if kind == .creditCard {
-                Text("「每期金额」留空 = 待补金额。填写账单日后，出账当天和第 1、3 天会催你补金额；补完自动停止。")
+                if amountMode == .fixed {
+                    Text("以后每期自动使用这个金额。每月金额不同时，请选「每期单独填写」。修改计划规则不会改动已有的历史账期。")
+                } else if plan == nil {
+                    Text("首期金额只用于首次还款日对应的账期，以后每期单独补填。留空可稍后填写；设置账单日后，出账当天和第 1、3 天会催填，补完自动停止。")
+                } else {
+                    Text("请到各期账单详情填写金额；这里仅修改以后账期的规则。设置账单日后，出账当天和第 1、3 天会催填，补完自动停止。")
+                }
             } else {
                 Text("「每期金额」留空 = 每期到期时再填（账单会显示为「待补金额」），适合每月金额不固定的账单。")
             }
@@ -907,15 +924,16 @@ struct BillPlanFormView: View {
     private func save() {
         errorMessage = nil
         let components = Calendar.current.dateComponents([.hour, .minute], from: reminderTime)
-        let amountMode: AmountMode = amountText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? .perOccurrence : .fixed
+        let resolvedAmountMode: AmountMode = kind == .creditCard ? amountMode
+            : (amountText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? .perOccurrence : .fixed)
         do {
             let values = try BillPlanDraft(
                 title: title,
                 kind: kind,
                 category: category,
-                amountMode: amountMode,
-                amountText: amountText,
+                amountMode: resolvedAmountMode,
+                amountText: kind == .creditCard && plan != nil && resolvedAmountMode == .perOccurrence
+                    ? "" : amountText,
                 startDate: startDate,
                 recurrenceUnit: recurrenceUnit,
                 intervalText: String(recurrenceInterval),
@@ -999,7 +1017,12 @@ struct BillPlanFormView: View {
                             applyFields: applyEditedFields
                         )
                     } else if let createdPlan {
-                        try coordinator.installNewPlan(createdPlan, asOf: Date())
+                        try coordinator.installNewPlan(
+                            createdPlan,
+                            asOf: Date(),
+                            initialAmount: resolvedAmountMode == .perOccurrence
+                                ? BillInputRules.decimal(from: amountText) : nil
+                        )
                     }
                 } catch {
                     // 单次 save 失败：coordinator 已整体回滚，计划字段与账期都恢复；输入仍在表单里
@@ -1304,7 +1327,7 @@ struct BillAmountEditSheet: View {
         NavigationStack {
             Form {
                 Section("本期金额") {
-                    TextField("每期金额", text: $amountText)
+                    TextField("本期金额", text: $amountText)
                         .keyboardType(.decimalPad)
                         .accessibilityIdentifier("bill.edit.amount")
                     LabeledContent("已还金额") {
@@ -1338,7 +1361,7 @@ struct BillAmountEditSheet: View {
                 }
 #endif
             }
-            .navigationTitle("修改账单")
+            .navigationTitle("修改本期账单")
             .navigationBarTitleDisplayMode(.inline)
             .accessibilityIdentifier("amount.edit.sheet")
             .interactiveDismissDisabled(isSaving)
@@ -1417,15 +1440,29 @@ struct BillAmountEditSheet: View {
 struct BillPlanDetailView: View {
     @Environment(\.modelContext) private var modelContext
     @Environment(\.dismiss) private var dismiss
+    @Query private var storedPlans: [BillPlan]
     let plan: BillPlan
     let notificationScheduler: NotificationScheduler
+    private let planID: UUID
 
     private let calendar = Calendar.current
     @State private var repaymentBill: Bill?
     @State private var editPlan = false
     @State private var copyPlan = false
     @State private var showDeleteConfirm = false
+    @State private var showStopConfirm = false
+    @State private var isStopping = false
     @State private var message: String?
+
+    init(plan: BillPlan, notificationScheduler: NotificationScheduler) {
+        self.plan = plan
+        self.notificationScheduler = notificationScheduler
+        planID = plan.id
+    }
+
+    // ponytail: 存活检查线性扫描计划；数量显著增大后再提供稳定 ID 索引。
+    // 不在嵌套详情初始化动态 Query：iOS 27 实测会反复刷新视图。
+    private var isPlanAvailable: Bool { storedPlans.contains { $0.id == planID } }
 
     private var today: Date { calendar.startOfDay(for: Date()) }
 
@@ -1443,6 +1480,19 @@ struct BillPlanDetailView: View {
     }
 
     var body: some View {
+        Group {
+            if isPlanAvailable {
+                planContent
+            } else {
+                Color.clear
+            }
+        }
+        .onChange(of: isPlanAvailable) { _, available in
+            if !available { dismiss() }
+        }
+    }
+
+    private var planContent: some View {
         ScrollView {
             VStack(spacing: 0) {
                 header
@@ -1456,15 +1506,18 @@ struct BillPlanDetailView: View {
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
-                    Button("编辑账单") { editPlan = true }
+                    Button("编辑计划规则") { editPlan = true }
                     Button("复制计划") { copyPlan = true }
+                    if plan.isActive {
+                        Button("停止计划", role: .destructive) { showStopConfirm = true }
+                    }
                     Button("删除", role: .destructive) { showDeleteConfirm = true }
                 } label: {
                     Image(systemName: "ellipsis")
                 }
                 .accessibilityLabel("账单计划操作")
                 .accessibilityIdentifier("plan.detail.menu")
-                .accessibilityIdentifier("plan.detail.menu")
+                .disabled(isStopping)
             }
         }
         .navigationDestination(isPresented: $editPlan) {
@@ -1478,6 +1531,12 @@ struct BillPlanDetailView: View {
             Button("取消", role: .cancel) {}
         } message: {
             Text("将删除该账单及其全部记录，无法恢复")
+        }
+        .alert("停止计划？", isPresented: $showStopConfirm) {
+            Button("停止计划", role: .destructive) { stopPlan() }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("不再生成后续账单，并移除尚未操作的未来账期及其提醒。已到期账单、修改或跳过的记录、还款流水都会保留，未结清欠款仍会提醒。")
         }
         .safeAreaInset(edge: .bottom) { bottomBar }
         .sheet(item: $repaymentBill) { bill in
@@ -1500,6 +1559,12 @@ struct BillPlanDetailView: View {
 
     private var header: some View {
         VStack(alignment: .leading, spacing: 18) {
+            if !plan.isActive {
+                Text("计划已停止 · 历史和未结清账单保留")
+                    .font(.footnote)
+                    .foregroundStyle(.white)
+                    .accessibilityIdentifier("plan.detail.stopped")
+            }
             Button { editPlan = true } label: {
                 HStack(spacing: 6) {
                     Text(
@@ -1521,6 +1586,7 @@ struct BillPlanDetailView: View {
                 .font(.subheadline)
                 .foregroundStyle(.white.opacity(0.85))
             }
+            .disabled(isStopping)
             HStack(alignment: .top) {
                 VStack(alignment: .leading, spacing: 8) {
                     Text(headerStatusText)
@@ -1603,6 +1669,7 @@ struct BillPlanDetailView: View {
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 16)
+        .contentShape(Rectangle())
     }
 
     @ViewBuilder
@@ -1703,6 +1770,29 @@ struct BillPlanDetailView: View {
     private func shortDate(_ date: Date) -> String {
         let parts = calendar.dateComponents([.month, .day], from: date)
         return String(format: "%02d.%02d", parts.month ?? 0, parts.day ?? 0)
+    }
+
+    /// 停止重复计划但保留用户历史；先保存，再精确清理被移除账期的提醒。
+    private func stopPlan() {
+        guard !isStopping, plan.isActive else { return }
+        do {
+            let removedIDs = try BillPlanCoordinator(modelContext: modelContext)
+                .stopPlan(plan, asOf: Date())
+            isStopping = true
+            Task {
+                await notificationScheduler.cancel(billIDs: Array(removedIDs)).value
+                let report = await NotificationCoordinator(
+                    modelContext: modelContext,
+                    scheduler: notificationScheduler
+                ).reconcile()
+                isStopping = false
+                if !report.isSuccessful {
+                    message = "计划已停止，但提醒更新未完全成功，请稍后重开 App 重试。"
+                }
+            }
+        } catch {
+            message = "停止失败，计划和账单未改变，请稍后重试。"
+        }
     }
 
     /// 删除整个账单计划及其全部账单实例。硬约束：先存库成功，再取消通知。

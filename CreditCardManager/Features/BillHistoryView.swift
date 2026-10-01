@@ -27,50 +27,48 @@ struct BillHistoryView: View {
 
     var body: some View {
         NavigationStack {
-            Group {
-                if filteredBills.isEmpty {
-                    emptyState
-                } else {
-                    List {
-                        Section {
-                            Picker("账单状态", selection: $filter) {
-                                ForEach(BillHistoryFilter.allCases) { item in
-                                    Text(item.title).tag(item)
-                                }
-                            }
-                            .pickerStyle(.menu)
-                            .accessibilityIdentifier("bills.filter")
-
-                            Picker("显示方式", selection: $displayMode) {
-                                ForEach(BillHistoryDisplayMode.allCases) { mode in
-                                    Label(mode.title, systemImage: mode.symbol).tag(mode)
-                                }
-                            }
-                            .pickerStyle(.segmented)
-                            .accessibilityIdentifier("bills.displayMode")
-                        }
-
-                        if displayMode == .calendar {
-                            calendarSection
-                        } else {
-                            Section("共 \(filteredBills.count) 个账期") {
-                                ForEach(filteredBills) { bill in
-                                    NavigationLink {
-                                        BillOccurrenceDetailView(
-                                            bill: bill,
-                                            notificationScheduler: notificationScheduler
-                                        )
-                                    } label: {
-                                        BillHistoryRow(bill: bill)
-                                    }
-                                    .accessibilityIdentifier("bills.row")
-                                }
-                            }
+            List {
+                Section {
+                    Picker("账单状态", selection: $filter) {
+                        ForEach(BillHistoryFilter.allCases) { item in
+                            Text(item.title).tag(item)
                         }
                     }
-                    .contentMargins(.bottom, 88, for: .scrollContent)
+                    .pickerStyle(.menu)
+                    .accessibilityIdentifier("bills.filter")
+
+                    Picker("显示方式", selection: $displayMode) {
+                        ForEach(BillHistoryDisplayMode.allCases) { mode in
+                            Label(mode.title, systemImage: mode.symbol).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .accessibilityIdentifier("bills.displayMode")
+                }
+
+                if filteredBills.isEmpty {
+                    Section {
+                        emptyState
+                    }
+                } else if displayMode == .calendar {
+                    calendarSection
+                } else {
+                    Section("共 \(filteredBills.count) 个账期") {
+                        ForEach(filteredBills) { bill in
+                            NavigationLink {
+                                BillOccurrenceDetailView(
+                                    bill: bill,
+                                    notificationScheduler: notificationScheduler
+                                )
+                            } label: {
+                                BillHistoryRow(bill: bill)
+                            }
+                            .accessibilityIdentifier("bills.row")
+                        }
+                    }
                 }
             }
+            .contentMargins(.bottom, 88, for: .scrollContent)
             .navigationTitle("账单")
             .searchable(text: $searchText, prompt: "搜索账单名称或备注")
             .navigationDestination(item: $selectedBill) { bill in
@@ -147,14 +145,25 @@ struct BillHistoryView: View {
 
     private var emptyState: some View {
         let isTrulyEmpty = searchText.isEmpty && filter == .all
-        return ContentUnavailableView(
-            isTrulyEmpty ? "还没有账单" : "没有符合条件的账单",
-            systemImage: "doc.text.magnifyingglass",
-            description: Text(isTrulyEmpty
-                ? "添加账单后，可在这里查看全部历史账期"
-                : "换个关键词或筛选条件试试")
-        )
-        .accessibilityIdentifier("bills.empty")
+        return VStack(spacing: 12) {
+            ContentUnavailableView(
+                isTrulyEmpty ? "还没有账单" : "没有符合条件的账单",
+                systemImage: "doc.text.magnifyingglass",
+                description: Text(isTrulyEmpty
+                    ? "添加账单后，可在这里查看全部历史账期"
+                    : "换个关键词或筛选条件试试")
+            )
+            .accessibilityIdentifier("bills.empty")
+
+            if !isTrulyEmpty {
+                Button("显示全部账单") {
+                    filter = .all
+                    searchText = ""
+                }
+                .buttonStyle(.bordered)
+                .accessibilityIdentifier("bills.clearFilters")
+            }
+        }
     }
 
     private func consumeNavigationRoute() {
@@ -315,16 +324,32 @@ private struct BillHistoryRow: View {
 }
 
 struct BillOccurrenceDetailView: View {
+    @Environment(\.dismiss) private var dismiss
     @Environment(\.modelContext) private var modelContext
+    @Query private var storedBills: [Bill]
     let bill: Bill
     let notificationScheduler: NotificationScheduler
+    private let billID: UUID
 
     @State private var showsRepayment = false
     @State private var showsEditBill = false
+    @State private var showsLegacyEdit = false
     @State private var editPayment: PaymentRecord?
     @State private var voidPayment: PaymentRecord?
     @State private var message: String?
     @State private var isUpdating = false
+
+    init(bill: Bill, notificationScheduler: NotificationScheduler) {
+        self.bill = bill
+        self.notificationScheduler = notificationScheduler
+        billID = bill.id
+    }
+
+    // ponytail: 与计划详情共用稳定查询方式；账期数量显著增大后再提供稳定 ID 索引。
+    // 避免嵌套导航重建动态 Query，同时保留删除后退出详情的存活检查。
+    private var isBillAvailable: Bool {
+        storedBills.contains { $0.id == billID }
+    }
 
     private var remaining: Decimal {
         BillRules.remaining(amount: bill.amount, paid: bill.paidAmount)
@@ -335,6 +360,19 @@ struct BillOccurrenceDetailView: View {
     }
 
     var body: some View {
+        Group {
+            if isBillAvailable {
+                occurrenceContent
+            } else {
+                Color.clear
+            }
+        }
+        .onChange(of: isBillAvailable) { _, available in
+            if !available { dismiss() }
+        }
+    }
+
+    private var occurrenceContent: some View {
         List {
             Section {
                 LabeledContent("状态", value: bill.historyStatusTitle)
@@ -354,6 +392,15 @@ struct BillOccurrenceDetailView: View {
                         Label("修改本期金额和日期", systemImage: "pencil")
                     }
                     .accessibilityIdentifier("bill.occurrence.edit")
+
+                    if bill.plan == nil {
+                        Button {
+                            showsLegacyEdit = true
+                        } label: {
+                            Label("修改关联卡片和账单月份", systemImage: "creditcard")
+                        }
+                        .accessibilityIdentifier("bill.occurrence.editLegacy")
+                    }
 
                     if !bill.amountPending, remaining > 0 {
                         Button {
@@ -376,6 +423,17 @@ struct BillOccurrenceDetailView: View {
                     }
                     .disabled(isUpdating || (!bill.isSkipped && bill.paidAmount > 0))
                     .accessibilityIdentifier(bill.isSkipped ? "bill.occurrence.restore" : "bill.occurrence.skip")
+                }
+            }
+
+            if let plan = bill.plan {
+                Section("账单计划") {
+                    NavigationLink {
+                        BillPlanDetailView(plan: plan, notificationScheduler: notificationScheduler)
+                    } label: {
+                        Label("管理计划", systemImage: "rectangle.stack")
+                    }
+                    .accessibilityIdentifier("bill.occurrence.managePlan")
                 }
             }
 
@@ -424,6 +482,11 @@ struct BillOccurrenceDetailView: View {
         }
         .sheet(isPresented: $showsEditBill) {
             BillAmountEditSheet(bill: bill, notificationScheduler: notificationScheduler)
+        }
+        .sheet(isPresented: $showsLegacyEdit) {
+            NavigationStack {
+                BillFormView(bill: bill, notificationScheduler: notificationScheduler)
+            }
         }
         .sheet(item: $editPayment) { payment in
             PaymentRecordEditSheet(payment: payment, notificationScheduler: notificationScheduler)

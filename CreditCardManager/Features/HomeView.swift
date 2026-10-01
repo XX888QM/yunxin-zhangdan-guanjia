@@ -18,7 +18,6 @@ struct HomeView: View {
     @State private var showsAddBill = false
     @State private var repaymentBill: Bill?
     @State private var pendingDeleteBill: Bill?
-    @State private var editPlanTarget: BillPlan?
     @State private var editAmountBill: Bill?
     @State private var fillAmountBill: Bill?
     @State private var navigateBill: Bill?
@@ -168,11 +167,6 @@ struct HomeView: View {
                 }
                 .accessibilityIdentifier("repayment.sheet")
             }
-            .sheet(item: $editPlanTarget) { plan in
-                NavigationStack {
-                    BillPlanFormView(plan: plan, notificationScheduler: notificationScheduler)
-                }
-            }
             .sheet(item: $editAmountBill) { bill in
                 BillAmountEditSheet(bill: bill, notificationScheduler: notificationScheduler)
                     .accessibilityIdentifier("amount.edit.sheet")
@@ -297,19 +291,11 @@ struct HomeView: View {
 
     @ViewBuilder
     private func destination(for bill: Bill) -> some View {
-        if let plan = bill.plan {
-            BillPlanDetailView(plan: plan, notificationScheduler: notificationScheduler)
-        } else {
-            BillFormView(bill: bill, notificationScheduler: notificationScheduler)
-        }
+        BillOccurrenceDetailView(bill: bill, notificationScheduler: notificationScheduler)
     }
 
     private func editBill(_ bill: Bill) {
-        if let plan = bill.plan {
-            editPlanTarget = plan
-        } else {
-            editAmountBill = bill
-        }
+        editAmountBill = bill
     }
 
     private func deleteBill(_ bill: Bill) {
@@ -532,6 +518,7 @@ private struct DashboardBillCard: View {
         .accessibilityElement(children: .contain)
         .accessibilityLabel("\(bill.displayName)，\(bill.amountPending ? "待补金额" : "待还 \(spokenCurrency(remaining))")，\(countdownText)")
         .accessibilityHint("双击查看账单详情")
+        .accessibilityIdentifier("home.bill.card")
         .accessibilityAction(named: "查看详情", onOpen)
     }
 

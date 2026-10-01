@@ -52,6 +52,69 @@ struct NotificationCoordinator {
 /// 计划字段快照：在套用编辑前捕获，失败时把内存对象还原到编辑前（rollback 只清磁盘，不还原属性编辑）。
 @MainActor
 private struct PlanFieldSnapshot {
+    private struct BillFields {
+        let bill: Bill
+        let billingMonth: Date
+        let amount: Decimal
+        let paidAmount: Decimal
+        let dueDate: Date
+        let note: String?
+        let title: String?
+        let categoryRaw: String
+        let amountPending: Bool
+        let isEdited: Bool
+        let isSkipped: Bool
+        let occurrenceIndex: Int
+        let scheduledDueDate: Date
+        let occurrenceKey: String
+        let createdAt: Date
+        let updatedAt: Date
+        let plan: BillPlan?
+        let card: CreditCard?
+
+        init(_ bill: Bill) {
+            self.bill = bill
+            billingMonth = bill.billingMonth
+            amount = bill.amount
+            paidAmount = bill.paidAmount
+            dueDate = bill.dueDate
+            note = bill.note
+            title = bill.title
+            categoryRaw = bill.categoryRaw
+            amountPending = bill.amountPending
+            isEdited = bill.isEdited
+            isSkipped = bill.isSkipped
+            occurrenceIndex = bill.occurrenceIndex
+            scheduledDueDate = bill.scheduledDueDate
+            occurrenceKey = bill.occurrenceKey
+            createdAt = bill.createdAt
+            updatedAt = bill.updatedAt
+            plan = bill.plan
+            card = bill.card
+        }
+
+        func restore(in context: ModelContext) {
+            bill.billingMonth = billingMonth
+            bill.amount = amount
+            bill.paidAmount = paidAmount
+            bill.dueDate = dueDate
+            bill.note = note
+            bill.title = title
+            bill.categoryRaw = categoryRaw
+            bill.amountPending = amountPending
+            bill.isEdited = isEdited
+            bill.isSkipped = isSkipped
+            bill.occurrenceIndex = occurrenceIndex
+            bill.scheduledDueDate = scheduledDueDate
+            bill.occurrenceKey = occurrenceKey
+            bill.createdAt = createdAt
+            bill.updatedAt = updatedAt
+            bill.plan = plan
+            bill.card = card
+            context.insert(bill)
+        }
+    }
+
     private struct CardFields {
         let card: CreditCard
         let bankName: String
@@ -60,6 +123,8 @@ private struct PlanFieldSnapshot {
         let dueDay: Int
 
         init(_ card: CreditCard) {
+            // 关系改动前先物化反向集合，避免 rollback 恢复未加载的关系值时崩溃。
+            _ = card.bills.count
             self.card = card
             bankName = card.bankName
             nickname = card.nickname
@@ -95,8 +160,9 @@ private struct PlanFieldSnapshot {
     let card: CreditCard?
     private let cardFields: CardFields?
     private let billCards: [(Bill, CreditCard?)]
+    private let billFields: [BillFields]
 
-    init(_ plan: BillPlan) {
+    init(_ plan: BillPlan, bills: [Bill]? = nil) {
         title = plan.title
         kindRaw = plan.kindRaw
         categoryRaw = plan.categoryRaw
@@ -117,9 +183,10 @@ private struct PlanFieldSnapshot {
         card = plan.card
         cardFields = plan.card.map(CardFields.init)
         billCards = plan.bills.map { ($0, $0.card) }
+        billFields = bills?.map(BillFields.init) ?? []
     }
 
-    func restore(to plan: BillPlan) {
+    func restore(to plan: BillPlan, context: ModelContext? = nil) {
         plan.title = title
         plan.kindRaw = kindRaw
         plan.categoryRaw = categoryRaw
@@ -140,6 +207,9 @@ private struct PlanFieldSnapshot {
         cardFields?.restore()
         for (bill, card) in billCards {
             bill.card = card
+        }
+        if let context {
+            billFields.forEach { $0.restore(in: context) }
         }
         plan.card = card
     }
@@ -238,13 +308,71 @@ struct BillPlanCoordinator {
     }
 
     /// 新建计划后在单次 save 边界内补齐账期；失败整体回滚（含新计划本身）。
-    func installNewPlan(_ plan: BillPlan, asOf date: Date, save: (() throws -> Void)? = nil) throws {
+    func installNewPlan(
+        _ plan: BillPlan,
+        asOf date: Date,
+        initialAmount: Decimal? = nil,
+        save: (() throws -> Void)? = nil
+    ) throws {
         let today = calendar.startOfDay(for: date)
         do {
+            let validInitialAmount: Decimal?
+            if plan.amountMode == .perOccurrence, let requestedAmount = initialAmount {
+                guard requestedAmount >= 0 else { throw ValidationError.negativeAmount }
+                guard BillInputRules.isAllowedAmount(requestedAmount) else {
+                    throw ValidationError.invalidAmount
+                }
+                validInitialAmount = requestedAmount
+            } else {
+                validInitialAmount = nil
+            }
             _ = try ensureOccurrences(for: plan, existing: [], today: today)
+            if let validInitialAmount,
+               let firstOccurrence = try modelContext.fetch(FetchDescriptor<Bill>()).first(where: {
+                   $0.plan?.id == plan.id && $0.occurrenceIndex == 0
+               }) {
+                firstOccurrence.amount = validInitialAmount
+                firstOccurrence.amountPending = false
+                firstOccurrence.isEdited = true
+            }
             if let save { try save() } else { try modelContext.save() }
         } catch {
             modelContext.rollback()
+            throw error
+        }
+    }
+
+    func stopPlan(
+        _ plan: BillPlan,
+        asOf date: Date,
+        save: (() throws -> Void)? = nil
+    ) throws -> Set<UUID> {
+        let planBills = try modelContext.fetch(FetchDescriptor<Bill>()).filter {
+            $0.plan?.id == plan.id
+        }
+        guard hasLegalOccurrenceIdentity(planBills, plan: plan) else {
+            throw ScheduleIntegrityError.illegalOccurrenceIdentity(planID: plan.id)
+        }
+        let today = calendar.startOfDay(for: date)
+        let cleanFuture = planBills.filter {
+            calendar.startOfDay(for: $0.scheduledDueDate) > today
+                && !$0.isEdited
+                && !$0.isSkipped
+                && $0.paidAmount == 0
+                && $0.payments.isEmpty
+        }
+        guard plan.isActive || !cleanFuture.isEmpty else { return [] }
+
+        let snapshot = PlanFieldSnapshot(plan, bills: planBills)
+        let removedIDs = Set(cleanFuture.map(\.id))
+        plan.isActive = false
+        cleanFuture.forEach(modelContext.delete)
+        do {
+            if let save { try save() } else { try modelContext.save() }
+            return removedIDs
+        } catch {
+            modelContext.rollback()
+            snapshot.restore(to: plan, context: modelContext)
             throw error
         }
     }
@@ -283,6 +411,7 @@ struct BillPlanCoordinator {
         existing: [Bill],
         today: Date
     ) throws -> Bool {
+        guard plan.isActive else { return false }
         // reconcile 只校验身份 + 插入缺失账期，不再按当前规则猜测修复历史账单（那会让改过规则的
         // 历史账单占用当前 index、后续漏生成）。发现非法身份就记录明确错误并跳过该计划，绝不静默改写。
         guard hasLegalOccurrenceIdentity(existing, plan: plan) else {

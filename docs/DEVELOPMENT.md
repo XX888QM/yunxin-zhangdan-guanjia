@@ -11,7 +11,7 @@
 | UI / 数据 | SwiftUI / SwiftData |
 | 系统能力 | UserNotifications / LocalAuthentication / WidgetKit / App Groups |
 | Bundle ID | `com.yunxin.creditcardmanager` |
-| 版本 | `1.0.5 (7)` |
+| 版本 | `1.0.6 (8)` |
 | 设备方向 | iPhone 竖屏 |
 
 除 Apple 系统框架外，项目没有第三方运行时或测试依赖。`project.yml` 是工程配置的事实来源，显式固定 Xcode 版本、工程格式和中文产品名，避免不同 XcodeGen 默认值产生无关工程差异；生成的 `CreditCardManager.xcodeproj` 一并纳入 Git，方便直接打开。
@@ -116,6 +116,8 @@ xcodebuild test \
 ```
 
 UI 测试使用内存数据库和本地测试替身，不弹出系统权限框，不会改动真实用户数据或通知。测试启动参数只在 `DEBUG` 编译中生效。
+
+`DeviceSystemIntegrationUITests` 是单独的真机 opt-in 检查：只有向测试 runner 显式传入 `CCM_REAL_DEVICE_QA=1` 才会正常启动 App（不带 `-ui-testing`），安排测试提醒并验收系统文件导出；普通回归和模拟器均跳过。它不清库、不导入数据、不改系统权限，仅允许在“我的 iPhone”保存唯一名称的 JSON。发送提醒后，另以同一标志及本轮操作之前的 Unix 秒 `CCM_NOTIFICATION_AFTER` 运行 `NotificationSchedulerTests/testRealDeviceReceivesRecentlyScheduledReminder`，只读确认系统实际投递记录。执行时须独占已解锁的目标真机，不能和其它 App 的测试同时争用前台。
 
 ## 5. Release 校验
 

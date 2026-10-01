@@ -166,8 +166,10 @@ final class CreditCardManagerUITests: XCTestCase {
         XCTAssertTrue(rentCards.element(boundBy: 0).waitForExistence(timeout: 5))
         XCTAssertGreaterThanOrEqual(rentCards.count, 2, "首页应同时显示逾期和本月账期")
 
-        // 进入计划详情看到多个账期
+        // 先进入本期详情，再从管理计划查看全部账期。
         rentCards.element(boundBy: 0).tap()
+        XCTAssertTrue(app.buttons["bill.occurrence.managePlan"].waitForExistence(timeout: 5))
+        app.buttons["bill.occurrence.managePlan"].tap()
         let instances = app.buttons.matching(identifier: "plan.detail.instance")
         XCTAssertTrue(instances.element(boundBy: 0).waitForExistence(timeout: 5))
         XCTAssertGreaterThanOrEqual(instances.count, 5, "计划详情应保留下月账期")
@@ -201,7 +203,7 @@ final class CreditCardManagerUITests: XCTestCase {
     }
 
     @MainActor
-    func testSettingsHidesDeveloperTestNotification() {
+    func testSettingsOffersUserTestNotification() {
         let app = XCUIApplication()
         app.launchArguments = ["-ui-testing", "-ui-notifications-authorized"]
         app.launch()
@@ -209,7 +211,7 @@ final class CreditCardManagerUITests: XCTestCase {
 
         app.tabBars.buttons["我的"].tap()
         XCTAssertTrue(app.staticTexts["settings.notification.status"].waitForExistence(timeout: 5))
-        XCTAssertFalse(app.buttons["settings.notification.test"].exists)
+        XCTAssertTrue(app.buttons["settings.notification.test"].exists)
     }
 
     @MainActor
@@ -632,6 +634,7 @@ final class CreditCardManagerUITests: XCTestCase {
         app.tabBars.buttons["账单"].tap()
         XCTAssertTrue(app.descendants(matching: .any)["bills.history"].waitForExistence(timeout: 5))
         let search = app.searchFields.firstMatch
+        if !search.exists { app.collectionViews["bills.history"].swipeDown() }
         XCTAssertTrue(search.waitForExistence(timeout: 5))
         type("房租", into: search)
         XCTAssertTrue(app.staticTexts["房租"].firstMatch.waitForExistence(timeout: 5))
@@ -647,6 +650,7 @@ final class CreditCardManagerUITests: XCTestCase {
 
         app.tabBars.buttons["账单"].tap()
         let search = app.searchFields.firstMatch
+        if !search.exists { app.collectionViews["bills.history"].swipeDown() }
         XCTAssertTrue(search.waitForExistence(timeout: 5))
         type("房租", into: search)
 

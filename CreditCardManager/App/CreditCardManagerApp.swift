@@ -183,11 +183,21 @@ struct CreditCardManagerApp: App {
         }
 #if DEBUG
         if isUITesting {
-            let status: UNAuthorizationStatus = arguments.contains(
-                "-ui-notifications-authorized"
-            ) ? .authorized : .denied
+            let status: UNAuthorizationStatus
+            if arguments.contains("-ui-notifications-not-determined") {
+                status = .notDetermined
+            } else if arguments.contains("-ui-notifications-provisional") {
+                status = .provisional
+            } else if arguments.contains("-ui-notifications-authorized") {
+                status = .authorized
+            } else {
+                status = .denied
+            }
             notificationScheduler = NotificationScheduler(
-                center: UITestNotificationCenterClient(status: status),
+                center: UITestNotificationCenterClient(
+                    status: status,
+                    failsToAdd: arguments.contains("-ui-notifications-add-fails")
+                ),
                 preferencesProvider: preferencesProvider
             )
         } else {

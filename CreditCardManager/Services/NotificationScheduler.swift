@@ -160,7 +160,14 @@ final class SystemNotificationCenterClient: NotificationCenterClient {
 @MainActor
 final class NotificationPresentationDelegate: NSObject, UNUserNotificationCenterDelegate,
     @unchecked Sendable {
-    nonisolated static let presentationOptions: UNNotificationPresentationOptions = [.banner, .sound]
+    nonisolated static func presentationOptions(
+        for identifier: String
+    ) -> UNNotificationPresentationOptions {
+        if identifier == NotificationScheduler.testIdentifier {
+            return [.list, .banner, .sound]
+        }
+        return [.banner, .sound]
+    }
     var responseHandler: ((UNNotificationResponse) async -> Void)?
 
     nonisolated func userNotificationCenter(
@@ -168,7 +175,7 @@ final class NotificationPresentationDelegate: NSObject, UNUserNotificationCenter
         willPresent notification: UNNotification,
         withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
     ) {
-        completionHandler(Self.presentationOptions)
+        completionHandler(Self.presentationOptions(for: notification.request.identifier))
     }
 
     nonisolated func userNotificationCenter(
@@ -188,7 +195,7 @@ final class NotificationPresentationDelegate: NSObject, UNUserNotificationCenter
 @MainActor
 final class NotificationScheduler {
     static let identifierPrefix = "ccm.bill."
-    static let testIdentifier = "ccm.test"
+    nonisolated static let testIdentifier = "ccm.test"
     static let snoozeIdentifierPrefix = "ccm.snooze."
     static let notificationCategoryIdentifier = "ccm.bill.actions"
     static let openBillActionIdentifier = "ccm.openBill"
@@ -984,16 +991,22 @@ final class NotificationScheduler {
 @MainActor
 final class UITestNotificationCenterClient: NotificationCenterClient {
     private let status: UNAuthorizationStatus
+    private let failsToAdd: Bool
 
-    init(status: UNAuthorizationStatus) {
+    init(status: UNAuthorizationStatus, failsToAdd: Bool = false) {
         self.status = status
+        self.failsToAdd = failsToAdd
     }
 
     func authorizationStatus() async -> UNAuthorizationStatus { status }
     func requestAuthorization(options: UNAuthorizationOptions) async throws -> Bool {
-        status == .authorized
+        status == .authorized || status == .provisional || status == .ephemeral
     }
-    func add(_ request: UNNotificationRequest) async throws {}
+    func add(_ request: UNNotificationRequest) async throws {
+        if failsToAdd {
+            throw NSError(domain: "UITestNotificationCenterClient", code: 1)
+        }
+    }
     func pendingRequests() async -> [UNNotificationRequest] { [] }
     func removePending(ids: [String]) {}
     func removeDelivered(ids: [String]) {}

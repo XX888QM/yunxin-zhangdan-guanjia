@@ -5,14 +5,21 @@ import Foundation
 final class AppSession: ObservableObject {
     static let hasCompletedOnboardingKey = "hasCompletedOnboarding"
     static let faceIDEnabledKey = "faceIDEnabled"
+    static let lastSuccessfulBackupAtKey = "lastSuccessfulBackupAt"
 
     @Published private(set) var hasCompletedOnboarding: Bool
     /// 历史键名 faceIDEnabled；语义为「应用锁」（设备身份验证，含 Face ID + 设备密码）。
     @Published private(set) var faceIDEnabled: Bool
+    @Published private(set) var lastSuccessfulBackupAt: Date?
 
     let appLock: AppLockService
 
     private let defaults: UserDefaults
+
+    func recordSuccessfulBackup(at date: Date) {
+        lastSuccessfulBackupAt = date
+        defaults.set(date, forKey: Self.lastSuccessfulBackupAtKey)
+    }
 
     init(
         defaults: UserDefaults = .standard,
@@ -22,6 +29,7 @@ final class AppSession: ObservableObject {
         self.appLock = appLock
         hasCompletedOnboarding = defaults.bool(forKey: Self.hasCompletedOnboardingKey)
         faceIDEnabled = defaults.bool(forKey: Self.faceIDEnabledKey)
+        lastSuccessfulBackupAt = defaults.object(forKey: Self.lastSuccessfulBackupAtKey) as? Date
         if faceIDEnabled { appLock.lock() }
     }
 

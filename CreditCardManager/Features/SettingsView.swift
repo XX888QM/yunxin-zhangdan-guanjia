@@ -16,6 +16,7 @@ struct SettingsView: View {
     let notificationScheduler: NotificationScheduler
 
     @State private var notificationStatus: UNAuthorizationStatus = .notDetermined
+    @State private var isSchedulingTestReminder = false
     @State private var message: String?
     @State private var showsDeleteConfirmation = false
     @State private var isUpdatingFaceID = false
@@ -82,6 +83,7 @@ struct SettingsView: View {
             ) { result in
                 switch result {
                 case .success:
+                    session.recordSuccessfulBackup(at: Date())
                     message = "备份已导出。"
                 case .failure(let error):
                     message = fileOperationFailureMessage(
@@ -129,10 +131,21 @@ struct SettingsView: View {
                 Label("导入备份", systemImage: "square.and.arrow.down")
             }
             .accessibilityIdentifier("settings.import")
+
+            LabeledContent("本机上次成功导出") {
+                Text(session.lastSuccessfulBackupAt.map {
+                    $0.formatted(date: .abbreviated, time: .shortened)
+                } ?? "从未备份")
+                    .accessibilityIdentifier("settings.backup.lastSuccess")
+            }
         } header: {
             Text("数据备份")
         } footer: {
-            Text("导出为 JSON 文件，可存到「文件」或发给自己；换手机后导入即可恢复。数据仅在本机，不上传。")
+            VStack(alignment: .leading, spacing: 4) {
+                Text("导出为 JSON 文件，可存到「文件」或发给自己；换手机后导入即可恢复。数据仅在本机，不上传。")
+                Text("本机上次成功时间只记录系统导出操作成功，不代表备份文件仍存在或可恢复。")
+                    .accessibilityIdentifier("settings.backup.history.note")
+            }
         }
     }
 
@@ -153,6 +166,14 @@ struct SettingsView: View {
                 }
                 .accessibilityIdentifier("settings.notification.openSystemSettings")
             }
+
+            Button {
+                scheduleTestReminder()
+            } label: {
+                Label("发送测试提醒", systemImage: "bell.badge")
+            }
+            .disabled(isSchedulingTestReminder)
+            .accessibilityIdentifier("settings.notification.test")
 
             NavigationLink {
                 ReminderSettingsView(notificationScheduler: notificationScheduler)
@@ -232,6 +253,35 @@ struct SettingsView: View {
 
     private func refreshNotificationStatus() {
         Task { notificationStatus = await notificationScheduler.authorizationStatus() }
+    }
+
+    private func scheduleTestReminder() {
+        guard !isSchedulingTestReminder else { return }
+        isSchedulingTestReminder = true
+        message = nil
+        Task {
+            defer { isSchedulingTestReminder = false }
+            do {
+                let isAuthorized = try await notificationScheduler.requestPermission()
+                notificationStatus = await notificationScheduler.authorizationStatus()
+                guard isAuthorized else {
+                    message = notificationStatus == .denied
+                        ? "通知权限未开启，未安排测试提醒。请前往系统设置开启通知后重试。"
+                        : "未获得通知权限，未安排测试提醒。"
+                    return
+                }
+
+                try await notificationScheduler.scheduleTestNotification()
+                let isTemporaryAuthorization = notificationStatus == .provisional
+                    || notificationStatus == .ephemeral
+                message = isTemporaryAuthorization
+                    ? "测试提醒已安排，5 秒后检查通知中心。临时授权可能静默送达，请查看通知中心或系统设置。"
+                    : "测试提醒已安排，5 秒后检查通知中心。若未看到，请检查系统通知设置。"
+            } catch {
+                notificationStatus = await notificationScheduler.authorizationStatus()
+                message = "测试提醒未能安排，请检查通知权限后重试。"
+            }
+        }
     }
 
     private func exportBackup() {

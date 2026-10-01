@@ -407,6 +407,8 @@ final class PersistenceTests: XCTestCase {
             "回滚后账期集合与编辑前一致：未来账期没被删、也没有新增残留"
         )
 
+        // 回滚后的内存对象也必须干净，后续正常保存不能把失败编辑写回磁盘。
+        try context.save()
         let reopened = try ModelContainer(
             for: Schema(versionedSchema: AppSchemaV3.self),
             configurations: [ModelConfiguration(url: storeURL)]

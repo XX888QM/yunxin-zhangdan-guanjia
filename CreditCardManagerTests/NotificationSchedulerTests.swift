@@ -6,6 +6,27 @@ import XCTest
 
 @MainActor
 final class NotificationSchedulerTests: XCTestCase {
+    /// 配合正常 App 的真机 UI 操作，只读验证本次测试提醒已被系统实际投递。
+    /// 普通回归默认跳过，不操作权限，也不清理任何通知。
+    func testRealDeviceReceivesRecentlyScheduledReminder() async throws {
+        let environment = ProcessInfo.processInfo.environment
+        guard environment["CCM_REAL_DEVICE_QA"] == "1",
+              let rawSince = environment["CCM_NOTIFICATION_AFTER"],
+              let since = TimeInterval(rawSince), since.isFinite, since > 0 else {
+            throw XCTSkip("仅在真机 UI 已发送提醒后，显式指定本次验收起始时间运行。")
+        }
+        #if targetEnvironment(simulator)
+        throw XCTSkip("系统真实送达只在物理设备验证。")
+        #else
+        let delivered = await UNUserNotificationCenter.current().deliveredNotifications()
+        let reminder = try XCTUnwrap(delivered.first {
+            $0.request.identifier == "ccm.test" && $0.date.timeIntervalSince1970 >= since
+        }, "未找到本次验收开始后投递的测试提醒。")
+        XCTAssertEqual(reminder.request.content.title, "还款提醒测试")
+        XCTAssertTrue(reminder.request.content.body.hasPrefix("云鑫账单管家测试提醒"))
+        #endif
+    }
+
     private var calendar: Calendar {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = TimeZone(secondsFromGMT: 0)!
@@ -1469,8 +1490,19 @@ final class NotificationSchedulerTests: XCTestCase {
 
     func testForegroundPresentationUsesBannerAndSound() {
         XCTAssertEqual(
-            NotificationPresentationDelegate.presentationOptions,
+            NotificationPresentationDelegate.presentationOptions(
+                for: "ccm.bill.AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE.day.0"
+            ),
             [.banner, .sound]
+        )
+    }
+
+    func testForegroundTestNotificationAlsoAppearsInNotificationList() {
+        XCTAssertEqual(
+            NotificationPresentationDelegate.presentationOptions(
+                for: NotificationScheduler.testIdentifier
+            ),
+            [.list, .banner, .sound]
         )
     }
 
