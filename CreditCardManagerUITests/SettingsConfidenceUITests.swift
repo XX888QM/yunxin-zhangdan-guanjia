@@ -67,11 +67,20 @@ final class SettingsConfidenceUITests: XCTestCase {
     func testSettingsExplainsBackupTimeIsLocalSuccessHistoryOnly() {
         let app = launchSettings(arguments: ["-ui-notifications-authorized"])
 
+        // 小屏/CI 模拟器上备份区在首屏之外，List 未滚到前不会生成该元素。
         let history = app.staticTexts["settings.backup.lastSuccess"]
-        XCTAssertTrue(history.waitForExistence(timeout: 5))
+        scrollUntilExists(history, in: app)
         XCTAssertTrue(history.label.contains("从未备份"))
-        app.swipeUp()
-        XCTAssertTrue(app.staticTexts["settings.backup.history.note"].waitForExistence(timeout: 5))
+        let note = app.staticTexts["settings.backup.history.note"]
+        scrollUntilExists(note, in: app)
+    }
+
+    @MainActor
+    private func scrollUntilExists(_ element: XCUIElement, in app: XCUIApplication) {
+        for _ in 0..<6 where !element.waitForExistence(timeout: 1) {
+            app.swipeUp()
+        }
+        XCTAssertTrue(element.exists)
     }
 
     @MainActor
