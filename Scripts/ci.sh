@@ -155,25 +155,34 @@ if best:
     -derivedDataPath "$DERIVED_DATA" | tail -2
   ok "Debug 构建成功"
 
+  # 测试实时输出每个用例结果，单个用例超时即失败，结果包留给 CI 上传；
+  # 否则卡住的用例只会表现为整个 job 超时取消，看不到是哪一项。
+  RESULTS_DIR="$DERIVED_DATA/results"
+  mkdir -p "$RESULTS_DIR"
+  run_tests() {
+    local name="$1"; shift
+    xcodebuild test -project "$PROJECT" -scheme "$SCHEME" \
+      -destination "$DEST_SIM" -derivedDataPath "$DERIVED_DATA" \
+      -resultBundlePath "$RESULTS_DIR/$name.xcresult" \
+      -test-timeouts-enabled YES -default-test-execution-time-allowance 300 \
+      "$@" | awk '/Test Case .* (passed|failed|skipped)|error:|Failing tests|TEST (SUCCEEDED|FAILED)|Executed [0-9]+ test/ { print; fflush() }'
+  }
+
   step "4/9 全部单元测试"
-  xcodebuild test -project "$PROJECT" -scheme "$SCHEME" \
-    -destination "$DEST_SIM" -derivedDataPath "$DERIVED_DATA" \
-    -only-testing:CreditCardManagerTests | tail -3
+  run_tests unit -only-testing:CreditCardManagerTests
   ok "单元测试通过"
 
   if [[ "$MODE" == "smoke" ]]; then
     step "5/9 UI Smoke 测试"
     UI_ARGS=()
     for t in $SMOKE_UI_TESTS; do UI_ARGS+=("-only-testing:$t"); done
-    xcodebuild test -project "$PROJECT" -scheme "$SCHEME" \
-      -destination "$DEST_SIM" -derivedDataPath "$DERIVED_DATA" "${UI_ARGS[@]}" | tail -3
+    run_tests ui-smoke "${UI_ARGS[@]}"
     ok "UI Smoke 测试通过"
   else
     step "5/9 全部 UI 测试"
-    xcodebuild test -project "$PROJECT" -scheme "$SCHEME" \
-      -destination "$DEST_SIM" -derivedDataPath "$DERIVED_DATA" \
+    run_tests ui \
       -retry-tests-on-failure -test-iterations 3 -test-repetition-relaunch-enabled YES \
-      -only-testing:CreditCardManagerUITests | tail -3
+      -only-testing:CreditCardManagerUITests
     ok "全部 UI 测试通过"
   fi
 

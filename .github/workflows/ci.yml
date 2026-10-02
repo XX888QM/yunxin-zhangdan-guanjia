@@ -19,7 +19,7 @@ jobs:
   full-tests:
     name: 完整构建与测试（GitHub 托管 macOS 26）
     runs-on: macos-26
-    timeout-minutes: 60
+    timeout-minutes: 90
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
     steps:
@@ -45,3 +45,12 @@ jobs:
         env:
           DIFF_BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
         run: bash Scripts/ci.sh
+
+      - name: 上传测试结果包（失败或超时时定位用）
+        if: ${{ !success() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: test-results
+          path: .ci-derived-data/results/
+          if-no-files-found: ignore
+          retention-days: 7
