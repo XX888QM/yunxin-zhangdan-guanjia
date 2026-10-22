@@ -159,6 +159,7 @@ private struct PlanFieldSnapshot {
     let payeeName: String?
     let scheduleEffectiveDate: Date
     let scheduleBaseIndex: Int
+    let occurrenceLimit: Int?
     let card: CreditCard?
     private let cardFields: CardFields?
     private let billCards: [(Bill, CreditCard?)]
@@ -182,6 +183,7 @@ private struct PlanFieldSnapshot {
         payeeName = plan.payeeName
         scheduleEffectiveDate = plan.scheduleEffectiveDate
         scheduleBaseIndex = plan.scheduleBaseIndex
+        occurrenceLimit = plan.occurrenceLimit
         card = plan.card
         cardFields = plan.card.map(CardFields.init)
         billCards = plan.bills.map { ($0, $0.card) }
@@ -208,6 +210,7 @@ private struct PlanFieldSnapshot {
         plan.payeeName = payeeName
         plan.scheduleEffectiveDate = scheduleEffectiveDate
         plan.scheduleBaseIndex = scheduleBaseIndex
+        plan.occurrenceLimit = occurrenceLimit
         cardFields?.restore()
         for (bill, card) in billCards {
             bill.card = card
@@ -257,6 +260,7 @@ struct BillPlanCoordinator {
                     rule: plan.recurrenceRule,
                     scheduleEffectiveDate: plan.scheduleEffectiveDate,
                     scheduleBaseIndex: plan.scheduleBaseIndex,
+                    occurrenceLimit: plan.occurrenceLimit,
                     existingOccurrenceIndexes: Set(planBills.map(\.occurrenceIndex)),
                     today: today,
                     calendar: calendar
@@ -406,7 +410,18 @@ struct BillPlanCoordinator {
         plan.scheduleBaseIndex = (preserved.map(\.occurrenceIndex).filter { $0 >= 0 }.max() ?? -1) + 1
         // 一次性计划没有「过去 vs 未来」规则网格，只有唯一账期：从 startDate 生效，
         // 这样把日期改到今天/过去也能重新生成那一个账期（否则会删旧的又不生成新的）。
-        plan.scheduleEffectiveDate = plan.recurrenceUnit == .none ? plan.startDate : tomorrow
+        // 保留下来的未来账期（提前还款、编辑、跳过）已占住它那一期：新规则从其后一天起算，
+        // 否则会在同一天再生成一条未还账期，有总期数时还会提前一期结束。
+        let latestPreservedFuture = preserved
+            .map { calendar.startOfDay(for: $0.scheduledDueDate) }
+            .filter { $0 > today }
+            .max()
+        let afterPreserved = latestPreservedFuture.flatMap {
+            calendar.date(byAdding: .day, value: 1, to: $0)
+        }
+        plan.scheduleEffectiveDate = plan.recurrenceUnit == .none
+            ? plan.startDate
+            : max(tomorrow, afterPreserved ?? tomorrow)
         _ = try ensureOccurrences(for: plan, existing: preserved, today: today)
     }
 
@@ -430,6 +445,7 @@ struct BillPlanCoordinator {
             rule: plan.recurrenceRule,
             scheduleEffectiveDate: plan.scheduleEffectiveDate,
             scheduleBaseIndex: plan.scheduleBaseIndex,
+            occurrenceLimit: plan.occurrenceLimit,
             existingOccurrenceIndexes: existingIndexes,
             today: today,
             calendar: calendar
@@ -466,6 +482,7 @@ struct BillPlanCoordinator {
         rule: RecurrenceRule,
         scheduleEffectiveDate: Date,
         scheduleBaseIndex: Int,
+        occurrenceLimit: Int? = nil,
         existingOccurrenceIndexes: Set<Int>,
         today: Date,
         calendar: Calendar
@@ -490,9 +507,16 @@ struct BillPlanCoordinator {
             ) else { return nil }
             lastSourceIndex = max(firstSourceIndex, nextFutureIndex)
         }
+        // 总期数按计划内 occurrenceIndex 计：本段从 scheduleBaseIndex 起，最多还能生成 limit - base 期。
+        var cappedLastSourceIndex = lastSourceIndex
+        if let occurrenceLimit {
+            let remaining = occurrenceLimit - scheduleBaseIndex
+            guard remaining > 0 else { return nil }
+            cappedLastSourceIndex = min(lastSourceIndex, firstSourceIndex + remaining - 1)
+        }
 
-        let sourceIndexes = firstSourceIndex...lastSourceIndex
-        let span = lastSourceIndex - firstSourceIndex
+        let sourceIndexes = firstSourceIndex...cappedLastSourceIndex
+        let span = cappedLastSourceIndex - firstSourceIndex
         let (lastOccurrenceIndex, overflow) = scheduleBaseIndex.addingReportingOverflow(span)
         guard !overflow else {
             throw ScheduleIntegrityError.generationLimitExceeded(planID: planID)
@@ -539,6 +563,7 @@ enum NotificationLifecycle {
         scheduler: NotificationScheduler
     ) async -> String? {
         guard scenePhase == .active else { return nil }
+        await scheduler.refreshBadgeAuthorizationIfNeeded()
         var userMessage: String?
         do {
             try BillPlanCoordinator(modelContext: modelContext).reconcile()

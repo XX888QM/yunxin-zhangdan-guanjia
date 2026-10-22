@@ -22,6 +22,13 @@ protocol NotificationCenterClient: Sendable {
     func removeDelivered(ids: [String])
     func removeAllPending()
     func removeAllDelivered()
+    func setBadgeCount(_ count: Int) async
+    func badgeSetting() async -> UNNotificationSetting
+}
+
+extension NotificationCenterClient {
+    func setBadgeCount(_ count: Int) async {}
+    func badgeSetting() async -> UNNotificationSetting { .notSupported }
 }
 
 struct BillReminderSnapshot: Sendable {
@@ -114,6 +121,7 @@ struct NotificationRequestSignature: Hashable, Sendable {
     let categoryIdentifier: String
     let billID: String
     let route: String
+    let badge: Int?
 }
 
 @MainActor
@@ -154,6 +162,14 @@ final class SystemNotificationCenterClient: NotificationCenterClient {
 
     func removeAllDelivered() {
         center.removeAllDeliveredNotifications()
+    }
+
+    func setBadgeCount(_ count: Int) async {
+        try? await center.setBadgeCount(count)
+    }
+
+    func badgeSetting() async -> UNNotificationSetting {
+        await center.notificationSettings().badgeSetting
     }
 }
 
@@ -255,8 +271,9 @@ final class NotificationScheduler {
     func requestPermission() async throws -> Bool {
         switch await center.authorizationStatus() {
         case .notDetermined:
-            return try await center.requestAuthorization(options: [.alert, .sound])
+            return try await center.requestAuthorization(options: [.alert, .sound, .badge])
         case .authorized, .provisional, .ephemeral:
+            await refreshBadgeAuthorizationIfNeeded()
             return true
         case .denied:
             return false
@@ -274,6 +291,22 @@ final class NotificationScheduler {
     }
 
     /// 当前已安排的 `ccm.bill.` 前缀待发通知数量（串行于 reconcile/cancel 之后）。
+    func badgeSetting() async -> UNNotificationSetting {
+        await center.badgeSetting()
+    }
+
+    /// 1.0.6 及以前只申请了提醒和声音。已授权时再次请求不会弹窗，只把角标选项补进授权；
+    /// 用户在系统设置里手动关掉的角标不会被改回。
+    func refreshBadgeAuthorizationIfNeeded() async {
+        switch await center.authorizationStatus() {
+        case .authorized, .provisional, .ephemeral:
+            guard await center.badgeSetting() != .enabled else { return }
+            _ = try? await center.requestAuthorization(options: [.alert, .sound, .badge])
+        default:
+            return
+        }
+    }
+
     func scheduledBillReminderCount() async -> Int {
         await enqueueMutation { [self] in
             await center.pendingRequests()
@@ -577,7 +610,14 @@ final class NotificationScheduler {
 
         let preferences = preferencesProvider()
         let allPlans = snapshots.flatMap { plans(for: $0, preferences: preferences) }
-        let selectedPlans = NotificationPlanAllocator.select(plans: allPlans)
+        let dueDates = snapshots.map(\.dueDate)
+        // ponytail: 角标只在通知送达或打开 App 时更新；60 条配额外的提醒、以及按天/周计划尚未生成的
+        // 后续账期，要等下一次送达/打开 App 才计入。月度计划基本不受影响。
+        let selectedPlans = NotificationPlanAllocator.select(plans: allPlans).map { plan in
+            var plan = plan
+            plan.badge = BadgeCounter.count(at: plan.fireDate, dueDates: dueDates, calendar: calendar)
+            return plan
+        }
         var report = NotificationReconcileReport(targetCount: selectedPlans.count)
 
         let pending = await center.pendingRequests()
@@ -701,6 +741,7 @@ final class NotificationScheduler {
         if !deliveredCleanup.isEmpty {
             center.removeDelivered(ids: Array(deliveredCleanup))
         }
+        await center.setBadgeCount(BadgeCounter.count(at: now(), dueDates: dueDates, calendar: calendar))
 
         // 已还清 / 已跳过：清全部 pending + delivered（含仅存在于通知中心、不在 pending 的）
         // 不碰 ccm.test；不碰仍在 snapshots 中的账单
@@ -738,6 +779,7 @@ final class NotificationScheduler {
             content.title = text.title
             content.body = text.body
             content.sound = request.content.sound
+            content.badge = request.content.badge
             content.categoryIdentifier = Self.notificationCategoryIdentifier
             content.userInfo = request.content.userInfo
             center.removePending(ids: [request.identifier])
@@ -778,6 +820,7 @@ final class NotificationScheduler {
         return enqueueMutation { [center] in
             center.removeAllPending()
             center.removeAllDelivered()
+            await center.setBadgeCount(0)
         }
     }
 
@@ -829,6 +872,7 @@ final class NotificationScheduler {
         content.title = plan.title
         content.body = plan.body
         content.sound = .default
+        content.badge = plan.badge.map { NSNumber(value: $0) }
         content.categoryIdentifier = Self.notificationCategoryIdentifier
         content.userInfo = Self.userInfo(for: plan.billID)
         var components = calendar.dateComponents(
@@ -860,7 +904,8 @@ final class NotificationScheduler {
             timeZoneIdentifier: calendar.timeZone.identifier,
             categoryIdentifier: Self.notificationCategoryIdentifier,
             billID: plan.billID.uuidString,
-            route: Self.routeURL(for: plan.billID).absoluteString
+            route: Self.routeURL(for: plan.billID).absoluteString,
+            badge: plan.badge
         )
     }
 
@@ -881,7 +926,8 @@ final class NotificationScheduler {
             timeZoneIdentifier: tz,
             categoryIdentifier: request.content.categoryIdentifier,
             billID: request.content.userInfo[Self.billIDUserInfoKey] as? String ?? "",
-            route: request.content.userInfo[Self.routeUserInfoKey] as? String ?? ""
+            route: request.content.userInfo[Self.routeUserInfoKey] as? String ?? "",
+            badge: request.content.badge?.intValue
         )
     }
 
@@ -932,6 +978,7 @@ final class NotificationScheduler {
         content.title = text.title
         content.body = text.body
         content.sound = source.sound
+        content.badge = source.badge
         content.categoryIdentifier = Self.notificationCategoryIdentifier
         content.userInfo = Self.userInfo(for: billID)
         let request = UNNotificationRequest(
@@ -1002,6 +1049,7 @@ final class UITestNotificationCenterClient: NotificationCenterClient {
     func requestAuthorization(options: UNAuthorizationOptions) async throws -> Bool {
         status == .authorized || status == .provisional || status == .ephemeral
     }
+    func badgeSetting() async -> UNNotificationSetting { .enabled }
     func add(_ request: UNNotificationRequest) async throws {
         if failsToAdd {
             throw NSError(domain: "UITestNotificationCenterClient", code: 1)

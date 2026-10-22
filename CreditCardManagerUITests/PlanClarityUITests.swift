@@ -115,6 +115,31 @@ final class PlanClarityUITests: XCTestCase {
     }
 
     @MainActor
+    func testInstallmentPlanStopsAtTotalPeriods() {
+        let app = launchApp()
+        app.buttons["bill.add"].tap()
+        app.buttons["bill.category.carLoan"].tap()
+        app.textFields["plan.form.amount"].tap()
+        app.textFields["plan.form.amount"].typeText("3000")
+        let limit = app.textFields["plan.form.occurrenceLimit"]
+        XCTAssertTrue(limit.waitForExistence(timeout: 3))
+        limit.tap()
+        limit.typeText("2")
+        capture("installment-total-periods", in: app)
+        app.buttons["plan.form.save"].tap()
+        XCTAssertTrue(app.textFields["plan.form.title"].waitForNonExistence(timeout: 5))
+
+        app.tabBars.buttons["账单"].tap()
+        waitForNotificationBanner()
+        app.buttons["bills.plans"].tap()
+        let row = app.buttons["plan.list.row"].firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 5))
+        XCTAssertTrue(row.label.contains("已到最后一期"), "共 2 期：本期 + 下一期生成后不再继续")
+        row.tap()
+        XCTAssertTrue(app.staticTexts["plan.detail.occurrenceLimit"].waitForExistence(timeout: 5))
+    }
+
+    @MainActor
     private func launchApp() -> XCUIApplication {
         let app = XCUIApplication()
         app.launchArguments = ["-ui-testing", "-ui-notifications-authorized"]

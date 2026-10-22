@@ -16,6 +16,7 @@ struct SettingsView: View {
     let notificationScheduler: NotificationScheduler
 
     @State private var notificationStatus: UNAuthorizationStatus = .notDetermined
+    @State private var badgeSetting: UNNotificationSetting = .notSupported
     @State private var isSchedulingTestReminder = false
     @State private var message: String?
     @State private var showsDeleteConfirmation = false
@@ -167,6 +168,21 @@ struct SettingsView: View {
                 .accessibilityIdentifier("settings.notification.openSystemSettings")
             }
 
+            if notificationStatus.isAuthorized, badgeSetting != .enabled {
+                Button {
+                    guard let url = URL(string: UIApplication.openNotificationSettingsURLString) else { return }
+                    openURL(url)
+                } label: {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("桌面角标未开启")
+                        Text("开启后，图标上会显示逾期和今天到期的笔数。点此前往系统设置，打开「标记」。")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .accessibilityIdentifier("settings.notification.badgeOff")
+            }
+
             Button {
                 scheduleTestReminder()
             } label: {
@@ -252,7 +268,10 @@ struct SettingsView: View {
     }
 
     private func refreshNotificationStatus() {
-        Task { notificationStatus = await notificationScheduler.authorizationStatus() }
+        Task {
+            notificationStatus = await notificationScheduler.authorizationStatus()
+            badgeSetting = await notificationScheduler.badgeSetting()
+        }
     }
 
     private func scheduleTestReminder() {
@@ -322,6 +341,12 @@ struct SettingsView: View {
         message = nil
         do {
             let added = try BillBackupService.restore(document, modelContext: modelContext)
+            // 刚从备份文件恢复，用户手里已有备份；导入的账单保留原创建时间，不要立刻弹「还没有备份」。
+            if added > 0 {
+                session.snoozeBackupReminder(until: Calendar.current.date(
+                    byAdding: .day, value: BackupReminderPolicy.repeatReminderDays, to: Date()
+                ) ?? Date())
+            }
             Task {
                 do {
                     try BillPlanCoordinator(modelContext: modelContext).reconcile()

@@ -785,6 +785,120 @@ final class OccurrenceTests: XCTestCase {
     }
 
     @MainActor
+    func testOccurrenceLimitStopsGenerationAfterLastPeriod() throws {
+        let (container, plan) = try makePlan(start: date(2026, 1, 10))
+        plan.occurrenceLimit = 3
+        let context = container.mainContext
+        let coordinator = BillPlanCoordinator(
+            modelContext: context,
+            calendar: calendar,
+            now: { self.date(2026, 2, 20) }
+        )
+        try coordinator.reconcile()
+        XCTAssertEqual(try bills(for: plan, in: context).map(\.occurrenceIndex), [0, 1, 2])
+        XCTAssertTrue(plan.hasGeneratedLastOccurrence)
+
+        // 一年后再对账，也不能超过总期数。
+        try BillPlanCoordinator(
+            modelContext: context,
+            calendar: calendar,
+            now: { self.date(2027, 2, 20) }
+        ).reconcile()
+        XCTAssertEqual(try bills(for: plan, in: context).map(\.occurrenceIndex), [0, 1, 2])
+    }
+
+    @MainActor
+    func testEditingLimitDownRemovesCleanFutureBeyondLimitAndKeepsHistory() throws {
+        let today = date(2026, 3, 20)
+        let (container, plan) = try makePlan(start: date(2026, 1, 10))
+        let context = container.mainContext
+        let coordinator = BillPlanCoordinator(
+            modelContext: context,
+            calendar: calendar,
+            now: { today }
+        )
+        try coordinator.reconcile()
+        XCTAssertEqual(try bills(for: plan, in: context).map(\.occurrenceIndex), [0, 1, 2, 3])
+
+        try coordinator.replaceFutureInstances(for: plan, from: today, applyFields: {
+            $0.occurrenceLimit = 3
+        })
+        XCTAssertEqual(try bills(for: plan, in: context).map(\.occurrenceIndex), [0, 1, 2])
+
+        try coordinator.replaceFutureInstances(for: plan, from: today, applyFields: {
+            $0.occurrenceLimit = nil
+        })
+        XCTAssertEqual(try bills(for: plan, in: context).count, 4, "改回不限期后恢复下一期")
+    }
+
+    @MainActor
+    func testPlanEditAfterPrepaidFutureDoesNotDuplicateThatPeriod() throws {
+        let today = date(2026, 3, 20)
+        let (container, plan) = try makePlan(start: date(2026, 1, 10))
+        plan.occurrenceLimit = 6
+        let context = container.mainContext
+        let coordinator = BillPlanCoordinator(
+            modelContext: context,
+            calendar: calendar,
+            now: { today }
+        )
+        try coordinator.reconcile()
+        let prepaid = try XCTUnwrap(try bills(for: plan, in: context).first { $0.occurrenceIndex == 3 })
+        prepaid.paidAmount = prepaid.amount
+        try context.save()
+
+        try coordinator.replaceFutureInstances(for: plan, from: today, applyFields: { $0.title = "车贷" })
+
+        let after = try bills(for: plan, in: context)
+        XCTAssertEqual(after.map(\.occurrenceIndex), [0, 1, 2, 3, 4])
+        XCTAssertEqual(
+            Set(after.map { day($0.scheduledDueDate) }).count, after.count,
+            "提前还清的未来账期不能在同一天被再生成一次"
+        )
+        XCTAssertEqual(day(after[4].scheduledDueDate), "2026-05-10")
+    }
+
+    @MainActor
+    func testOccurrenceLimitEditRollsBackOnSaveFailure() throws {
+        let today = date(2026, 3, 20)
+        let (container, plan) = try makePlan(start: date(2026, 1, 10))
+        plan.occurrenceLimit = 12
+        let context = container.mainContext
+        let coordinator = BillPlanCoordinator(
+            modelContext: context,
+            calendar: calendar,
+            now: { today }
+        )
+        try coordinator.reconcile()
+        XCTAssertThrowsError(try coordinator.replaceFutureInstances(
+            for: plan,
+            from: today,
+            applyFields: { $0.occurrenceLimit = 2 },
+            save: { throw CocoaError(.fileWriteUnknown) }
+        ))
+        XCTAssertEqual(plan.occurrenceLimit, 12)
+    }
+
+    func testPlanDraftValidatesOccurrenceLimit() throws {
+        func draft(_ text: String, unit: RecurrenceUnit = .month) -> BillPlanDraft {
+            BillPlanDraft(
+                title: "车贷", kind: .life, category: .carLoan, amountMode: .fixed,
+                amountText: "3000", startDate: date(2026, 1, 10), recurrenceUnit: unit,
+                intervalText: "1", reminderOffsets: [1], reminderHour: 9, reminderMinute: 0,
+                cardID: nil, note: "", occurrenceLimitText: text
+            )
+        }
+        XCTAssertNil(try draft("").validated().occurrenceLimit)
+        XCTAssertEqual(try draft(" 36 ").validated().occurrenceLimit, 36)
+        XCTAssertNil(try draft("12", unit: .none).validated().occurrenceLimit, "仅一次不使用总期数")
+        for invalid in ["0", "601", "-1", "1.5", "abc"] {
+            XCTAssertThrowsError(try draft(invalid).validated()) {
+                XCTAssertEqual($0 as? ValidationError, .invalidOccurrenceLimit)
+            }
+        }
+    }
+
+    @MainActor
     private func makePlan(
         start: Date,
         recurrence: RecurrenceUnit = .month,

@@ -58,6 +58,8 @@ struct PlanBackupRecord: Codable {
     var scheduleBaseIndex: Int?
     /// 可选；旧备份无此字段。仅信用卡出账催填使用。
     var statementDay: Int?
+    /// v4 起：计划总期数；nil 表示不限期。v1–v3 备份必须为空。
+    var occurrenceLimit: Int? = nil
     var bills: [BillBackupRecord]
 }
 
@@ -113,7 +115,7 @@ enum BackupError: LocalizedError {
 
 @MainActor
 enum BillBackupService {
-    static let currentVersion = 3
+    static let currentVersion = 4
     static let maximumImportBytes = 10 * 1024 * 1024
     static let maximumPlanCount = 2_000
     static let maximumBillCount = 50_000
@@ -167,6 +169,7 @@ enum BillBackupService {
                           PlanStatementCard.validDays.contains(day) else { return nil }
                     return day
                 }(),
+                occurrenceLimit: plan.occurrenceLimit,
                 bills: bills.filter { $0.plan?.id == plan.id }.map(record(for:))
             )
         }
@@ -432,7 +435,8 @@ enum BillBackupService {
             bankCardNumber: record.bankCardNumber,
             payeeName: record.payeeName,
             scheduleEffectiveDate: record.scheduleEffectiveDate,
-            scheduleBaseIndex: record.scheduleBaseIndex ?? 0
+            scheduleBaseIndex: record.scheduleBaseIndex ?? 0,
+            occurrenceLimit: record.occurrenceLimit
         )
     }
 
@@ -614,6 +618,7 @@ enum BillBackupService {
                     rule: rule,
                     scheduleEffectiveDate: scheduleEffectiveDate,
                     scheduleBaseIndex: scheduleBaseIndex,
+                    occurrenceLimit: record.occurrenceLimit,
                     existingOccurrenceIndexes: existingIndexes,
                     today: today,
                     calendar: calendar
@@ -655,6 +660,12 @@ enum BillBackupService {
               (0...59).contains(record.reminderMinute),
               validReminderOffsets(record.reminderOffsetsRaw) else {
             throw BackupError.invalidContent
+        }
+        if let limit = record.occurrenceLimit {
+            guard version >= 4, recurrenceUnit != .none,
+                  PlanOccurrenceLimit.allowedRange.contains(limit) else {
+                throw BackupError.invalidContent
+            }
         }
 
         if amountMode == .fixed {

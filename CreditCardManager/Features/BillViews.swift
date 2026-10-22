@@ -628,6 +628,8 @@ struct BillPlanFormView: View {
     /// 信用卡账单日；0 表示未设置，不催填。
     @State private var statementDay: Int
     @State private var showsMoreInfo: Bool
+    /// 总期数；空 = 不限期。
+    @State private var occurrenceLimitText: String
 
     init(
         kind: BillKind = .creditCard,
@@ -653,6 +655,7 @@ struct BillPlanFormView: View {
         _startDate = State(initialValue: copying ? Date() : (source?.startDate ?? Date()))
         _recurrenceUnit = State(initialValue: source?.recurrenceUnit ?? config.recurrence)
         _recurrenceInterval = State(initialValue: source.map { max(1, $0.recurrenceInterval) } ?? 1)
+        _occurrenceLimitText = State(initialValue: source?.occurrenceLimit.map(String.init) ?? "")
         _reminderOffset = State(initialValue: source?.reminderOffsets.first ?? ReminderDefaults.offset)
         let calendar = Calendar.current
         _reminderTime = State(initialValue: calendar.date(
@@ -757,6 +760,14 @@ struct BillPlanFormView: View {
                     .environment(\.locale, Locale(identifier: "zh-Hans-CN"))
             }
             recurrenceRow
+            if recurrenceUnit != .none {
+                fieldRow("总期数（选填）") {
+                    TextField("不限期", text: $occurrenceLimitText)
+                        .keyboardType(.numberPad)
+                        .multilineTextAlignment(.trailing)
+                        .accessibilityIdentifier("plan.form.occurrenceLimit")
+                }
+            }
             if kind == .creditCard {
                 statementDayRow
             }
@@ -941,7 +952,8 @@ struct BillPlanFormView: View {
                 reminderHour: components.hour ?? 9,
                 reminderMinute: components.minute ?? 0,
                 cardID: selectedCardID,
-                note: note
+                note: note,
+                occurrenceLimitText: occurrenceLimitText
             ).validated()
 
             let resolvedCategory = values.category
@@ -970,6 +982,7 @@ struct BillPlanFormView: View {
                 plan.note = values.note
                 plan.bankCardNumber = cleanCard
                 plan.payeeName = cleanPayee
+                plan.occurrenceLimit = values.occurrenceLimit
                 PlanStatementCard.apply(
                     to: plan,
                     statementDay: kind == .creditCard && statementDay > 0 ? statementDay : nil,
@@ -993,7 +1006,8 @@ struct BillPlanFormView: View {
                     note: values.note,
                     bankCardNumber: cleanCard,
                     payeeName: cleanPayee,
-                    card: nil
+                    card: nil,
+                    occurrenceLimit: values.occurrenceLimit
                 )
                 modelContext.insert(created)
                 PlanStatementCard.apply(
@@ -1200,6 +1214,7 @@ private extension ValidationError {
         case .invalidReminderTime: "提醒时间无效"
         case .invalidAmount: "请输入有效金额"
         case .negativeAmount: "金额不能小于 0"
+        case .invalidOccurrenceLimit: "总期数请填 1 到 600，不限期请留空"
         default: "请检查输入内容"
         }
     }
@@ -1602,6 +1617,10 @@ struct BillPlanDetailView: View {
                         Text("还款日: \(shortDate(due))")
                     }
                     Text("还款周期: \(recurrenceText)")
+                    if plan.recurrenceUnit != .none, let limit = plan.occurrenceLimit {
+                        Text("共 \(limit) 期")
+                            .accessibilityIdentifier("plan.detail.occurrenceLimit")
+                    }
                 }
                 .font(.footnote)
                 .foregroundStyle(.white.opacity(0.8))
@@ -1845,7 +1864,8 @@ struct BillPlanListView: View {
                         } label: {
                             VStack(alignment: .leading, spacing: 4) {
                                 Text(plan.title).font(.headline)
-                                Text(plan.isActive ? "进行中" : "已停止")
+                                Text(!plan.isActive ? "已停止"
+                                     : plan.hasGeneratedLastOccurrence ? "已到最后一期" : "进行中")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }

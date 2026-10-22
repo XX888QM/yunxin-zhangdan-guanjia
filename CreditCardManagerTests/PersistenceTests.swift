@@ -229,7 +229,8 @@ final class PersistenceTests: XCTestCase {
             recurrenceUnit: .month,
             recurrenceInterval: 1,
             scheduleEffectiveDate: effective,
-            scheduleBaseIndex: 4
+            scheduleBaseIndex: 4,
+            occurrenceLimit: 24
         )
         let bill = Bill(
             billingMonth: scheduled,
@@ -264,7 +265,19 @@ final class PersistenceTests: XCTestCase {
         )
         XCTAssertEqual(restoredPlan.scheduleEffectiveDate, effective)
         XCTAssertEqual(restoredPlan.scheduleBaseIndex, 4)
+        XCTAssertEqual(restoredPlan.occurrenceLimit, 24)
         XCTAssertEqual(restoredBill.occurrenceIndex, 4)
+
+        // 旧版本备份不可能带总期数；带了说明文件被篡改或来源不明。
+        var legacy = document
+        legacy.version = 3
+        let limitedTarget = try ModelContainer(
+            for: CreditCard.self, Bill.self, BillPlan.self, PaymentRecord.self,
+            configurations: ModelConfiguration(isStoredInMemoryOnly: true)
+        )
+        XCTAssertThrowsError(try BillBackupService.restore(legacy, modelContext: limitedTarget.mainContext))
+        legacy.plans[0].occurrenceLimit = nil
+        XCTAssertEqual(try BillBackupService.restore(legacy, modelContext: limitedTarget.mainContext), 2)
         XCTAssertEqual(
             restoredBill.occurrenceKey,
             Bill.occurrenceKey(planID: restoredPlan.id, index: 4)
@@ -350,7 +363,7 @@ final class PersistenceTests: XCTestCase {
 
         do {
             let container = try ModelContainer(
-            for: Schema(versionedSchema: AppSchemaV3.self),
+            for: Schema(versionedSchema: AppSchemaV4.self),
                 configurations: [ModelConfiguration(url: storeURL)]
             )
             let context = container.mainContext
@@ -372,7 +385,7 @@ final class PersistenceTests: XCTestCase {
         }
 
         let container = try ModelContainer(
-            for: Schema(versionedSchema: AppSchemaV3.self),
+            for: Schema(versionedSchema: AppSchemaV4.self),
             configurations: [ModelConfiguration(url: storeURL)]
         )
         let context = container.mainContext
@@ -417,7 +430,7 @@ final class PersistenceTests: XCTestCase {
         // 回滚后的内存对象也必须干净，后续正常保存不能把失败编辑写回磁盘。
         try context.save()
         let reopened = try ModelContainer(
-            for: Schema(versionedSchema: AppSchemaV3.self),
+            for: Schema(versionedSchema: AppSchemaV4.self),
             configurations: [ModelConfiguration(url: storeURL)]
         )
         let rc = reopened.mainContext
@@ -492,7 +505,7 @@ final class PersistenceTests: XCTestCase {
         )
 
         let container = try ModelContainer(
-            for: Schema(versionedSchema: AppSchemaV3.self),
+            for: Schema(versionedSchema: AppSchemaV4.self),
             configurations: [ModelConfiguration(url: storeURL)]
         )
         let context = container.mainContext
@@ -523,7 +536,7 @@ final class PersistenceTests: XCTestCase {
         XCTAssertEqual(Set(afterReconcile.map(\.occurrenceKey)).count, afterReconcile.count, "occurrenceKey 全局唯一")
 
         let reopened = try ModelContainer(
-                for: Schema(versionedSchema: AppSchemaV3.self),
+                for: Schema(versionedSchema: AppSchemaV4.self),
             configurations: [ModelConfiguration(url: storeURL)]
         )
         let reopenedBills = try reopened.mainContext.fetch(FetchDescriptor<Bill>())

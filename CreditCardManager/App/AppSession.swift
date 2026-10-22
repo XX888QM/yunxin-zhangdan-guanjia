@@ -6,11 +6,13 @@ final class AppSession: ObservableObject {
     static let hasCompletedOnboardingKey = "hasCompletedOnboarding"
     static let faceIDEnabledKey = "faceIDEnabled"
     static let lastSuccessfulBackupAtKey = "lastSuccessfulBackupAt"
+    static let backupReminderSnoozedUntilKey = "backupReminderSnoozedUntil"
 
     @Published private(set) var hasCompletedOnboarding: Bool
     /// 历史键名 faceIDEnabled；语义为「应用锁」（设备身份验证，含 Face ID + 设备密码）。
     @Published private(set) var faceIDEnabled: Bool
     @Published private(set) var lastSuccessfulBackupAt: Date?
+    @Published private(set) var backupReminderSnoozedUntil: Date?
 
     let appLock: AppLockService
 
@@ -19,6 +21,11 @@ final class AppSession: ObservableObject {
     func recordSuccessfulBackup(at date: Date) {
         lastSuccessfulBackupAt = date
         defaults.set(date, forKey: Self.lastSuccessfulBackupAtKey)
+    }
+
+    func snoozeBackupReminder(until date: Date) {
+        backupReminderSnoozedUntil = date
+        defaults.set(date, forKey: Self.backupReminderSnoozedUntilKey)
     }
 
     init(
@@ -30,6 +37,7 @@ final class AppSession: ObservableObject {
         hasCompletedOnboarding = defaults.bool(forKey: Self.hasCompletedOnboardingKey)
         faceIDEnabled = defaults.bool(forKey: Self.faceIDEnabledKey)
         lastSuccessfulBackupAt = defaults.object(forKey: Self.lastSuccessfulBackupAtKey) as? Date
+        backupReminderSnoozedUntil = defaults.object(forKey: Self.backupReminderSnoozedUntilKey) as? Date
         if faceIDEnabled { appLock.lock() }
     }
 

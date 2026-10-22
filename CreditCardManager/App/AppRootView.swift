@@ -303,7 +303,7 @@ struct RootTabView: View {
     var body: some View {
         @Bindable var navigation = navigation
         TabView(selection: $navigation.selectedTab) {
-            HomeView(notificationScheduler: notificationScheduler)
+            HomeView(session: session, notificationScheduler: notificationScheduler)
                 .tabItem {
                     Label("待办", systemImage: "checklist")
                         .accessibilityIdentifier("tab.todo")

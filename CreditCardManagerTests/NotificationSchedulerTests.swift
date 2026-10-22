@@ -271,6 +271,56 @@ final class NotificationSchedulerTests: XCTestCase {
         XCTAssertFalse(plans.isEmpty)
     }
 
+    func testBadgeCounterCountsOverdueAndDueTodayOnly() {
+        let dueDates = [date(2026, 7, 1, 9), date(2026, 7, 10, 9), date(2026, 7, 10, 23), date(2026, 7, 11, 9)]
+        XCTAssertEqual(BadgeCounter.count(at: date(2026, 6, 30, 9), dueDates: dueDates, calendar: calendar), 0)
+        XCTAssertEqual(BadgeCounter.count(at: date(2026, 7, 10, 0), dueDates: dueDates, calendar: calendar), 3)
+        XCTAssertEqual(BadgeCounter.count(at: date(2026, 7, 11, 9), dueDates: dueDates, calendar: calendar), 4)
+    }
+
+    func testReconcileSetsCurrentBadgeAndPerNotificationBadge() async {
+        let now = date(2026, 7, 10, 8)
+        let center = StatefulNotificationCenterClient()
+        let scheduler = NotificationScheduler(
+            center: center,
+            calendar: calendar,
+            now: { now },
+            preferencesProvider: { self.prefs(overdue: .off, privacy: .full) }
+        )
+        let overdue = BillReminderSnapshot(
+            billID: UUID(), cardName: "房租", dueDate: date(2026, 7, 5, 9), remainingAmount: 100
+        )
+        let today = BillReminderSnapshot(
+            billID: UUID(), cardName: "话费", dueDate: date(2026, 7, 10, 9), remainingAmount: 50,
+            reminderOffsets: [0]
+        )
+        let later = BillReminderSnapshot(
+            billID: UUID(), cardName: "宽带", dueDate: date(2026, 7, 13, 9), remainingAmount: 80,
+            reminderOffsets: [3, 0]
+        )
+        _ = await scheduler.reconcile([overdue, today, later])
+        XCTAssertEqual(center.badgeCount, 2, "逾期 + 今天到期")
+
+        let badges = Dictionary(uniqueKeysWithValues: center.pending.map {
+            ($0.identifier, $0.content.badge?.intValue)
+        })
+        XCTAssertEqual(badges[NotificationScheduler.identifier(for: today.billID, suffix: "day.0")], 2)
+        XCTAssertEqual(badges[NotificationScheduler.identifier(for: later.billID, suffix: "day.3")], 2)
+        XCTAssertEqual(badges[NotificationScheduler.identifier(for: later.billID, suffix: "day.0")], 3)
+
+        // 还清后再对账：角标立即下降。
+        _ = await scheduler.reconcile([overdue, later], cleanupOnlyBillIDs: [today.billID])
+        XCTAssertEqual(center.badgeCount, 1)
+        XCTAssertEqual(
+            center.pending.first { $0.identifier == NotificationScheduler.identifier(for: later.billID, suffix: "day.0") }?
+                .content.badge?.intValue,
+            2
+        )
+
+        await scheduler.cancelAll().value
+        XCTAssertEqual(center.badgeCount, 0)
+    }
+
     func testChangingFrequencyRemovesOldModeIdentifiers() async {
         let billID = UUID()
         let now = date(2026, 7, 30, 8)
@@ -1480,12 +1530,12 @@ final class NotificationSchedulerTests: XCTestCase {
         ])
     }
 
-    func testRequestPermissionUsesOnlyAlertAndSound() async throws {
+    func testRequestPermissionAsksForAlertSoundAndBadge() async throws {
         let center = FakeNotificationCenterClient()
         let scheduler = NotificationScheduler(center: center)
         let granted = try await scheduler.requestPermission()
         XCTAssertTrue(granted)
-        XCTAssertEqual(center.requestedOptions, [.alert, .sound])
+        XCTAssertEqual(center.requestedOptions, [.alert, .sound, .badge])
     }
 
     func testForegroundPresentationUsesBannerAndSound() {
@@ -1968,6 +2018,9 @@ private final class StatefulNotificationCenterClient: NotificationCenterClient {
         operationLog.append("removeAllDelivered")
         delivered.removeAll()
     }
+
+    private(set) var badgeCount: Int?
+    func setBadgeCount(_ count: Int) async { badgeCount = count }
 }
 
 @MainActor

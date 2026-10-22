@@ -11,7 +11,7 @@
 | UI / 数据 | SwiftUI / SwiftData |
 | 系统能力 | UserNotifications / LocalAuthentication / WidgetKit / App Groups |
 | Bundle ID | `com.yunxin.creditcardmanager` |
-| 版本 | `1.0.6 (9)` |
+| 版本 | `1.0.7 (10)` |
 | 设备方向 | iPhone 竖屏 |
 
 除 Apple 系统框架外，项目没有第三方运行时或测试依赖。`project.yml` 是工程配置的事实来源，显式固定 Xcode 版本、工程格式和中文产品名，避免不同 XcodeGen 默认值产生无关工程差异；生成的 `CreditCardManager.xcodeproj` 一并纳入 Git，方便直接打开。
@@ -185,7 +185,7 @@ project.yml                XcodeGen 工程定义
 ## 8. 数据、通知和权限约定
 
 - 金额统一使用 `Decimal`，首版仅按人民币汇总。
-- SwiftData 当前使用 `AppSchemaV3`，通过 `AppSchemaMigrationPlan` 从 V1 经 V1.5 / V2 迁移到 V3；禁止删除旧 Store、失败后新建空库或要求用户重录。
+- SwiftData 当前使用 `AppSchemaV4`，通过 `AppSchemaMigrationPlan` 从 V1 经 V1.5 / V2 / V3 迁移到 V4；禁止删除旧 Store、失败后新建空库或要求用户重录。
 - `Bill` 表示独立账期实例。计划账期唯一键为 `<plan UUID>:<occurrenceIndex>`；无计划旧账单为 `legacy:<bill UUID>`。`scheduledDueDate` 是规则原始日期，`dueDate` 是用户可编辑的实际日期。
 - 周期对账会补齐规则生效日起至今天的全部账期，并保留最近一个未来账期。计划编辑只替换纯净未来账期，不改历史、逾期、已还款、已编辑或跳过账期。
 - 账单状态由金额和日期实时计算；首页所有待还金额统一使用 `BillRules.remaining(amount:paid:)`。
@@ -195,7 +195,7 @@ project.yml                XcodeGen 工程定义
 - 本地通知采用差量对账：`NotificationScheduler.reconcile` 只处理 `ccm.bill.` 前缀，比较 identifier/标题/正文/触发时间后分类 unchanged / new / changed / stale；先 add/upsert，再删 stale。普通 reconcile **禁止** `removeAllPending`。某账单 add 失败时保留该账单旧通知，不影响其他账单。
 - 待发上限 60 条，由 `NotificationPlanAllocator` 公平分配：先每账单一条，再轮询到期前提醒，最后轮询逾期；输入相同结果稳定。
 - 全局偏好 `NotificationPreferences`（UserDefaults）：默认逾期「每天一次」、隐私「显示名称隐藏金额」。设置变更后立即差量重排。
-- 通知权限只请求提醒和声音，不请求角标。
+- 通知权限请求提醒、声音和角标；角标只显示逾期与今天到期的笔数。
 - 通知拒绝不影响记账；用户可在设置页跳转系统设置。
 - 单测重点：`CreditCardManagerTests/NotificationSchedulerTests`（频率、隐私、公平分配、差量同步、并发 cancel）。
 - Face ID 是可选应用锁，不用于支付或登录。

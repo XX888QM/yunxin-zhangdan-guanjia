@@ -26,6 +26,11 @@ enum BillInputRules {
     }
 }
 
+/// 计划总期数（分期/贷款）。空 = 不限期；仅对重复计划有效。
+enum PlanOccurrenceLimit {
+    static let allowedRange = 1...600
+}
+
 enum ValidationError: Error, Equatable {
     case invalidAmount
     case negativeAmount
@@ -33,6 +38,7 @@ enum ValidationError: Error, Equatable {
     case emptyBillName
     case invalidRecurrenceInterval
     case invalidReminderTime
+    case invalidOccurrenceLimit
 }
 
 struct BillDraft {
@@ -93,6 +99,7 @@ struct BillPlanValues {
     let reminderMinute: Int
     let cardID: UUID?
     let note: String?
+    let occurrenceLimit: Int?
 }
 
 struct BillPlanDraft {
@@ -109,6 +116,7 @@ struct BillPlanDraft {
     var reminderMinute: Int
     var cardID: UUID?
     var note: String
+    var occurrenceLimitText: String = ""
 
     func validated() throws -> BillPlanValues {
         let cleanTitle = try SensitiveReferenceFormatter.validateTitle(title)
@@ -126,6 +134,14 @@ struct BillPlanDraft {
         }
         let offsets = reminderOffsets.filter { (0...10).contains($0) }.sorted(by: >)
         let cleanNote = try SensitiveReferenceFormatter.validateNote(note)
+        var occurrenceLimit: Int?
+        if recurrenceUnit != .none, !occurrenceLimitText.trimmed.isEmpty {
+            guard let limit = Int(occurrenceLimitText.trimmed),
+                  PlanOccurrenceLimit.allowedRange.contains(limit) else {
+                throw ValidationError.invalidOccurrenceLimit
+            }
+            occurrenceLimit = limit
+        }
         return BillPlanValues(
             title: cleanTitle,
             kind: kind,
@@ -139,7 +155,8 @@ struct BillPlanDraft {
             reminderHour: reminderHour,
             reminderMinute: reminderMinute,
             cardID: cardID,
-            note: cleanNote
+            note: cleanNote,
+            occurrenceLimit: occurrenceLimit
         )
     }
 }

@@ -15,7 +15,10 @@ struct CreditCardManagerWidget: Widget {
         }
         .configurationDisplayName("账单提醒")
         .description("查看未来 7 天待还账单")
-        .supportedFamilies([.systemSmall, .systemMedium])
+        .supportedFamilies([
+            .systemSmall, .systemMedium,
+            .accessoryRectangular, .accessoryInline, .accessoryCircular
+        ])
     }
 }
 
@@ -59,7 +62,9 @@ private struct WidgetView: View {
 
     var body: some View {
         Group {
-            if snapshot.bills.isEmpty {
+            if isLockScreen {
+                LockScreenWidgetView(family: family, date: date, snapshot: snapshot)
+            } else if snapshot.bills.isEmpty {
                 EmptyWidgetView()
             } else if family == .systemSmall {
                 SmallWidgetView(
@@ -76,7 +81,69 @@ private struct WidgetView: View {
             }
         }
         .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
-        .containerBackground(for: .widget) { WidgetBackground() }
+        .containerBackground(for: .widget) {
+            if isLockScreen { Color.clear } else { WidgetBackground() }
+        }
+    }
+
+    private var isLockScreen: Bool {
+        [.accessoryRectangular, .accessoryInline, .accessoryCircular].contains(family)
+    }
+}
+
+/// 锁屏小组件：系统单色渲染，不用自定义背景；名称和金额标记隐私，设备锁定时可被系统遮盖。
+private struct LockScreenWidgetView: View {
+    let family: WidgetFamily
+    let date: Date
+    let snapshot: WidgetDisplaySnapshot
+
+    var body: some View {
+        let first = snapshot.bills.first
+        switch family {
+        case .accessoryInline:
+            if let first {
+                Text("\(first.name ?? "账单") \(dueText(from: date, to: first.dueDate))到期")
+                    .privacySensitive()
+            } else {
+                Text("7 天内无待还账单")
+            }
+        case .accessoryCircular:
+            ZStack {
+                AccessoryWidgetBackground()
+                VStack(spacing: 0) {
+                    Text("\(snapshot.sevenDayCount)")
+                        .font(.title2.bold())
+                        .privacySensitive()
+                    Text("待还")
+                        .font(.caption2)
+                }
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("未来七天待还\(snapshot.sevenDayCount)笔")
+            .widgetURL(first.map(billURL))
+        default:
+            VStack(alignment: .leading, spacing: 1) {
+                Label("7 天内 \(snapshot.sevenDayCount) 笔待还", systemImage: "creditcard.fill")
+                    .font(.headline)
+                    .widgetAccentable()
+                    .privacySensitive()
+                if let first {
+                    Text("\(first.name ?? "账单") · \(dueText(from: date, to: first.dueDate))")
+                        .lineLimit(1)
+                        .privacySensitive()
+                    let amount = amountText(first)
+                    if !amount.isEmpty {
+                        Text(amount)
+                            .lineLimit(1)
+                            .privacySensitive()
+                    }
+                } else {
+                    Text("暂无待还账单")
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .widgetURL(first.map(billURL))
+        }
     }
 }
 

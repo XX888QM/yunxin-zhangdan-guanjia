@@ -277,7 +277,7 @@ final class PaymentRecordTests: XCTestCase {
 
         let data = try BillBackupService.exportData(modelContext: context, now: today)
         let document = try BillBackupService.decode(data)
-        XCTAssertEqual(document.version, 3)
+        XCTAssertEqual(document.version, BillBackupService.currentVersion)
         XCTAssertEqual(document.looseBills.first?.payments?.count, 2)
 
         let target = try makeContainer()
@@ -871,7 +871,7 @@ final class PaymentRecordTests: XCTestCase {
     @MainActor
     private func makeContainer() throws -> ModelContainer {
         try ModelContainer(
-            for: Schema(versionedSchema: AppSchemaV3.self),
+            for: Schema(versionedSchema: AppSchemaV4.self),
             configurations: [ModelConfiguration(isStoredInMemoryOnly: true)]
         )
     }

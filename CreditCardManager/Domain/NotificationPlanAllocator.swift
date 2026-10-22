@@ -14,6 +14,16 @@ struct ReminderPlan: Sendable, Equatable {
     let fireDate: Date
     let title: String
     let body: String
+    /// 该通知送达时应显示的桌面角标；由 reconcile 按全部账期统一计算。
+    var badge: Int? = nil
+}
+
+/// 桌面角标 = 某时刻「已逾期 + 当天到期」且仍需处理的账期数。
+enum BadgeCounter {
+    static func count(at date: Date, dueDates: [Date], calendar: Calendar) -> Int {
+        let day = calendar.startOfDay(for: date)
+        return dueDates.filter { calendar.startOfDay(for: $0) <= day }.count
+    }
 }
 
 /// 60 条待发通知的公平分配（纯逻辑、确定性）。

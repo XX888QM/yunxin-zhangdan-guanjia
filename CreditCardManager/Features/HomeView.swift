@@ -12,6 +12,7 @@ struct HomeView: View {
     @Environment(\.modelContext) private var modelContext
     @Query(sort: \Bill.dueDate) private var bills: [Bill]
 
+    @ObservedObject var session: AppSession
     let notificationScheduler: NotificationScheduler
 
     @State private var notificationStatus: UNAuthorizationStatus = .notDetermined
@@ -129,6 +130,9 @@ struct HomeView: View {
                     )
                     if notificationStatus == .denied {
                         notificationWarning
+                    }
+                    if showsBackupReminder {
+                        backupReminder
                     }
                 }
                 .listRowInsets(EdgeInsets(top: 7, leading: 16, bottom: 7, trailing: 16))
@@ -349,6 +353,44 @@ struct HomeView: View {
 
     private func refreshNotificationStatus() {
         Task { notificationStatus = await notificationScheduler.authorizationStatus() }
+    }
+
+    private var showsBackupReminder: Bool {
+        BackupReminderPolicy.shouldRemind(
+            lastBackupAt: session.lastSuccessfulBackupAt,
+            earliestDataAt: bills.map(\.createdAt).min(),
+            snoozedUntil: session.backupReminderSnoozedUntil,
+            now: Date()
+        )
+    }
+
+    private var backupReminder: some View {
+        let days = BackupReminderPolicy.daysSinceBackup(session.lastSuccessfulBackupAt, now: Date())
+        return VStack(alignment: .leading, spacing: 8) {
+            Text(days.map { "已 \($0) 天没有备份" } ?? "还没有备份过数据")
+                .font(.subheadline.weight(.semibold))
+            Text("账单只保存在这台手机上，换机、丢失或卸载前请导出备份。")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+            HStack {
+                Button("去备份") { navigation.selectedTab = .profile }
+                    .buttonStyle(.borderedProminent)
+                    .accessibilityIdentifier("home.backupReminder.go")
+                Button("稍后提醒") {
+                    let until = Calendar.current.date(
+                        byAdding: .day, value: BackupReminderPolicy.snoozeDays, to: Date()
+                    ) ?? Date()
+                    session.snoozeBackupReminder(until: until)
+                }
+                .buttonStyle(.bordered)
+                .accessibilityIdentifier("home.backupReminder.snooze")
+            }
+        }
+        .padding()
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.blue.opacity(0.1), in: RoundedRectangle(cornerRadius: 12))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("home.backupReminder")
     }
 }
 
