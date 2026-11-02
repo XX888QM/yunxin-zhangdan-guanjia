@@ -20,10 +20,8 @@ final class OccurrenceTests: XCTestCase {
         ).reconcile()
 
         let bills = try bills(for: plan, in: context)
-        XCTAssertEqual(bills.map(\.occurrenceIndex), [0, 1, 2, 3])
-        XCTAssertEqual(bills.map { day($0.scheduledDueDate) }, [
-            "2026-01-10", "2026-02-10", "2026-03-10", "2026-04-10"
-        ])
+        XCTAssertEqual(bills.map(\.occurrenceIndex), Array(0...14))
+        XCTAssertEqual(day(try XCTUnwrap(bills.last?.scheduledDueDate)), "2027-03-10")
         XCTAssertEqual(
             bills.filter { $0.scheduledDueDate < self.date(2026, 3, 20) }.count,
             3
@@ -45,8 +43,115 @@ final class OccurrenceTests: XCTestCase {
         try coordinator.reconcile()
 
         let bills = try bills(for: plan, in: context)
-        XCTAssertEqual(bills.count, 4)
-        XCTAssertEqual(Set(bills.map(\.occurrenceKey)).count, 4)
+        XCTAssertEqual(bills.count, 15)
+        XCTAssertEqual(Set(bills.map(\.occurrenceKey)).count, 15)
+    }
+
+    @MainActor
+    func testDailyPlanKeepsOnlyTwelveFutureOccurrences() throws {
+        let today = date(2026, 3, 20)
+        let (container, plan) = try makePlan(start: date(2026, 3, 1), recurrence: .day)
+        let context = container.mainContext
+        let coordinator = BillPlanCoordinator(
+            modelContext: context,
+            calendar: calendar,
+            now: { today }
+        )
+
+        try coordinator.reconcile()
+        try coordinator.reconcile()
+
+        let generated = try bills(for: plan, in: context)
+        XCTAssertEqual(generated.map(\.occurrenceIndex), Array(0...31))
+        XCTAssertEqual(
+            generated.filter { self.calendar.startOfDay(for: $0.scheduledDueDate) > today }.count,
+            BillPlanCoordinator.futureOccurrenceCount
+        )
+    }
+
+    @MainActor
+    func testNearPerPlanLimitKeepsHistoricalBillsAndFallsBackToOneFutureOccurrence() throws {
+        let today = date(2026, 3, 20)
+        let start = try XCTUnwrap(calendar.date(byAdding: .day, value: -1_998, to: today))
+        let (container, plan) = try makePlan(start: start, recurrence: .day)
+        let context = container.mainContext
+
+        try BillPlanCoordinator(
+            modelContext: context,
+            calendar: calendar,
+            now: { today }
+        ).reconcile()
+
+        let generated = try bills(for: plan, in: context)
+        XCTAssertEqual(generated.count, BillPlanCoordinator.maximumNewOccurrencesPerPlan)
+        XCTAssertEqual(
+            generated.filter { self.calendar.startOfDay(for: $0.scheduledDueDate) > today }.count,
+            1,
+            "前瞻额度不足时必须保留历史和最近未来一期"
+        )
+    }
+
+    @MainActor
+    func testNearOperationLimitPreservesEveryPlansHistoryAndNearestFutureOccurrence() throws {
+        let today = date(2026, 3, 20)
+        let start = try XCTUnwrap(calendar.date(byAdding: .day, value: -1_664, to: today))
+        let container = try ModelContainer(
+            for: CreditCard.self, Bill.self, BillPlan.self, PaymentRecord.self,
+            configurations: ModelConfiguration(isStoredInMemoryOnly: true)
+        )
+        let context = container.mainContext
+        let plans = (0..<3).map { index in
+            BillPlan(
+                title: "日计划\(index)",
+                kind: .life,
+                category: .rent,
+                amountMode: .fixed,
+                fixedAmount: 1,
+                startDate: start,
+                recurrenceUnit: .day,
+                recurrenceInterval: 1
+            )
+        }
+        plans.forEach(context.insert)
+        try context.save()
+
+        try BillPlanCoordinator(
+            modelContext: context,
+            calendar: calendar,
+            now: { today }
+        ).reconcile()
+
+        let generated = try context.fetch(FetchDescriptor<Bill>())
+        XCTAssertEqual(generated.count, BillPlanCoordinator.maximumNewOccurrencesPerOperation)
+        for plan in plans {
+            let planBills = generated.filter { $0.plan?.id == plan.id }
+            XCTAssertGreaterThanOrEqual(planBills.count, 1_666)
+            XCTAssertGreaterThanOrEqual(
+                planBills.filter { self.calendar.startOfDay(for: $0.scheduledDueDate) > today }.count,
+                1,
+                "总量预算紧张时每个计划都必须保留最近未来一期"
+            )
+        }
+    }
+
+    @MainActor
+    func testYearlyLeapDayPlanKeepsTwelveFutureOccurrences() throws {
+        let today = date(2025, 3, 1)
+        let (container, plan) = try makePlan(start: date(2024, 2, 29), recurrence: .year)
+        let context = container.mainContext
+        try BillPlanCoordinator(
+            modelContext: context,
+            calendar: calendar,
+            now: { today }
+        ).reconcile()
+
+        let generated = try bills(for: plan, in: context)
+        XCTAssertEqual(generated.map(\.occurrenceIndex), Array(0...13))
+        XCTAssertEqual(
+            generated.filter { self.calendar.startOfDay(for: $0.scheduledDueDate) > today }.count,
+            BillPlanCoordinator.futureOccurrenceCount
+        )
+        XCTAssertEqual(day(try XCTUnwrap(generated.first { $0.occurrenceIndex == 4 }?.scheduledDueDate)), "2028-02-29")
     }
 
     @MainActor
@@ -65,7 +170,7 @@ final class OccurrenceTests: XCTestCase {
         overdue.paidAmount = 1_000
         let cleanFuture = try XCTUnwrap(original.first { $0.occurrenceIndex == 3 })
         var userOperatedFutures: [Bill] = []
-        for index in 4...7 {
+        for index in 15...18 {
             let occurrence = try XCTUnwrap(RecurrenceCalculator.occurrence(
                 rule: plan.recurrenceRule,
                 index: index,
@@ -99,25 +204,26 @@ final class OccurrenceTests: XCTestCase {
 
         let remaining = try bills(for: plan, in: context)
         XCTAssertFalse(plan.isActive)
-        XCTAssertEqual(Set(remaining.map(\.occurrenceIndex)), [0, 1, 2, 4, 5, 6, 7])
-        XCTAssertEqual(removedIDs, [cleanFuture.id])
+        XCTAssertEqual(Set(remaining.map(\.occurrenceIndex)), [0, 1, 2, 15, 16, 17, 18])
+        XCTAssertEqual(removedIDs.count, 12)
+        XCTAssertTrue(removedIDs.contains(cleanFuture.id))
         XCTAssertEqual(try XCTUnwrap(remaining.first { $0.occurrenceIndex == 0 }).paidAmount, 1_000)
-        XCTAssertTrue(try XCTUnwrap(remaining.first { $0.occurrenceIndex == 4 }).isEdited)
-        XCTAssertTrue(try XCTUnwrap(remaining.first { $0.occurrenceIndex == 5 }).isSkipped)
-        XCTAssertEqual(try XCTUnwrap(remaining.first { $0.occurrenceIndex == 6 }).paidAmount, 500)
-        let retainedHistory = try XCTUnwrap(remaining.first { $0.occurrenceIndex == 7 })
+        XCTAssertTrue(try XCTUnwrap(remaining.first { $0.occurrenceIndex == 15 }).isEdited)
+        XCTAssertTrue(try XCTUnwrap(remaining.first { $0.occurrenceIndex == 16 }).isSkipped)
+        XCTAssertEqual(try XCTUnwrap(remaining.first { $0.occurrenceIndex == 17 }).paidAmount, 500)
+        let retainedHistory = try XCTUnwrap(remaining.first { $0.occurrenceIndex == 18 })
         XCTAssertEqual(retainedHistory.payments.count, 1)
         XCTAssertTrue(retainedHistory.payments[0].isVoided)
 
         try coordinator.reconcile()
-        XCTAssertEqual(Set(try bills(for: plan, in: context).map(\.occurrenceIndex)), [0, 1, 2, 4, 5, 6, 7])
+        XCTAssertEqual(Set(try bills(for: plan, in: context).map(\.occurrenceIndex)), [0, 1, 2, 15, 16, 17, 18])
         try coordinator.replaceFutureInstances(
             for: plan,
             from: today,
             applyFields: { $0.startDate = self.date(2026, 1, 15) }
         )
         try coordinator.reconcile()
-        XCTAssertEqual(Set(try bills(for: plan, in: context).map(\.occurrenceIndex)), [0, 1, 2, 4, 5, 6, 7])
+        XCTAssertEqual(Set(try bills(for: plan, in: context).map(\.occurrenceIndex)), [0, 1, 2, 15, 16, 17, 18])
     }
 
     @MainActor
@@ -311,7 +417,7 @@ final class OccurrenceTests: XCTestCase {
         try coordinator.installNewPlan(plan, asOf: now, initialAmount: 3_000)
 
         var installedBills = try bills(for: plan, in: container.mainContext)
-        XCTAssertEqual(installedBills.count, 1)
+        XCTAssertEqual(installedBills.count, 12)
         XCTAssertEqual(installedBills.first?.amount, 3_000)
         XCTAssertFalse(try XCTUnwrap(installedBills.first).amountPending)
         XCTAssertTrue(try XCTUnwrap(installedBills.first).isEdited)
@@ -319,7 +425,7 @@ final class OccurrenceTests: XCTestCase {
         now = date(2026, 8, 20)
         try coordinator.reconcile()
         installedBills = try bills(for: plan, in: container.mainContext)
-        XCTAssertEqual(installedBills.count, 2)
+        XCTAssertEqual(installedBills.count, 13)
         XCTAssertTrue(try XCTUnwrap(installedBills.last).amountPending)
     }
 
@@ -330,7 +436,7 @@ final class OccurrenceTests: XCTestCase {
         try BillPlanCoordinator(modelContext: container.mainContext, calendar: calendar)
             .installNewPlan(plan, asOf: date(2026, 3, 20), initialAmount: 3_000)
 
-        XCTAssertEqual(try bills(for: plan, in: container.mainContext).map(\.amount), [6_500, 6_500])
+        XCTAssertEqual(try bills(for: plan, in: container.mainContext).map(\.amount), Array(repeating: 6_500, count: 13))
     }
 
     @MainActor
@@ -406,7 +512,7 @@ final class OccurrenceTests: XCTestCase {
         today = date(2026, 3, 20)
         try coordinator.reconcile()
 
-        XCTAssertEqual(try bills(for: plan, in: context).map(\.occurrenceIndex), [0, 1, 2, 3])
+        XCTAssertEqual(try bills(for: plan, in: context).map(\.occurrenceIndex), Array(0...14))
     }
 
     @MainActor
@@ -427,7 +533,7 @@ final class OccurrenceTests: XCTestCase {
         today = date(2026, 3, 20)
         try coordinator.reconcile()
 
-        XCTAssertEqual(try bills(for: plan, in: context).map(\.occurrenceIndex), [0, 1, 2, 3])
+        XCTAssertEqual(try bills(for: plan, in: context).map(\.occurrenceIndex), Array(0...14))
     }
 
     @MainActor
@@ -476,7 +582,7 @@ final class OccurrenceTests: XCTestCase {
         let protectedDate = date(2026, 5, 10)
         let protected = Bill.makeOccurrence(
             plan: plan,
-            occurrence: RecurrenceOccurrence(index: 4, scheduledDate: protectedDate),
+            occurrence: RecurrenceOccurrence(index: 15, scheduledDate: protectedDate),
             calendar: calendar,
             now: today
         )
@@ -534,11 +640,9 @@ final class OccurrenceTests: XCTestCase {
         ).reconcile()
 
         let bills = try bills(for: plan, in: context)
-        XCTAssertEqual(bills.map(\.occurrenceIndex), [0, 1, 2, 3])
-        XCTAssertEqual(bills.map { day($0.scheduledDueDate) }, [
-            "2026-01-31", "2026-02-28", "2026-03-31", "2026-04-30"
-        ])
-        XCTAssertEqual(Set(bills.map(\.occurrenceIndex)).count, 4)
+        XCTAssertEqual(bills.map(\.occurrenceIndex), Array(0...14))
+        XCTAssertEqual(day(try XCTUnwrap(bills.last?.scheduledDueDate)), "2027-03-31")
+        XCTAssertEqual(Set(bills.map(\.occurrenceIndex)).count, 15)
     }
 
     @MainActor
@@ -818,7 +922,7 @@ final class OccurrenceTests: XCTestCase {
             now: { today }
         )
         try coordinator.reconcile()
-        XCTAssertEqual(try bills(for: plan, in: context).map(\.occurrenceIndex), [0, 1, 2, 3])
+        XCTAssertEqual(try bills(for: plan, in: context).map(\.occurrenceIndex), Array(0...14))
 
         try coordinator.replaceFutureInstances(for: plan, from: today, applyFields: {
             $0.occurrenceLimit = 3
@@ -828,7 +932,7 @@ final class OccurrenceTests: XCTestCase {
         try coordinator.replaceFutureInstances(for: plan, from: today, applyFields: {
             $0.occurrenceLimit = nil
         })
-        XCTAssertEqual(try bills(for: plan, in: context).count, 4, "改回不限期后恢复下一期")
+        XCTAssertEqual(try bills(for: plan, in: context).count, 15, "改回不限期后恢复未来 12 期")
     }
 
     @MainActor
@@ -850,7 +954,7 @@ final class OccurrenceTests: XCTestCase {
         try coordinator.replaceFutureInstances(for: plan, from: today, applyFields: { $0.title = "车贷" })
 
         let after = try bills(for: plan, in: context)
-        XCTAssertEqual(after.map(\.occurrenceIndex), [0, 1, 2, 3, 4])
+        XCTAssertEqual(after.map(\.occurrenceIndex), [0, 1, 2, 3, 4, 5])
         XCTAssertEqual(
             Set(after.map { day($0.scheduledDueDate) }).count, after.count,
             "提前还清的未来账期不能在同一天被再生成一次"

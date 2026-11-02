@@ -79,6 +79,7 @@ enum BackupError: LocalizedError {
     case tooManyGeneratedOccurrences
     case duplicateIdentifier
     case duplicateOccurrenceKey
+    case legacyOccurrenceDateConflict
     case invalidContent
     case missingPaymentLedger(UUID)
     case invalidPaymentRecord(UUID)
@@ -99,6 +100,8 @@ enum BackupError: LocalizedError {
             "备份中存在重复记录，未导入任何数据。"
         case .duplicateOccurrenceKey:
             "备份中存在重复账期，未导入任何数据。"
+        case .legacyOccurrenceDateConflict:
+            "旧备份与本机计划存在同日账期冲突，未导入任何数据。"
         case .invalidContent:
             "备份内容损坏或不合法，未导入任何数据。"
         case .missingPaymentLedger:
@@ -226,6 +229,13 @@ enum BillBackupService {
             existingBillIDs: existingBillIDs,
             existingOccurrenceKeys: existingOccurrenceKeys,
             existingPaymentIDs: existingPaymentIDs
+        )
+        try validateLegacyOccurrenceDateConflicts(
+            in: document,
+            existingPlans: planByID,
+            existingBills: existingBills,
+            existingBillIDs: existingBillIDs,
+            calendar: calendar
         )
         try validateGenerationBudget(
             in: document,
@@ -570,6 +580,70 @@ enum BillBackupService {
         }
     }
 
+    /// v1 没有账期身份。合并到已有计划时，不能把同日的不同 UUID 当成两笔账期：
+    /// 金额和流水可能不同，静默跳过或合并都会丢账，故整包拒绝。
+    private static func validateLegacyOccurrenceDateConflicts(
+        in document: BillBackupDocumentModel,
+        existingPlans: [UUID: BillPlan],
+        existingBills: [Bill],
+        existingBillIDs: Set<UUID>,
+        calendar: Calendar
+    ) throws {
+        guard document.version == 1 else { return }
+
+        var existingDatesByPlan: [UUID: Set<Date>] = [:]
+        for bill in existingBills {
+            guard let planID = bill.plan?.id else { continue }
+            existingDatesByPlan[planID, default: []].insert(calendar.startOfDay(for: bill.dueDate))
+            existingDatesByPlan[planID, default: []].insert(calendar.startOfDay(for: bill.scheduledDueDate))
+        }
+
+        for record in document.plans {
+            guard let plan = existingPlans[record.id] else { continue }
+            var occupiedDates = existingDatesByPlan[record.id] ?? []
+            for bill in record.bills where !existingBillIDs.contains(bill.id) {
+                let day = calendar.startOfDay(for: bill.dueDate)
+                if occupiedDates.contains(day) || isCurrentPlanOccurrence(on: day, plan: plan, calendar: calendar) {
+                    throw BackupError.legacyOccurrenceDateConflict
+                }
+                occupiedDates.insert(day)
+            }
+        }
+    }
+
+    private static func isCurrentPlanOccurrence(
+        on day: Date,
+        plan: BillPlan,
+        calendar: Calendar
+    ) -> Bool {
+        // 一次性计划尚未生成账期时，导入其唯一旧账期不会再生成第二笔；不构成规则冲突。
+        guard plan.isActive, plan.recurrenceUnit != .none else { return false }
+        let effectiveDate = max(plan.startDate, plan.scheduleEffectiveDate)
+        let effectiveDay = calendar.startOfDay(for: effectiveDate)
+        guard day >= effectiveDay,
+              let firstSourceIndex = RecurrenceCalculator.firstOccurrenceIndex(
+                rule: plan.recurrenceRule,
+                onOrAfter: effectiveDate,
+                calendar: calendar
+              ),
+              let sourceIndex = RecurrenceCalculator.firstOccurrenceIndex(
+                rule: plan.recurrenceRule,
+                onOrAfter: day,
+                calendar: calendar
+              ),
+              let occurrence = RecurrenceCalculator.occurrence(
+                rule: plan.recurrenceRule,
+                index: sourceIndex,
+                calendar: calendar
+              ),
+              calendar.isDate(occurrence.scheduledDate, inSameDayAs: day) else {
+            return false
+        }
+        let occurrenceIndex = plan.scheduleBaseIndex + sourceIndex - firstSourceIndex
+        guard occurrenceIndex >= 0 else { return false }
+        return plan.occurrenceLimit.map { occurrenceIndex < $0 } ?? true
+    }
+
     private static func validateGenerationBudget(
         in document: BillBackupDocumentModel,
         excludingPlanIDs: Set<UUID>,
@@ -579,7 +653,15 @@ enum BillBackupService {
         calendar: Calendar
     ) throws {
         let today = calendar.startOfDay(for: now)
-        var total = 0
+        struct GenerationCandidate {
+            let planID: UUID
+            let rule: RecurrenceRule
+            let scheduleEffectiveDate: Date
+            let scheduleBaseIndex: Int
+            let occurrenceLimit: Int?
+            let existingIndexes: Set<Int>
+        }
+        var candidates: [GenerationCandidate] = []
         for record in document.plans where record.isActive && !excludingPlanIDs.contains(record.id) {
             let restoredBills = record.bills.filter {
                 shouldRestore(
@@ -612,23 +694,66 @@ enum BillBackupService {
                 existingIndexes = Set(restoredBills.compactMap(\.occurrenceIndex))
             }
 
+            candidates.append(GenerationCandidate(
+                planID: record.id,
+                rule: rule,
+                scheduleEffectiveDate: scheduleEffectiveDate,
+                scheduleBaseIndex: scheduleBaseIndex,
+                occurrenceLimit: record.occurrenceLimit,
+                existingIndexes: existingIndexes
+            ))
+        }
+
+        // 先保留旧版本的“历史 + 最近未来一期”预算，再用余量扩展前瞻；
+        // 这样已有可恢复备份不会因新体验功能被拒绝。
+        var baselineTotal = 0
+        var baselineByPlan: [UUID: BillPlanCoordinator.GenerationProjection] = [:]
+        for candidate in candidates {
             do {
-                let missing = try BillPlanCoordinator.generationProjection(
-                    planID: record.id,
-                    rule: rule,
-                    scheduleEffectiveDate: scheduleEffectiveDate,
-                    scheduleBaseIndex: scheduleBaseIndex,
-                    occurrenceLimit: record.occurrenceLimit,
-                    existingOccurrenceIndexes: existingIndexes,
+                guard let projection = try BillPlanCoordinator.generationProjection(
+                    planID: candidate.planID,
+                    rule: candidate.rule,
+                    scheduleEffectiveDate: candidate.scheduleEffectiveDate,
+                    scheduleBaseIndex: candidate.scheduleBaseIndex,
+                    occurrenceLimit: candidate.occurrenceLimit,
+                    existingOccurrenceIndexes: candidate.existingIndexes,
                     today: today,
-                    calendar: calendar
-                )?.missingCount ?? 0
-                let (nextTotal, overflow) = total.addingReportingOverflow(missing)
+                    calendar: calendar,
+                    futureOccurrenceCount: 1
+                ) else { continue }
+                let (nextTotal, overflow) = baselineTotal.addingReportingOverflow(projection.missingCount)
                 guard !overflow,
+                      projection.missingCount <= BillPlanCoordinator.maximumNewOccurrencesPerPlan,
                       nextTotal <= BillPlanCoordinator.maximumNewOccurrencesPerOperation else {
                     throw BackupError.tooManyGeneratedOccurrences
                 }
-                total = nextTotal
+                baselineTotal = nextTotal
+                baselineByPlan[candidate.planID] = projection
+            } catch is ScheduleIntegrityError {
+                throw BackupError.tooManyGeneratedOccurrences
+            }
+        }
+
+        var remainingFutureBudget = BillPlanCoordinator.maximumNewOccurrencesPerOperation - baselineTotal
+        for candidate in candidates.sorted(by: { $0.planID.uuidString < $1.planID.uuidString }) {
+            guard let baseline = baselineByPlan[candidate.planID] else { continue }
+            do {
+                let maximumMissing = min(
+                    BillPlanCoordinator.maximumNewOccurrencesPerPlan,
+                    baseline.missingCount + remainingFutureBudget
+                )
+                guard let projection = try BillPlanCoordinator.bestEffortFutureProjection(
+                    planID: candidate.planID,
+                    rule: candidate.rule,
+                    scheduleEffectiveDate: candidate.scheduleEffectiveDate,
+                    scheduleBaseIndex: candidate.scheduleBaseIndex,
+                    occurrenceLimit: candidate.occurrenceLimit,
+                    existingOccurrenceIndexes: candidate.existingIndexes,
+                    today: today,
+                    calendar: calendar,
+                    maximumMissingCount: maximumMissing
+                ) else { continue }
+                remainingFutureBudget -= projection.missingCount - baseline.missingCount
             } catch is ScheduleIntegrityError {
                 throw BackupError.tooManyGeneratedOccurrences
             }

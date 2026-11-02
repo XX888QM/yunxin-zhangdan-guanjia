@@ -718,6 +718,180 @@ final class NotificationSchedulerTests: XCTestCase {
         XCTAssertTrue(center.pending.first?.content.body.contains("待缴") == false)
     }
 
+    func testFutureCleanOccurrencesKeepEarliestPreDueCoverageWithoutPreallocatingAllOverdueReminders() async {
+        let center = StatefulNotificationCenterClient()
+        let planID = UUID()
+        let now = date(2026, 7, 1, 0)
+        let scheduler = NotificationScheduler(
+            center: center,
+            calendar: calendar,
+            now: { now },
+            preferencesProvider: { self.prefs(overdue: .dailyOnce, privacy: .full) }
+        )
+        let snapshots = (0..<12).map { index -> BillReminderSnapshot in
+            let dueDate = calendar.date(byAdding: .month, value: index, to: date(2026, 7, 20, 9))!
+            return BillReminderSnapshot(
+                billID: UUID(), planID: planID, isCleanPlanOccurrence: true,
+                cardName: "房租", dueDate: dueDate, remainingAmount: 1
+            )
+        }
+
+        let report = await scheduler.reconcile(snapshots)
+
+        // 最近一期完整预排 4 条到期前 + 7 条逾期；后续 11 期各保留最早一条到期前提醒。
+        XCTAssertEqual(report.candidateCount, 22)
+        XCTAssertEqual(report.targetCount, 22)
+        XCTAssertFalse(report.isAtCapacity)
+        let overdue = center.pending.filter { $0.identifier.contains(".od1.") }
+        XCTAssertEqual(overdue.count, 7)
+        XCTAssertTrue(overdue.allSatisfy { $0.identifier.contains(snapshots[0].billID.uuidString) })
+        for snapshot in snapshots.dropFirst() {
+            XCTAssertEqual(
+                center.pending.filter { $0.identifier.contains(snapshot.billID.uuidString) }.count,
+                1
+            )
+        }
+    }
+
+    func testFutureCreditCardOccurrencesKeepEarliestPreDueAndFillWithoutCapacityLoss() async {
+        let center = StatefulNotificationCenterClient()
+        let planID = UUID()
+        let now = date(2026, 7, 1, 0)
+        let scheduler = NotificationScheduler(
+            center: center,
+            calendar: calendar,
+            now: { now },
+            preferencesProvider: { self.prefs(overdue: .dailyOnce, privacy: .full) }
+        )
+        let snapshots = (0..<12).map { index -> BillReminderSnapshot in
+            let dueDate = calendar.date(byAdding: .month, value: index, to: date(2026, 7, 20, 9))!
+            return BillReminderSnapshot(
+                billID: UUID(), planID: planID, isCleanPlanOccurrence: true,
+                cardName: "信用卡", dueDate: dueDate, remainingAmount: 0,
+                amountPending: true, statementDay: 10
+            )
+        }
+
+        let report = await scheduler.reconcile(snapshots)
+
+        // 最近一期完整 4 条到期前 + 3 条催填 + 7 条逾期；后续各一条最早到期前与催填。
+        XCTAssertEqual(report.candidateCount, 36)
+        XCTAssertEqual(report.targetCount, 36)
+        XCTAssertFalse(report.isAtCapacity)
+        XCTAssertEqual(
+            center.pending.filter { $0.identifier.contains(snapshots[0].billID.uuidString) && $0.identifier.contains(".od1.") }.count,
+            7
+        )
+        for snapshot in snapshots.dropFirst() {
+            let identifiers = center.pending
+                .filter { $0.identifier.contains(snapshot.billID.uuidString) }
+                .map(\.identifier)
+            XCTAssertEqual(identifiers.count, 2)
+            XCTAssertTrue(identifiers.contains { $0.hasSuffix(".day.7") })
+            XCTAssertTrue(identifiers.contains { $0.hasSuffix(".fill.0") })
+        }
+    }
+
+    func testDeferredFutureDoesNotInventDisabledReminderKinds() async {
+        let center = StatefulNotificationCenterClient()
+        let planID = UUID()
+        let now = date(2026, 7, 1, 0)
+        let scheduler = NotificationScheduler(
+            center: center,
+            calendar: calendar,
+            now: { now },
+            preferencesProvider: { self.prefs(overdue: .off, privacy: .full) }
+        )
+        let first = BillReminderSnapshot(
+            billID: UUID(), planID: planID, isCleanPlanOccurrence: true,
+            cardName: "房租", dueDate: date(2026, 7, 20, 9), remainingAmount: 1,
+            reminderOffsets: []
+        )
+        let far = BillReminderSnapshot(
+            billID: UUID(), planID: planID, isCleanPlanOccurrence: true,
+            cardName: "房租", dueDate: date(2026, 8, 20, 9), remainingAmount: 1,
+            reminderOffsets: []
+        )
+
+        _ = await scheduler.reconcile([first, far])
+
+        XCTAssertFalse(center.pending.contains { $0.identifier.contains(far.billID.uuidString) })
+    }
+
+    func testOperatedFutureOccurrenceKeepsItsExistingOverdueCoverage() async {
+        let center = StatefulNotificationCenterClient()
+        let planID = UUID()
+        let now = date(2026, 7, 1, 0)
+        let scheduler = NotificationScheduler(
+            center: center,
+            calendar: calendar,
+            now: { now },
+            preferencesProvider: { self.prefs(overdue: .dailyOnce, privacy: .full) }
+        )
+        let clean = BillReminderSnapshot(
+            billID: UUID(), planID: planID, isCleanPlanOccurrence: true,
+            cardName: "房租", dueDate: date(2026, 7, 20, 9), remainingAmount: 1
+        )
+        let operated = BillReminderSnapshot(
+            billID: UUID(), planID: planID, isCleanPlanOccurrence: false,
+            cardName: "房租", dueDate: date(2026, 8, 20, 9), remainingAmount: 1
+        )
+
+        _ = await scheduler.reconcile([clean, operated])
+
+        XCTAssertEqual(
+            center.pending.filter { $0.identifier.contains(clean.billID.uuidString) && $0.identifier.contains(".od1.") }.count,
+            7
+        )
+        XCTAssertEqual(
+            center.pending.filter { $0.identifier.contains(operated.billID.uuidString) && $0.identifier.contains(".od1.") }.count,
+            7
+        )
+    }
+
+    func testExistingFarFutureOverdueRequestsAreRetainedAndPrivacyIsRefreshed() async {
+        let center = StatefulNotificationCenterClient()
+        let planID = UUID()
+        let now = date(2026, 7, 1, 0)
+        var privacy = NotificationPrivacyMode.full
+        let scheduler = NotificationScheduler(
+            center: center,
+            calendar: calendar,
+            now: { now },
+            preferencesProvider: { self.prefs(overdue: .dailyOnce, privacy: privacy) }
+        )
+        let first = BillReminderSnapshot(
+            billID: UUID(), planID: planID, isCleanPlanOccurrence: true,
+            cardName: "第一期", dueDate: date(2026, 7, 20, 9), remainingAmount: 100
+        )
+        let farAsPreviouslyOperated = BillReminderSnapshot(
+            billID: UUID(), planID: planID, isCleanPlanOccurrence: false,
+            cardName: "第二期", dueDate: date(2026, 8, 20, 9), remainingAmount: 100
+        )
+        _ = await scheduler.reconcile([first, farAsPreviouslyOperated])
+        XCTAssertEqual(
+            center.pending.filter { $0.identifier.contains(farAsPreviouslyOperated.billID.uuidString) && $0.identifier.contains(".od1.") }.count,
+            7
+        )
+
+        privacy = .hideAmount
+        let farNowClean = BillReminderSnapshot(
+            billID: farAsPreviouslyOperated.billID,
+            planID: planID,
+            isCleanPlanOccurrence: true,
+            cardName: "第二期",
+            dueDate: farAsPreviouslyOperated.dueDate,
+            remainingAmount: 100
+        )
+        _ = await scheduler.reconcile([first, farNowClean])
+
+        let retained = center.pending.filter {
+            $0.identifier.contains(farNowClean.billID.uuidString) && $0.identifier.contains(".od1.")
+        }
+        XCTAssertEqual(retained.count, 7)
+        XCTAssertTrue(retained.allSatisfy { !$0.content.body.contains("待缴") })
+    }
+
     func testNewRequestIsAddedBeforeStaleRemoval() async {
         let keepID = UUID()
         let dropID = UUID()
@@ -791,6 +965,51 @@ final class NotificationSchedulerTests: XCTestCase {
         ])
         XCTAssertFalse(report.isSuccessful)
         XCTAssertEqual(center.pending.first?.content.body, preservedBody)
+    }
+
+    func testPlanningFailurePreservesOldRequestsWhileOtherBillsContinueSynchronizing() async {
+        let failedBillID = UUID()
+        let healthyBillID = UUID()
+        let center = StatefulNotificationCenterClient()
+        let scheduler = NotificationScheduler(
+            center: center,
+            calendar: calendar,
+            now: { self.date(2026, 7, 1, 0) },
+            preferencesProvider: { self.prefs(overdue: .off, privacy: .full) }
+        )
+        let originalFailedSnapshot = BillReminderSnapshot(
+            billID: failedBillID, cardName: "旧账单", dueDate: date(2026, 7, 20, 9),
+            remainingAmount: 1, reminderOffsets: [0]
+        )
+        let healthySnapshot = BillReminderSnapshot(
+            billID: healthyBillID, cardName: "正常账单", dueDate: date(2026, 7, 20, 9),
+            remainingAmount: 1, reminderOffsets: [0]
+        )
+        _ = await scheduler.reconcile([originalFailedSnapshot, healthySnapshot])
+        let preservedFailedIDs = Set(center.pending
+            .filter { $0.identifier.contains(failedBillID.uuidString) }
+            .map(\.identifier))
+
+        let report = await scheduler.reconcile([
+            BillReminderSnapshot(
+                billID: failedBillID, cardName: "新账单", dueDate: date(2026, 7, 20, 9),
+                remainingAmount: 1, reminderOffsets: [0], reminderHour: 99
+            ),
+            BillReminderSnapshot(
+                billID: healthyBillID, cardName: "正常账单", dueDate: date(2026, 7, 20, 9),
+                remainingAmount: 1, reminderOffsets: [0, 1]
+            )
+        ])
+
+        XCTAssertTrue(report.failures.contains { $0.billID == failedBillID && $0.stage == .planning })
+        XCTAssertEqual(report.targetCount, 3, "保留的旧提醒应占用一个配额，正常账单仍安排两条提醒")
+        XCTAssertEqual(
+            Set(center.pending
+                .filter { $0.identifier.contains(failedBillID.uuidString) }
+                .map(\.identifier)),
+            preservedFailedIDs
+        )
+        XCTAssertEqual(center.pending.filter { $0.identifier.contains(healthyBillID.uuidString) }.count, 2)
     }
 
     func testSecondAddFailureRestoresFirstChangedRequest() async {
@@ -1168,6 +1387,128 @@ final class NotificationSchedulerTests: XCTestCase {
         XCTAssertEqual(report.updatedCount, 0)
         XCTAssertEqual(report.targetCount, center.pending.count)
         XCTAssertTrue(report.isSuccessful)
+    }
+
+    func testReportExposesRemindersDroppedBySixtyRequestLimit() async {
+        let center = StatefulNotificationCenterClient()
+        let scheduler = NotificationScheduler(
+            center: center,
+            calendar: calendar,
+            now: { self.date(2026, 7, 1, 0) },
+            preferencesProvider: { self.prefs(overdue: .off, privacy: .full) }
+        )
+        let snapshots = (0..<61).map { index in
+            BillReminderSnapshot(
+                billID: UUID(),
+                cardName: "账单\(index)",
+                dueDate: date(2026, 8, 1 + index, 9),
+                remainingAmount: 1,
+                reminderOffsets: [0]
+            )
+        }
+
+        let report = await scheduler.reconcile(snapshots)
+
+        XCTAssertEqual(report.candidateCount, 61)
+        XCTAssertEqual(report.targetCount, 60)
+        XCTAssertEqual(report.droppedCount, 1)
+        XCTAssertTrue(report.isAtCapacity)
+        XCTAssertTrue(report.requiresAttention)
+    }
+
+    func testDeniedAuthorizationReportsFailureAndPreservesExistingReminders() async {
+        let billID = UUID()
+        let center = StatefulNotificationCenterClient()
+        let scheduler = NotificationScheduler(
+            center: center,
+            calendar: calendar,
+            now: { self.date(2026, 7, 1, 0) },
+            preferencesProvider: { self.prefs(overdue: .off, privacy: .full) }
+        )
+        let snapshot = BillReminderSnapshot(
+            billID: billID, cardName: "账单", dueDate: date(2026, 7, 20, 9),
+            remainingAmount: 1, reminderOffsets: [0]
+        )
+        _ = await scheduler.reconcile([snapshot])
+        let originalIDs = Set(center.pending.map(\.identifier))
+        center.status = .denied
+
+        let report = await scheduler.reconcile([snapshot])
+
+        XCTAssertFalse(report.isSuccessful)
+        XCTAssertTrue(report.failures.contains { $0.stage == .authorization })
+        XCTAssertEqual(Set(center.pending.map(\.identifier)), originalIDs)
+    }
+
+    func testUndeterminedAuthorizationDoesNotReportRemindersAsScheduled() async {
+        let center = StatefulNotificationCenterClient()
+        center.status = .notDetermined
+        let scheduler = NotificationScheduler(
+            center: center,
+            calendar: calendar,
+            now: { self.date(2026, 7, 10, 9) }
+        )
+        let report = await scheduler.reconcile([
+            BillReminderSnapshot(
+                billID: UUID(), cardName: "账单", dueDate: date(2026, 7, 20, 9),
+                remainingAmount: 1, reminderOffsets: [0]
+            )
+        ])
+        XCTAssertFalse(report.isSuccessful)
+        XCTAssertTrue(report.failures.contains { $0.stage == .authorization })
+        XCTAssertTrue(center.pending.isEmpty)
+    }
+
+    func testDeniedAuthorizationStillCleansPaidBillReminders() async {
+        let billID = UUID()
+        let center = StatefulNotificationCenterClient()
+        let scheduler = NotificationScheduler(
+            center: center,
+            calendar: calendar,
+            now: { self.date(2026, 7, 1, 0) },
+            preferencesProvider: { self.prefs(overdue: .off, privacy: .full) }
+        )
+        _ = await scheduler.reconcile([
+            BillReminderSnapshot(
+                billID: billID, cardName: "账单", dueDate: date(2026, 7, 20, 9),
+                remainingAmount: 1, reminderOffsets: [0]
+            )
+        ])
+        center.status = .denied
+
+        let report = await scheduler.reconcile([], cleanupOnlyBillIDs: [billID])
+
+        XCTAssertTrue(report.isSuccessful)
+        XCTAssertTrue(center.pending.isEmpty)
+    }
+
+    func testSnoozesReserveReminderCapacityWithoutRemovingThem() async {
+        let center = StatefulNotificationCenterClient()
+        let scheduler = NotificationScheduler(
+            center: center,
+            calendar: calendar,
+            now: { self.date(2026, 7, 1, 0) },
+            preferencesProvider: { self.prefs(overdue: .off, privacy: .full) }
+        )
+        let content = UNMutableNotificationContent()
+        content.title = "账单提醒"
+        content.body = "请处理"
+        let firstSnoozeSucceeded = await scheduler.scheduleSnooze(for: UUID(), from: content)
+        let secondSnoozeSucceeded = await scheduler.scheduleSnooze(for: UUID(), from: content)
+        XCTAssertTrue(firstSnoozeSucceeded)
+        XCTAssertTrue(secondSnoozeSucceeded)
+
+        let snapshots = (0..<60).map { index in
+            BillReminderSnapshot(
+                billID: UUID(), cardName: "账单\(index)", dueDate: date(2026, 8, 1 + index, 9),
+                remainingAmount: 1, reminderOffsets: [0]
+            )
+        }
+        let report = await scheduler.reconcile(snapshots)
+
+        XCTAssertEqual(report.targetCount, 58)
+        XCTAssertEqual(report.droppedCount, 2)
+        XCTAssertEqual(center.pending.filter { $0.identifier.hasPrefix(NotificationScheduler.snoozeIdentifierPrefix) }.count, 2)
     }
 
     func testNormalReconcileNeverCallsRemoveAllPending() async {
@@ -1598,6 +1939,7 @@ final class NotificationSchedulerTests: XCTestCase {
         let center = FakeNotificationCenterClient(
             pending: [makeRequest(id: plan.identifier, title: plan.title, body: plan.body)]
         )
+        center.status = .authorized
         let scheduler = NotificationScheduler(
             center: center, calendar: calendar,
             now: { self.date(2026, 7, 1, 0) },

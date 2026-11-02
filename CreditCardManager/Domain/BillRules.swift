@@ -199,6 +199,22 @@ enum RecurrenceCalculator {
 }
 
 enum BillRules {
+    /// 账单列表先让用户看到需要处理的最近账期，避免前瞻账期把本期挤到列表下方。
+    /// 0 = 当前或逾期待处理，1 = 未来待处理，2 = 已结束（已还或跳过）。
+    static func historySortPriority(
+        amount: Decimal,
+        paid: Decimal,
+        dueDate: Date,
+        amountPending: Bool,
+        skipped: Bool,
+        now: Date,
+        calendar: Calendar
+    ) -> Int {
+        guard !skipped else { return 2 }
+        guard amountPending || remaining(amount: amount, paid: paid) > 0 else { return 2 }
+        return calendar.startOfDay(for: dueDate) <= calendar.startOfDay(for: now) ? 0 : 1
+    }
+
     static func remaining(amount: Decimal, paid: Decimal) -> Decimal {
         max(0, amount - paid)
     }
@@ -223,16 +239,22 @@ enum BillRules {
         statementDay: Int,
         dueDay: Int,
         calendar: Calendar
-    ) -> Date {
-        let monthStart = calendar.date(
+    ) -> Date? {
+        guard let monthStart = calendar.date(
             from: calendar.dateComponents([.year, .month], from: billingMonth)
-        )!
+        ) else {
+            return nil
+        }
         let offset = dueDay > statementDay ? 0 : 1
-        let targetMonth = calendar.date(byAdding: .month, value: offset, to: monthStart)!
-        let lastDay = calendar.range(of: .day, in: .month, for: targetMonth)!.count
-        var components = calendar.dateComponents([.year, .month], from: targetMonth)
-        components.day = min(dueDay, lastDay)
-        return calendar.date(from: components)!
+        guard let targetMonth = calendar.date(byAdding: .month, value: offset, to: monthStart),
+              let lastDay = calendar.range(of: .day, in: .month, for: targetMonth)?.count else {
+            return nil
+        }
+        return calendar.date(
+            byAdding: .day,
+            value: min(max(dueDay, 1), lastDay) - 1,
+            to: targetMonth
+        )
     }
 
     /// 由还款日反推出账日：还款日大于账单日则同月，否则为上一月。
@@ -240,17 +262,23 @@ enum BillRules {
         forDueDate dueDate: Date,
         statementDay: Int,
         calendar: Calendar
-    ) -> Date {
+    ) -> Date? {
         let dueDay = calendar.component(.day, from: dueDate)
-        let dueMonthStart = calendar.date(
+        guard let dueMonthStart = calendar.date(
             from: calendar.dateComponents([.year, .month], from: dueDate)
-        )!
+        ) else {
+            return nil
+        }
         let offset = dueDay > statementDay ? 0 : -1
-        let targetMonth = calendar.date(byAdding: .month, value: offset, to: dueMonthStart)!
-        let lastDay = calendar.range(of: .day, in: .month, for: targetMonth)!.count
-        var components = calendar.dateComponents([.year, .month], from: targetMonth)
-        components.day = min(max(statementDay, 1), lastDay)
-        return calendar.date(from: components)!
+        guard let targetMonth = calendar.date(byAdding: .month, value: offset, to: dueMonthStart),
+              let lastDay = calendar.range(of: .day, in: .month, for: targetMonth)?.count else {
+            return nil
+        }
+        return calendar.date(
+            byAdding: .day,
+            value: min(max(statementDay, 1), lastDay) - 1,
+            to: targetMonth
+        )
     }
 
     /// 今天起 7 个自然日内（含今天）未还金额；待补金额不计入。
@@ -259,18 +287,27 @@ enum BillRules {
         now: Date,
         calendar: Calendar
     ) -> Decimal {
-        let today = calendar.startOfDay(for: now)
-        guard let end = calendar.date(byAdding: .day, value: 7, to: today) else { return 0 }
         var total: Decimal = 0
         for snapshot in snapshots where !snapshot.skipped && !snapshot.amountPending {
             let rem = remaining(amount: snapshot.amount, paid: snapshot.paid)
             guard rem > 0 else { continue }
-            let due = calendar.startOfDay(for: snapshot.dueDate)
-            if due >= today, due <= end {
+            if isInNextSevenDays(snapshot.dueDate, now: now, calendar: calendar) {
                 total += rem
             }
         }
         return total
+    }
+
+    /// 首页「7天内待还」范围：含今天与第 7 天，共 8 个自然日期。
+    static func isInNextSevenDays(
+        _ dueDate: Date,
+        now: Date,
+        calendar: Calendar
+    ) -> Bool {
+        let today = calendar.startOfDay(for: now)
+        guard let end = calendar.date(byAdding: .day, value: 7, to: today) else { return false }
+        let due = calendar.startOfDay(for: dueDate)
+        return due >= today && due <= end
     }
 
     static func monthlyTotals(

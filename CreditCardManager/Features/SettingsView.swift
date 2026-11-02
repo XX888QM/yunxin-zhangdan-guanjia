@@ -24,6 +24,7 @@ struct SettingsView: View {
     @State private var isDeleting = false
     @State private var exportFile: BillBackupFile?
     @State private var showsImporter = false
+    @State private var showsBackupVerifier = false
     @State private var pendingImport: BillBackupDocumentModel?
     @AppStorage(AppTheme.storageKey) private var appTheme = AppTheme.system.rawValue
     @AppStorage(BudgetPreference.key) private var monthlyBudget = 0.0
@@ -100,6 +101,12 @@ struct SettingsView: View {
             ) { result in
                 handleImport(result)
             }
+            .fileImporter(
+                isPresented: $showsBackupVerifier,
+                allowedContentTypes: [.json]
+            ) { result in
+                verifyBackup(result)
+            }
             .alert(
                 "导入备份",
                 isPresented: Binding(
@@ -112,7 +119,7 @@ struct SettingsView: View {
                 Button("取消", role: .cancel) {}
             } message: { document in
                 let billCount = document.plans.reduce(0) { $0 + $1.bills.count } + document.looseBills.count
-                Text("将导入 \(document.plans.count) 个账单计划、\(billCount) 笔账单记录；已存在的会自动跳过，不会覆盖现有数据。")
+                Text("将导入 \(document.plans.count) 个账单计划、\(billCount) 笔账单记录；相同标识或账期的记录会跳过，不会覆盖本机记录。旧版备份若与本机存在无法确认的同日账期，将停止导入，数据不变。")
             }
         }
     }
@@ -133,12 +140,26 @@ struct SettingsView: View {
             }
             .accessibilityIdentifier("settings.import")
 
+            Button {
+                showsBackupVerifier = true
+            } label: {
+                Label("检查备份文件", systemImage: "checkmark.shield")
+            }
+            .accessibilityIdentifier("settings.backup.verify")
+
             LabeledContent("本机上次成功导出") {
                 Text(session.lastSuccessfulBackupAt.map {
                     $0.formatted(date: .abbreviated, time: .shortened)
                 } ?? "从未备份")
                     .accessibilityIdentifier("settings.backup.lastSuccess")
             }
+#if DEBUG
+            if ProcessInfo.processInfo.arguments.contains("-ui-testing"),
+               ProcessInfo.processInfo.arguments.contains("-ui-seed-legacy-backup-conflict") {
+                Text("测试账单数 \(bills.count)")
+                    .accessibilityIdentifier("settings.test.backupConflictBillCount")
+            }
+#endif
         } header: {
             Text("数据备份")
         } footer: {
@@ -254,6 +275,13 @@ struct SettingsView: View {
                 Label("隐私政策", systemImage: "hand.raised")
             }
             .accessibilityIdentifier("settings.privacy")
+
+            if let filingURL = URL(string: "https://beian.miit.gov.cn/") {
+                Link(destination: filingURL) {
+                    Label("陕ICP备2025060958号-13A", systemImage: "checkmark.seal")
+                }
+                .accessibilityIdentifier("settings.filing")
+            }
         }
     }
 
@@ -306,11 +334,44 @@ struct SettingsView: View {
     private func exportBackup() {
         message = nil
         do {
-            let data = try BillBackupService.exportData(modelContext: modelContext, now: Date())
+            let data = try exportBackupData()
             exportFile = BillBackupFile(data: data)
         } catch {
             message = "未生成备份。请检查账单金额、备注长度和还款流水，或确认数据量未超过导入上限后重试。"
         }
+    }
+
+    private func exportBackupData() throws -> Data {
+        let data = try BillBackupService.exportData(modelContext: modelContext, now: Date())
+#if DEBUG
+        guard ProcessInfo.processInfo.arguments.contains("-ui-testing"),
+              ProcessInfo.processInfo.arguments.contains("-ui-seed-legacy-backup-conflict") else {
+            return data
+        }
+
+        var document = try BillBackupService.decode(data)
+        document.version = 1
+        for planIndex in document.plans.indices {
+            document.plans[planIndex].scheduleEffectiveDate = nil
+            document.plans[planIndex].scheduleBaseIndex = nil
+            document.plans[planIndex].occurrenceLimit = nil
+            for billIndex in document.plans[planIndex].bills.indices {
+                document.plans[planIndex].bills[billIndex].id = UUID()
+                document.plans[planIndex].bills[billIndex].occurrenceIndex = nil
+                document.plans[planIndex].bills[billIndex].scheduledDueDate = nil
+                document.plans[planIndex].bills[billIndex].occurrenceKey = nil
+                document.plans[planIndex].bills[billIndex].createdAt = nil
+                document.plans[planIndex].bills[billIndex].updatedAt = nil
+                document.plans[planIndex].bills[billIndex].payments = nil
+            }
+        }
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        return try encoder.encode(document)
+#else
+        return data
+#endif
     }
 
     private func handleImport(_ result: Result<URL, Error>) {
@@ -337,10 +398,38 @@ struct SettingsView: View {
         }
     }
 
+    private func verifyBackup(_ result: Result<URL, Error>) {
+        message = nil
+        guard case .success(let url) = result else {
+            if case .failure(let error) = result {
+                message = fileOperationFailureMessage(
+                    error,
+                    fallback: "无法检查备份文件，请重试。"
+                )
+            }
+            return
+        }
+        let didAccess = url.startAccessingSecurityScopedResource()
+        defer { if didAccess { url.stopAccessingSecurityScopedResource() } }
+        do {
+            let document = try BillBackupService.decode(BillBackupService.readImportData(from: url))
+            let billCount = document.plans.reduce(0) { $0 + $1.bills.count } + document.looseBills.count
+            message = "备份文件格式和内容检查通过：含 \(document.plans.count) 个账单计划、\(billCount) 笔账单记录，未写入任何数据。导入时相同标识或账期会跳过；旧版备份若与本机存在无法确认的同日账期，将停止导入。"
+        } catch let error as BackupError {
+            message = error.errorDescription
+        } catch {
+            message = "无法读取该备份，请确认是本 App 导出的文件。"
+        }
+    }
+
     private func performRestore(_ document: BillBackupDocumentModel) {
         message = nil
         do {
             let added = try BillBackupService.restore(document, modelContext: modelContext)
+            let recordCount = document.plans.count
+                + document.plans.reduce(0) { $0 + $1.bills.count }
+                + document.looseBills.count
+            let skipped = max(0, recordCount - added)
             // 刚从备份文件恢复，用户手里已有备份；导入的账单保留原创建时间，不要立刻弹「还没有备份」。
             if added > 0 {
                 session.snoozeBackupReminder(until: Calendar.current.date(
@@ -358,10 +447,14 @@ struct SettingsView: View {
                     modelContext: modelContext,
                     scheduler: notificationScheduler
                 ).reconcile()
-                if reminderErrors.isSuccessful {
-                    message = added > 0 ? "已导入 \(added) 条记录。" : "没有新记录可导入（可能已存在）。"
+                if reminderErrors.isSuccessful && reminderErrors.isAtCapacity {
+                    message = "已新增 \(added) 条计划或账期记录，\(skipped) 条因相同标识或账期被跳过；\(reminderErrors.capacityDescription)"
+                } else if reminderErrors.isSuccessful {
+                    message = added > 0
+                        ? "已新增 \(added) 条计划或账期记录；\(skipped) 条因相同标识或账期被跳过，本机记录未覆盖。"
+                        : "没有新增计划或账期记录；\(skipped) 条因相同标识或账期被跳过，本机记录未覆盖。"
                 } else {
-                    message = "已导入 \(added) 条记录，但提醒未生效，请稍后重试。"
+                    message = "已新增 \(added) 条计划或账期记录，\(skipped) 条因相同标识或账期被跳过；提醒未生效，请稍后重试。"
                 }
             }
         } catch {
@@ -452,6 +545,7 @@ struct ReminderSettingsView: View {
         NotificationPrivacyMode.hideAmount.rawValue
 
     @State private var scheduledCount = 0
+    @State private var latestReport: NotificationReconcileReport?
     @State private var isUpdating = false
     @State private var message: String?
     @State private var updateGeneration = 0
@@ -549,8 +643,24 @@ struct ReminderSettingsView: View {
             }
 
             Section {
-                Text("当前已安排 \(scheduledCount) 条提醒（最多 60 条）")
+                Text("当前系统待发 \(scheduledCount) 条账单提醒（最多 60 条）")
                     .accessibilityIdentifier("notification.settings.scheduledCount")
+                if let latestReport, latestReport.isSuccessful {
+                    if latestReport.isAtCapacity {
+                        Text("本轮生成 \(latestReport.candidateCount) 条候选提醒，受 60 条上限影响，\(latestReport.droppedCount) 条提醒未安排。请定期打开 App 更新提醒。")
+                            .foregroundStyle(.secondary)
+                            .accessibilityIdentifier("notification.settings.capacity")
+                    } else {
+                        Text("本轮已核对 \(latestReport.targetCount) 条目标提醒。")
+                            .foregroundStyle(.secondary)
+                            .accessibilityIdentifier("notification.settings.reconcileResult")
+                    }
+                }
+                Button("重新同步提醒") {
+                    schedulePreferenceReconcile()
+                }
+                .disabled(isUpdating)
+                .accessibilityIdentifier("notification.settings.reconcile")
                 if isUpdating {
                     HStack {
                         ProgressView()
@@ -560,11 +670,13 @@ struct ReminderSettingsView: View {
                 }
             } header: {
                 Text("状态")
+            } footer: {
+                Text("周期计划最多提前生成 12 个未来账期，受总期数限制时可能更少。最近一期按设置提醒；新生成的更远账期最多预排一次到期前提醒，设置了账单日时最多再安排一次催填。逾期提醒只预排一段时间，待发提醒最多保留 60 条。请定期打开 App 更新账期和提醒，长期不打开可能漏掉后续提醒。“重新同步提醒”只更新已有账期。")
             }
         }
         .navigationTitle("提醒设置")
         .navigationBarTitleDisplayMode(.inline)
-        .task { await refreshScheduledCount() }
+        .task { schedulePreferenceReconcile() }
         .alert(
             "提示",
             isPresented: Binding(
@@ -592,6 +704,7 @@ struct ReminderSettingsView: View {
             ).reconcile()
             guard generation == updateGeneration else { return }
             isUpdating = false
+            latestReport = report
             await refreshScheduledCount()
             if !report.isSuccessful {
                 message = "部分提醒更新失败，请稍后重试。"

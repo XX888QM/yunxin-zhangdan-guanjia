@@ -48,6 +48,35 @@ final class BillRulesTests: XCTestCase {
         )
     }
 
+    func testHistorySortPriorityKeepsCurrentWorkAheadOfFutureAndFinishedBills() {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        let now = calendar.date(from: DateComponents(year: 2026, month: 7, day: 20))!
+        let yesterday = calendar.date(byAdding: .day, value: -1, to: now)!
+        let tomorrow = calendar.date(byAdding: .day, value: 1, to: now)!
+
+        XCTAssertEqual(BillRules.historySortPriority(
+            amount: 100, paid: 0, dueDate: yesterday, amountPending: false, skipped: false,
+            now: now, calendar: calendar
+        ), 0)
+        XCTAssertEqual(BillRules.historySortPriority(
+            amount: 0, paid: 0, dueDate: now, amountPending: true, skipped: false,
+            now: now, calendar: calendar
+        ), 0)
+        XCTAssertEqual(BillRules.historySortPriority(
+            amount: 100, paid: 0, dueDate: tomorrow, amountPending: false, skipped: false,
+            now: now, calendar: calendar
+        ), 1)
+        XCTAssertEqual(BillRules.historySortPriority(
+            amount: 100, paid: 100, dueDate: yesterday, amountPending: false, skipped: false,
+            now: now, calendar: calendar
+        ), 2)
+        XCTAssertEqual(BillRules.historySortPriority(
+            amount: 100, paid: 0, dueDate: tomorrow, amountPending: false, skipped: true,
+            now: now, calendar: calendar
+        ), 2)
+    }
+
     func testDecimalDoesNotUseBinaryFloatingPoint() {
         XCTAssertEqual(
             BillRules.remaining(
@@ -58,17 +87,41 @@ final class BillRulesTests: XCTestCase {
         )
     }
 
+    func testNewAmountsRequireCentPrecisionWhileLegacyAmountsRemainEditable() throws {
+        let legacy = Decimal(string: "1.005")!
+        XCTAssertFalse(BillInputRules.isAllowedNewAmount(legacy))
+        XCTAssertTrue(BillInputRules.isAllowedAmount(legacy))
+        XCTAssertEqual(BillInputRules.displayFractionDigits(for: legacy), 3)
+
+        XCTAssertThrowsError(try BillDraft(
+            amountText: "1.005",
+            paidAmountText: "0",
+            dueDate: Date(),
+            billingMonth: Date(),
+            note: ""
+        ).validated(card: nil))
+
+        XCTAssertNoThrow(try BillDraft(
+            amountText: "1.005",
+            paidAmountText: "0",
+            dueDate: Date(),
+            billingMonth: Date(),
+            note: "",
+            legacyAmount: legacy
+        ).validated(card: nil))
+    }
+
     func testStatementDateIsInverseOfDefaultDueDateWhenDueCrossesMonth() {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = TimeZone(secondsFromGMT: 0)!
         let billing = calendar.date(from: DateComponents(year: 2026, month: 7, day: 1))!
-        let due = BillRules.defaultDueDate(
+        let due = try! XCTUnwrap(BillRules.defaultDueDate(
             billingMonth: billing,
             statementDay: 20,
             dueDay: 8,
             calendar: calendar
-        )
-        let statement = BillRules.statementDate(forDueDate: due, statementDay: 20, calendar: calendar)
+        ))
+        let statement = try! XCTUnwrap(BillRules.statementDate(forDueDate: due, statementDay: 20, calendar: calendar))
         XCTAssertEqual(calendar.component(.month, from: statement), 7)
         XCTAssertEqual(calendar.component(.day, from: statement), 20)
         XCTAssertEqual(calendar.component(.month, from: due), 8)
@@ -79,7 +132,7 @@ final class BillRulesTests: XCTestCase {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = TimeZone(secondsFromGMT: 0)!
         let due = calendar.date(from: DateComponents(year: 2026, month: 7, day: 25))!
-        let statement = BillRules.statementDate(forDueDate: due, statementDay: 10, calendar: calendar)
+        let statement = try! XCTUnwrap(BillRules.statementDate(forDueDate: due, statementDay: 10, calendar: calendar))
         XCTAssertEqual(calendar.component(.month, from: statement), 7)
         XCTAssertEqual(calendar.component(.day, from: statement), 10)
     }
@@ -113,12 +166,12 @@ final class BillRulesTests: XCTestCase {
         XCTAssertEqual(
             calendar.component(
                 .day,
-                from: BillRules.defaultDueDate(
+                from: try! XCTUnwrap(BillRules.defaultDueDate(
                     billingMonth: month,
                     statementDay: 20,
                     dueDay: 31,
                     calendar: calendar
-                )
+                ))
             ),
             29
         )

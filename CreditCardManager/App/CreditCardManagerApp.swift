@@ -132,7 +132,9 @@ struct CreditCardManagerApp: App {
             defaults = UserDefaults(suiteName: suiteName)!
             defaults.removePersistentDomain(forName: suiteName)
             ReminderDefaults.store = defaults
-            if startLocked || enableShieldTrigger {
+            if startLocked || enableShieldTrigger
+                || arguments.contains("-ui-seed-reminder-capacity")
+                || arguments.contains("-ui-seed-legacy-backup-conflict") {
                 defaults.set(true, forKey: AppSession.hasCompletedOnboardingKey)
             }
             if startLocked {
@@ -218,6 +220,15 @@ struct CreditCardManagerApp: App {
             defaults: defaults,
             appLock: AppLockService(authentication: authentication)
         ))
+        let didRegisterBackgroundRefresh = AppBackgroundRefresh.register(
+            isUITesting: isUITesting,
+            containerProvider: { dataStore.container },
+            scheduler: notificationScheduler
+        )
+        // 受文件保护影响时不创建空库；仍请求系统下次再尝试。
+        if didRegisterBackgroundRefresh {
+            AppBackgroundRefresh.scheduleNext(isUITesting: isUITesting)
+        }
 
 #if DEBUG
         if isUITesting,
@@ -237,6 +248,16 @@ struct CreditCardManagerApp: App {
            arguments.contains("-ui-seed-sensitive-plan"),
            let container = dataStore.container {
             Self.seedSensitivePlan(in: container)
+        }
+        if isUITesting,
+           arguments.contains("-ui-seed-reminder-capacity"),
+           let container = dataStore.container {
+            Self.seedReminderCapacity(in: container)
+        }
+        if isUITesting,
+           arguments.contains("-ui-seed-legacy-backup-conflict"),
+           let container = dataStore.container {
+            Self.seedLegacyBackupConflict(in: container)
         }
 #endif
     }
@@ -363,6 +384,80 @@ struct CreditCardManagerApp: App {
         } catch {
             Logger.persistence.error(
                 "UI 测试种子数据保存失败: \(String(describing: error), privacy: .public)"
+            )
+        }
+    }
+
+    /// 仅 UI 测试：61 笔未还账单会生成超过本地待发提醒上限的候选项。
+    private static func seedReminderCapacity(in container: ModelContainer) {
+        let context = ModelContext(container)
+        let calendar = Calendar.current
+        let today = calendar.startOfDay(for: Date())
+        let dueDate = calendar.date(byAdding: .day, value: 14, to: today) ?? today
+        let billingMonth = calendar.date(
+            from: calendar.dateComponents([.year, .month], from: dueDate)
+        ) ?? dueDate
+        let bills = (0..<61).map { index in
+            Bill(
+                billingMonth: billingMonth,
+                amount: 100,
+                dueDate: dueDate,
+                title: "容量测试账单\(index + 1)",
+                category: .rent,
+                card: nil
+            )
+        }
+        insertSeedBills(bills, into: context)
+        do {
+            try context.save()
+        } catch {
+            Logger.persistence.error(
+                "UI 测试提醒容量种子保存失败: \(String(describing: error), privacy: .public)"
+            )
+        }
+    }
+
+    /// 仅 UI 测试：为 v1 备份合并冲突验收准备本机已有计划账期。
+    private static func seedLegacyBackupConflict(in container: ModelContainer) {
+        let context = ModelContext(container)
+        let calendar = Calendar.current
+        let dueDate = calendar.startOfDay(for: Date())
+        let billingMonth = calendar.date(
+            from: calendar.dateComponents([.year, .month], from: dueDate)
+        ) ?? dueDate
+        let planID = UUID(uuidString: "00000000-0000-0000-0000-0000000000C1")!
+        let plan = BillPlan(
+            id: planID,
+            title: "备份冲突测试计划",
+            kind: .life,
+            category: .rent,
+            amountMode: .fixed,
+            fixedAmount: 1_000,
+            startDate: dueDate,
+            recurrenceUnit: .month,
+            recurrenceInterval: 1,
+            isActive: false
+        )
+        let bill = Bill(
+            id: UUID(uuidString: "00000000-0000-0000-0000-0000000000C2")!,
+            billingMonth: billingMonth,
+            amount: 1_000,
+            dueDate: dueDate,
+            title: "备份冲突测试账期",
+            category: .rent,
+            occurrenceIndex: 0,
+            scheduledDueDate: dueDate,
+            occurrenceKey: Bill.occurrenceKey(planID: planID, index: 0),
+            plan: plan,
+            card: nil
+        )
+        context.insert(plan)
+        context.insert(bill)
+        do {
+            try context.save()
+        } catch {
+            Logger.persistence.error(
+                "UI 测试备份冲突种子保存失败: \(String(describing: error), privacy: .public)"
             )
         }
     }

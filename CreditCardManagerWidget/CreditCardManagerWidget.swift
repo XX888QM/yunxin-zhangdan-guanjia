@@ -375,7 +375,14 @@ private func amountText(_ bill: WidgetBillSnapshot) -> String {
 }
 
 private func currency(_ amount: Decimal) -> String {
-    "¥\(amount.formatted(.number.grouping(.automatic).precision(.fractionLength(0...2))))"
+    let text = NSDecimalNumber(decimal: amount).stringValue
+    let digits: Int
+    if let point = text.firstIndex(of: ".") {
+        digits = max(2, text.distance(from: text.index(after: point), to: text.endIndex))
+    } else {
+        digits = 2
+    }
+    return "¥\(amount.formatted(.number.grouping(.automatic).precision(.fractionLength(0...digits))))"
 }
 
 private func dueText(from date: Date, to dueDate: Date) -> String {

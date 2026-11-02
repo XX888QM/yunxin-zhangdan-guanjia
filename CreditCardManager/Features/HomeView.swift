@@ -22,6 +22,7 @@ struct HomeView: View {
     @State private var editAmountBill: Bill?
     @State private var fillAmountBill: Bill?
     @State private var navigateBill: Bill?
+    @State private var showsNextSevenDays = false
     @State private var actionMessage: String?
 
     /// 待办只展示逾期和本月账期；未来月份仍保留在账单详情中供提醒与后续处理。
@@ -56,21 +57,23 @@ struct HomeView: View {
         dashboardSummary.allOutstanding
     }
 
-    /// 今天起 7 个自然日（含今天）的未还金额；跨月也算，待补不计入。
+    /// 与首页「7天内待还」相同的统计范围：含今天与第 7 天，跨月也算，待补不计入。
+    private var nextSevenDaysBills: [Bill] {
+        let calendar = Calendar.current
+        let now = Date()
+        return bills.filter {
+            !$0.isSkipped
+                && !$0.amountPending
+                && BillRules.remaining(amount: $0.amount, paid: $0.paidAmount) > 0
+                && BillRules.isInNextSevenDays($0.dueDate, now: now, calendar: calendar)
+        }
+        .sorted { $0.dueDate < $1.dueDate }
+    }
+
     private var nextSevenDaysOutstanding: Decimal {
-        BillRules.nextSevenDaysOutstanding(
-            snapshots: bills.map {
-                DashboardBillSnapshot(
-                    amount: $0.amount,
-                    paid: $0.paidAmount,
-                    dueDate: $0.dueDate,
-                    amountPending: $0.amountPending,
-                    skipped: $0.isSkipped
-                )
-            },
-            now: Date(),
-            calendar: .current
-        )
+        nextSevenDaysBills.reduce(0) {
+            $0 + BillRules.remaining(amount: $1.amount, paid: $1.paidAmount)
+        }
     }
 
     private var nextBill: Bill? {
@@ -126,7 +129,8 @@ struct HomeView: View {
                         overdueOutstanding: dashboardSummary.overdueOutstanding,
                         nextSevenDaysOutstanding: nextSevenDaysOutstanding,
                         pendingAmountCount: dashboardSummary.pendingAmountCount,
-                        nextBill: nextBill
+                        nextBill: nextBill,
+                        onOpenNextSevenDays: { showsNextSevenDays = true }
                     )
                     if notificationStatus == .denied {
                         notificationWarning
@@ -177,6 +181,12 @@ struct HomeView: View {
             }
             .sheet(item: $fillAmountBill) { bill in
                 PendingAmountFillSheet(bill: bill, notificationScheduler: notificationScheduler)
+            }
+            .sheet(isPresented: $showsNextSevenDays) {
+                NextSevenDaysBillsView(
+                    bills: nextSevenDaysBills,
+                    notificationScheduler: notificationScheduler
+                )
             }
 #if DEBUG
             .onAppear {
@@ -401,6 +411,7 @@ private struct DashboardSummaryHeader: View {
     let nextSevenDaysOutstanding: Decimal
     let pendingAmountCount: Int
     let nextBill: Bill?
+    let onOpenNextSevenDays: () -> Void
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
@@ -464,7 +475,12 @@ private struct DashboardSummaryHeader: View {
     @ViewBuilder
     private var amounts: some View {
         amountBlock("本月及逾期", allOutstanding, "dashboard.outstanding")
-        amountBlock("7天内待还", nextSevenDaysOutstanding, "dashboard.nextSevenDays")
+        Button(action: onOpenNextSevenDays) {
+            amountBlock("7天内待还", nextSevenDaysOutstanding, "dashboard.nextSevenDays")
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("dashboard.nextSevenDays.open")
+        .accessibilityHint("查看未来 7 天内待还账期")
     }
 
     private func amountBlock(_ title: String, _ amount: Decimal, _ identifier: String) -> some View {
@@ -509,6 +525,80 @@ private struct DashboardSummaryHeader: View {
         default: "\(days) 天后到期"
         }
         return "\(bill.displayName) · \(countdown)"
+    }
+}
+
+private struct NextSevenDaysBillsView: View {
+    let bills: [Bill]
+    let notificationScheduler: NotificationScheduler
+    @Environment(\.dismiss) private var dismiss
+
+    private var dateRangeText: String {
+        let calendar = Calendar.current
+        let today = calendar.startOfDay(for: Date())
+        let end = calendar.date(byAdding: .day, value: 7, to: today) ?? today
+        return "\(today.formatted(.dateTime.month().day())) 至 \(end.formatted(.dateTime.month().day()))"
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    Text("含今天和第 7 天，跨月账期也会显示；待补金额不计入。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    Text(dateRangeText)
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .accessibilityIdentifier("home.nextSevenDays.range")
+                }
+
+                Section("共 \(bills.count) 笔") {
+                    ForEach(bills) { bill in
+                        NavigationLink {
+                            BillOccurrenceDetailView(
+                                bill: bill,
+                                notificationScheduler: notificationScheduler
+                            )
+                        } label: {
+                            HStack(spacing: 12) {
+                                BillCategoryIcon(category: bill.category, size: 40)
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(bill.displayName)
+                                        .foregroundStyle(.primary)
+                                    Text(bill.dueDate.formatted(.dateTime.month().day().weekday()))
+                                        .font(.footnote)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                VStack(alignment: .trailing, spacing: 4) {
+                                    Text(currency(BillRules.remaining(amount: bill.amount, paid: bill.paidAmount)))
+                                        .foregroundStyle(.primary)
+                                    Text(BillRules.status(
+                                        amount: bill.amount,
+                                        paid: bill.paidAmount,
+                                        dueDate: bill.dueDate,
+                                        now: Date(),
+                                        calendar: .current
+                                    ).title)
+                                        .font(.footnote)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                        .accessibilityIdentifier("home.nextSevenDays.row")
+                    }
+                }
+            }
+            .navigationTitle("7天内待还")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }
+                        .accessibilityIdentifier("home.nextSevenDays.close")
+                }
+            }
+        }
     }
 }
 
@@ -1006,13 +1096,13 @@ private func chartCurrency(_ value: Double) -> String {
 private func currency(_ amount: Decimal) -> String {
     amount.formatted(
         .currency(code: "CNY")
-            .precision(.fractionLength(0...2))
+            .precision(.fractionLength(0...BillInputRules.displayFractionDigits(for: amount)))
             .locale(Locale(identifier: "zh_CN"))
     )
 }
 
 private func spokenCurrency(_ amount: Decimal) -> String {
-    "人民币 \(amount.formatted(.number.precision(.fractionLength(0...2)))) 元"
+    "人民币 \(amount.formatted(.number.precision(.fractionLength(0...BillInputRules.displayFractionDigits(for: amount))))) 元"
 }
 
 private extension BillStatus {

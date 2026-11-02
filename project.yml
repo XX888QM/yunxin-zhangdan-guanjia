@@ -8,8 +8,8 @@ options:
     iOS: "17.0"
 settings:
   base:
-    MARKETING_VERSION: "1.0.7"
-    CURRENT_PROJECT_VERSION: "10"
+    MARKETING_VERSION: "1.0.8"
+    CURRENT_PROJECT_VERSION: "12"
     SWIFT_VERSION: "6.0"
     CODE_SIGN_STYLE: Automatic
     DEVELOPMENT_TEAM: GQ88TJ8DVY
@@ -32,6 +32,10 @@ targets:
               - ccm
         ITSAppUsesNonExemptEncryption: false
         NSFaceIDUsageDescription: 用于通过 Face ID 保护您在本机保存的账单信息
+        BGTaskSchedulerPermittedIdentifiers:
+          - com.yunxin.creditcardmanager.refresh
+        UIBackgroundModes:
+          - fetch
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: true
           UISceneConfigurations: {}
@@ -39,7 +43,9 @@ targets:
         UISupportedInterfaceOrientations~iphone:
           - UIInterfaceOrientationPortrait
     sources:
-      - CreditCardManager
+      - path: CreditCardManager
+        excludes:
+          - "**/*.local.md"
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.yunxin.creditcardmanager
@@ -64,7 +70,9 @@ targets:
         NSExtension:
           NSExtensionPointIdentifier: com.apple.widgetkit-extension
     sources:
-      - CreditCardManagerWidget
+      - path: CreditCardManagerWidget
+        excludes:
+          - "**/*.local.md"
       - CreditCardManager/Shared/WidgetSnapshotStore.swift
       - path: CreditCardManager/Resources/PrivacyInfo.xcprivacy
         buildPhase: resources
@@ -103,7 +111,9 @@ targets:
     type: bundle.ui-testing
     platform: iOS
     sources:
-      - CreditCardManagerUITests
+      - path: CreditCardManagerUITests
+        excludes:
+          - "**/*.local.md"
     settings:
       base:
         GENERATE_INFOPLIST_FILE: YES

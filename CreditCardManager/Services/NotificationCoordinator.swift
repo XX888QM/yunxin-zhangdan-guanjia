@@ -226,6 +226,8 @@ private struct PlanFieldSnapshot {
 struct BillPlanCoordinator {
     static let maximumNewOccurrencesPerPlan = 2_000
     static let maximumNewOccurrencesPerOperation = 5_000
+    /// 离线时仍有可供通知系统选择的后续账期；通知实际数量仍受系统待发上限约束。
+    static let futureOccurrenceCount = 12
 
     struct GenerationProjection {
         let firstSourceIndex: Int
@@ -237,7 +239,7 @@ struct BillPlanCoordinator {
     var calendar: Calendar = .current
     var now: () -> Date = Date.init
 
-    /// 补齐从规则生效日到今天的全部账期，并额外保留最近一个未来账期。
+    /// 补齐从规则生效日到今天的全部账期，并保留最多 12 个未来账期。
     /// occurrenceKey 是幂等边界；任何已存在账期（含逾期、已还、部分还款、编辑、跳过）都不会删除，
     /// 也不会改写其身份——reconcile 只插入缺失账期。save 失败整体 rollback，不给 autosave 留脏 insert。
     /// `save` 便于测试注入失败。
@@ -251,7 +253,8 @@ struct BillPlanCoordinator {
             billsByPlan[planID, default: []].append(bill)
         }
         let today = calendar.startOfDay(for: now())
-        var projectedTotal = 0
+        var baselineTotal = 0
+        var baselineByPlan: [UUID: GenerationProjection] = [:]
         for plan in plans {
             let planBills = billsByPlan[plan.id] ?? []
             guard hasLegalOccurrenceIdentity(planBills, plan: plan),
@@ -263,15 +266,43 @@ struct BillPlanCoordinator {
                     occurrenceLimit: plan.occurrenceLimit,
                     existingOccurrenceIndexes: Set(planBills.map(\.occurrenceIndex)),
                     today: today,
-                    calendar: calendar
+                    calendar: calendar,
+                    futureOccurrenceCount: 1
                   ) else { continue }
-            let (nextTotal, overflow) = projectedTotal.addingReportingOverflow(
+            let (nextTotal, overflow) = baselineTotal.addingReportingOverflow(
                 projection.missingCount
             )
-            guard !overflow, nextTotal <= Self.maximumNewOccurrencesPerOperation else {
+            guard !overflow,
+                  projection.missingCount <= Self.maximumNewOccurrencesPerPlan,
+                  nextTotal <= Self.maximumNewOccurrencesPerOperation else {
                 throw ScheduleIntegrityError.generationLimitExceeded(planID: plan.id)
             }
-            projectedTotal = nextTotal
+            baselineTotal = nextTotal
+            baselineByPlan[plan.id] = projection
+        }
+
+        var remainingFutureBudget = Self.maximumNewOccurrencesPerOperation - baselineTotal
+        var projectionsByPlan = baselineByPlan
+        for plan in plans.sorted(by: { $0.id.uuidString < $1.id.uuidString }) {
+            guard let baseline = baselineByPlan[plan.id] else { continue }
+            let planBills = billsByPlan[plan.id] ?? []
+            let maximumMissing = min(
+                Self.maximumNewOccurrencesPerPlan,
+                baseline.missingCount + remainingFutureBudget
+            )
+            guard let projection = try Self.bestEffortFutureProjection(
+                planID: plan.id,
+                rule: plan.recurrenceRule,
+                scheduleEffectiveDate: plan.scheduleEffectiveDate,
+                scheduleBaseIndex: plan.scheduleBaseIndex,
+                occurrenceLimit: plan.occurrenceLimit,
+                existingOccurrenceIndexes: Set(planBills.map(\.occurrenceIndex)),
+                today: today,
+                calendar: calendar,
+                maximumMissingCount: maximumMissing
+            ) else { continue }
+            remainingFutureBudget -= projection.missingCount - baseline.missingCount
+            projectionsByPlan[plan.id] = projection
         }
 
         do {
@@ -280,7 +311,8 @@ struct BillPlanCoordinator {
                 changed = try ensureOccurrences(
                     for: plan,
                     existing: billsByPlan[plan.id] ?? [],
-                    today: today
+                    today: today,
+                    projection: projectionsByPlan[plan.id]
                 ) || changed
             }
             guard changed else { return }
@@ -428,7 +460,8 @@ struct BillPlanCoordinator {
     private func ensureOccurrences(
         for plan: BillPlan,
         existing: [Bill],
-        today: Date
+        today: Date,
+        projection suppliedProjection: GenerationProjection? = nil
     ) throws -> Bool {
         guard plan.isActive else { return false }
         // reconcile 只校验身份 + 插入缺失账期，不再按当前规则猜测修复历史账单（那会让改过规则的
@@ -440,16 +473,23 @@ struct BillPlanCoordinator {
             return false
         }
         var existingIndexes = Set(existing.map(\.occurrenceIndex))
-        guard let projection = try Self.generationProjection(
-            planID: plan.id,
-            rule: plan.recurrenceRule,
-            scheduleEffectiveDate: plan.scheduleEffectiveDate,
-            scheduleBaseIndex: plan.scheduleBaseIndex,
-            occurrenceLimit: plan.occurrenceLimit,
-            existingOccurrenceIndexes: existingIndexes,
-            today: today,
-            calendar: calendar
-        ) else { return false }
+        let projection: GenerationProjection
+        if let suppliedProjection {
+            projection = suppliedProjection
+        } else {
+            guard let generatedProjection = try Self.bestEffortFutureProjection(
+                planID: plan.id,
+                rule: plan.recurrenceRule,
+                scheduleEffectiveDate: plan.scheduleEffectiveDate,
+                scheduleBaseIndex: plan.scheduleBaseIndex,
+                occurrenceLimit: plan.occurrenceLimit,
+                existingOccurrenceIndexes: existingIndexes,
+                today: today,
+                calendar: calendar,
+                maximumMissingCount: Self.maximumNewOccurrencesPerPlan
+            ) else { return false }
+            projection = generatedProjection
+        }
         let timestamp = now()
         var changed = false
         for sourceIndex in projection.sourceIndexes {
@@ -485,7 +525,8 @@ struct BillPlanCoordinator {
         occurrenceLimit: Int? = nil,
         existingOccurrenceIndexes: Set<Int>,
         today: Date,
-        calendar: Calendar
+        calendar: Calendar,
+        futureOccurrenceCount: Int = Self.futureOccurrenceCount
     ) throws -> GenerationProjection? {
         if rule.unit == .none, !existingOccurrenceIndexes.isEmpty { return nil }
         let lowerBound = max(rule.startDate, scheduleEffectiveDate)
@@ -505,7 +546,14 @@ struct BillPlanCoordinator {
                 onOrAfter: tomorrow,
                 calendar: calendar
             ) else { return nil }
-            lastSourceIndex = max(firstSourceIndex, nextFutureIndex)
+            let firstFutureSourceIndex = max(firstSourceIndex, nextFutureIndex)
+            let (lastFutureIndex, overflow) = firstFutureSourceIndex.addingReportingOverflow(
+                max(1, futureOccurrenceCount) - 1
+            )
+            guard !overflow else {
+                throw ScheduleIntegrityError.generationLimitExceeded(planID: planID)
+            }
+            lastSourceIndex = lastFutureIndex
         }
         // 总期数按计划内 occurrenceIndex 计：本段从 scheduleBaseIndex 起，最多还能生成 limit - base 期。
         var cappedLastSourceIndex = lastSourceIndex
@@ -532,6 +580,54 @@ struct BillPlanCoordinator {
             sourceIndexes: sourceIndexes,
             missingCount: missingCount
         )
+    }
+
+    /// 历史和最近未来一期必须优先生成；剩余额度才用于前瞻，避免旧数据因新增前瞻被拒绝恢复。
+    static func bestEffortFutureProjection(
+        planID: UUID,
+        rule: RecurrenceRule,
+        scheduleEffectiveDate: Date,
+        scheduleBaseIndex: Int,
+        occurrenceLimit: Int? = nil,
+        existingOccurrenceIndexes: Set<Int>,
+        today: Date,
+        calendar: Calendar,
+        maximumMissingCount: Int
+    ) throws -> GenerationProjection? {
+        guard let baseline = try generationProjection(
+            planID: planID,
+            rule: rule,
+            scheduleEffectiveDate: scheduleEffectiveDate,
+            scheduleBaseIndex: scheduleBaseIndex,
+            occurrenceLimit: occurrenceLimit,
+            existingOccurrenceIndexes: existingOccurrenceIndexes,
+            today: today,
+            calendar: calendar,
+            futureOccurrenceCount: 1
+        ) else { return nil }
+        guard baseline.missingCount <= maximumMissingCount else {
+            throw ScheduleIntegrityError.generationLimitExceeded(planID: planID)
+        }
+        for count in stride(from: Self.futureOccurrenceCount, through: 1, by: -1) {
+            do {
+                guard let candidate = try generationProjection(
+                    planID: planID,
+                    rule: rule,
+                    scheduleEffectiveDate: scheduleEffectiveDate,
+                    scheduleBaseIndex: scheduleBaseIndex,
+                    occurrenceLimit: occurrenceLimit,
+                    existingOccurrenceIndexes: existingOccurrenceIndexes,
+                    today: today,
+                    calendar: calendar,
+                    futureOccurrenceCount: count
+                ), candidate.missingCount <= maximumMissingCount else { continue }
+                return candidate
+            } catch is ScheduleIntegrityError {
+                // 前瞻超出预算时继续缩短；已在上方单独保证基线不被牺牲。
+                continue
+            }
+        }
+        return baseline
     }
 
     /// 合法的计划账期身份：occurrenceKey 必须等于 `<planID>:<occurrenceIndex>`。
@@ -573,10 +669,15 @@ enum NotificationLifecycle {
             )
             userMessage = (error as? ScheduleIntegrityError)?.errorDescription
         }
-        _ = await NotificationCoordinator(
+        let report = await NotificationCoordinator(
             modelContext: modelContext,
             scheduler: scheduler
         ).reconcile()
+        if !report.isSuccessful, userMessage == nil {
+            userMessage = "部分提醒未同步，请在「我的」→「提醒设置」中重新同步。"
+        } else if report.isAtCapacity, userMessage == nil {
+            userMessage = report.capacityDescription
+        }
         return userMessage
     }
 }

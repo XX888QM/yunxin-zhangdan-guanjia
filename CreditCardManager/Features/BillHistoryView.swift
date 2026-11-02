@@ -8,6 +8,7 @@ struct BillHistoryView: View {
 
     @State private var searchText = ""
     @State private var filter: BillHistoryFilter = .all
+    @State private var categoryFilter: BillHistoryCategoryFilter = .all
     @State private var showsAddBill = false
     @State private var displayMode: BillHistoryDisplayMode = .list
     @State private var calendarMonth = Date()
@@ -17,12 +18,36 @@ struct BillHistoryView: View {
     @State private var routeMessage: String?
 
     private var filteredBills: [Bill] {
-        bills.filter { bill in
+        let calendar = Calendar.current
+        let now = Date()
+        return bills.compactMap { bill -> (bill: Bill, priority: Int)? in
             let matchesSearch = searchText.isEmpty
                 || bill.displayName.localizedCaseInsensitiveContains(searchText)
                 || (bill.note?.localizedCaseInsensitiveContains(searchText) == true)
-            return matchesSearch && filter.matches(bill)
+            guard matchesSearch && filter.matches(bill) && categoryFilter.matches(bill) else {
+                return nil
+            }
+            return (
+                bill,
+                BillRules.historySortPriority(
+                    amount: bill.amount,
+                    paid: bill.paidAmount,
+                    dueDate: bill.dueDate,
+                    amountPending: bill.amountPending,
+                    skipped: bill.isSkipped,
+                    now: now,
+                    calendar: calendar
+                )
+            )
         }
+        .sorted { lhs, rhs in
+            if lhs.priority != rhs.priority { return lhs.priority < rhs.priority }
+            if lhs.bill.dueDate != rhs.bill.dueDate {
+                return lhs.priority < 2 ? lhs.bill.dueDate < rhs.bill.dueDate : lhs.bill.dueDate > rhs.bill.dueDate
+            }
+            return lhs.bill.id.uuidString < rhs.bill.id.uuidString
+        }
+        .map(\.bill)
     }
 
     var body: some View {
@@ -36,6 +61,14 @@ struct BillHistoryView: View {
                     }
                     .pickerStyle(.menu)
                     .accessibilityIdentifier("bills.filter")
+
+                    Picker("账单分类", selection: $categoryFilter) {
+                        ForEach(BillHistoryCategoryFilter.allCases) { item in
+                            Text(item.title).tag(item)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .accessibilityIdentifier("bills.categoryFilter")
 
                     Picker("显示方式", selection: $displayMode) {
                         ForEach(BillHistoryDisplayMode.allCases) { mode in
@@ -144,7 +177,7 @@ struct BillHistoryView: View {
     }
 
     private var emptyState: some View {
-        let isTrulyEmpty = searchText.isEmpty && filter == .all
+        let isTrulyEmpty = searchText.isEmpty && filter == .all && categoryFilter == .all
         return VStack(spacing: 12) {
             ContentUnavailableView(
                 isTrulyEmpty ? "还没有账单" : "没有符合条件的账单",
@@ -158,6 +191,7 @@ struct BillHistoryView: View {
             if !isTrulyEmpty {
                 Button("显示全部账单") {
                     filter = .all
+                    categoryFilter = .all
                     searchText = ""
                 }
                 .buttonStyle(.bordered)
@@ -294,6 +328,24 @@ private enum BillHistoryFilter: String, CaseIterable, Identifiable {
         case .paid: !bill.isSkipped && !bill.amountPending && remaining == 0
         case .skipped: bill.isSkipped
         }
+    }
+}
+
+private enum BillHistoryCategoryFilter: String, CaseIterable, Identifiable {
+    case all, creditCard, phone, broadband, rent, property, insurance, mortgage, carLoan, custom
+
+    var id: Self { self }
+
+    var title: String {
+        category?.title ?? "全部分类"
+    }
+
+    func matches(_ bill: Bill) -> Bool {
+        category == nil || bill.category == category
+    }
+
+    private var category: BillCategory? {
+        BillCategory(rawValue: rawValue)
     }
 }
 
@@ -551,6 +603,8 @@ struct BillOccurrenceDetailView: View {
                     .voidAndReconcile(payment, notificationScheduler: notificationScheduler)
                 if result.postSaveReport.scheduleErrorMessage != nil {
                     message = "还款已撤销，但账期更新失败，重开 App 会自动补上。"
+                } else if result.postSaveReport.notificationReport.isSuccessful && result.postSaveReport.notificationReport.isAtCapacity {
+                    message = "还款已撤销，但\(result.postSaveReport.notificationReport.capacityDescription)"
                 } else if !result.postSaveReport.notificationReport.isSuccessful {
                     message = "还款已撤销，提醒未生效。"
                 }
@@ -652,8 +706,9 @@ private struct PaymentRecordEditSheet: View {
 
     private func save() {
         errorMessage = nil
-        guard let amount = BillInputRules.decimal(from: amountText), amount > 0 else {
-            errorMessage = "请输入大于 0 的还款金额"
+        guard let amount = BillInputRules.decimal(from: amountText), amount > 0,
+              (BillInputRules.isAllowedNewAmount(amount) || amount == payment.amount) else {
+            errorMessage = "请输入大于 0 的还款金额，最多保留两位小数"
             return
         }
         isSaving = true
@@ -670,6 +725,8 @@ private struct PaymentRecordEditSheet: View {
                     )
                 if result.postSaveReport.scheduleErrorMessage != nil {
                     errorMessage = "还款已保存，但账期更新失败，重开 App 会自动补上。"
+                } else if result.postSaveReport.notificationReport.isSuccessful && result.postSaveReport.notificationReport.isAtCapacity {
+                    errorMessage = "还款已保存，但\(result.postSaveReport.notificationReport.capacityDescription)"
                 } else if !result.postSaveReport.notificationReport.isSuccessful {
                     errorMessage = "还款已保存，提醒未生效。"
                 } else {
@@ -726,11 +783,11 @@ private extension Bill {
 private func historyCurrency(_ amount: Decimal) -> String {
     amount.formatted(
         .currency(code: "CNY")
-            .precision(.fractionLength(0...2))
+            .precision(.fractionLength(0...BillInputRules.displayFractionDigits(for: amount)) )
             .locale(Locale(identifier: "zh_CN"))
     )
 }
 
 private func historySpokenCurrency(_ amount: Decimal) -> String {
-    "人民币 \(amount.formatted(.number.precision(.fractionLength(0...2)))) 元"
+    "人民币 \(amount.formatted(.number.precision(.fractionLength(0...BillInputRules.displayFractionDigits(for: amount))))) 元"
 }

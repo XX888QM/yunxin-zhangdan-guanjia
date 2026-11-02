@@ -42,6 +42,53 @@ final class BillEntryUITests: XCTestCase {
     }
 
     @MainActor
+    func testHistoryCanFilterByCategory() {
+        let app = launchCompletedApp(arguments: ["-ui-testing", "-ui-seed-dashboard"])
+        app.tabBars.buttons["账单"].tap()
+
+        let categoryFilter = app.descendants(matching: .any)
+            .matching(identifier: "bills.categoryFilter")
+            .firstMatch
+        XCTAssertTrue(categoryFilter.waitForExistence(timeout: 5))
+        categoryFilter.tap()
+        app.buttons["房租"].tap()
+
+        let rows = app.descendants(matching: .any).matching(identifier: "bills.row")
+        XCTAssertEqual(rows.count, 1)
+        XCTAssertTrue(app.staticTexts["房租"].exists)
+        XCTAssertFalse(app.staticTexts["日常卡"].exists)
+        let screenshot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        screenshot.name = "账单分类筛选结果"
+        screenshot.lifetime = .keepAlways
+        add(screenshot)
+    }
+
+    @MainActor
+    func testNextSevenDaysSummaryOpensMatchingBillDetails() {
+        let app = launchCompletedApp(arguments: ["-ui-testing", "-ui-seed-dashboard"])
+
+        let summary = app.buttons["dashboard.nextSevenDays.open"]
+        XCTAssertTrue(summary.waitForExistence(timeout: 5))
+        summary.tap()
+
+        XCTAssertTrue(app.navigationBars["7天内待还"].waitForExistence(timeout: 5))
+        let rows = app.descendants(matching: .any)
+            .matching(identifier: "home.nextSevenDays.row")
+        XCTAssertEqual(rows.count, 1)
+        let screenshot = XCTAttachment(screenshot: app.screenshot())
+        screenshot.name = "7天内待还明细"
+        screenshot.lifetime = .keepAlways
+        add(screenshot)
+        rows.firstMatch.tap()
+
+        XCTAssertTrue(app.staticTexts["本期概览"].waitForExistence(timeout: 5))
+        app.navigationBars.buttons.firstMatch.tap()
+        XCTAssertTrue(app.navigationBars["7天内待还"].waitForExistence(timeout: 5))
+        app.buttons["home.nextSevenDays.close"].tap()
+        XCTAssertTrue(app.tabBars.buttons["待办"].waitForExistence(timeout: 5))
+    }
+
+    @MainActor
     func testHomeOccurrenceOpensSinglePeriodAndCanManageItsPlan() {
         let app = launchCompletedApp(arguments: ["-ui-testing", "-ui-seed-multiple-occurrences"])
         app.tabBars.buttons["待办"].tap()
@@ -90,7 +137,9 @@ final class BillEntryUITests: XCTestCase {
         app.buttons.matching(identifier: "plan.list.row").firstMatch.tap()
         let occurrences = app.descendants(matching: .any).matching(identifier: "plan.detail.instance")
         XCTAssertGreaterThanOrEqual(occurrences.count, 2, "重复计划需包含下一个未来账期")
-        occurrences.firstMatch.tap()
+        let futureOccurrence = occurrences.element(boundBy: 1)
+        XCTAssertTrue(futureOccurrence.waitForExistence(timeout: 5))
+        futureOccurrence.tap()
         XCTAssertTrue(app.staticTexts["本期概览"].waitForExistence(timeout: 5), "点开计划未来账期应进入单期详情")
 
         let managePlan = app.descendants(matching: .any).matching(identifier: "bill.occurrence.managePlan").firstMatch

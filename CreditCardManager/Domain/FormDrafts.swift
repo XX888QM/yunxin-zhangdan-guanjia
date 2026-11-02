@@ -17,6 +17,22 @@ enum BillInputRules {
         amount.isFinite && amount >= 0 && amount <= maximumAmount
     }
 
+    /// 新录入金额以人民币分为最小单位；历史数据仍可按原精度读取、导出和结清。
+    static func isAllowedNewAmount(_ amount: Decimal) -> Bool {
+        guard isAllowedAmount(amount) else { return false }
+        var value = amount
+        var rounded = Decimal()
+        NSDecimalRound(&rounded, &value, 2, .plain)
+        return rounded == amount
+    }
+
+    /// 旧版数据可能已有超过两位的小数，展示时不能把未结清零头四舍五入成 0。
+    static func displayFractionDigits(for amount: Decimal) -> Int {
+        let text = NSDecimalNumber(decimal: amount).stringValue
+        guard let point = text.firstIndex(of: ".") else { return 2 }
+        return max(2, text.distance(from: text.index(after: point), to: text.endIndex))
+    }
+
     static func validatedNote(_ raw: String) throws -> String? {
         let note = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard note.count <= maximumNoteLength else {
@@ -39,6 +55,7 @@ enum ValidationError: Error, Equatable {
     case invalidRecurrenceInterval
     case invalidReminderTime
     case invalidOccurrenceLimit
+    case invalidDate
 }
 
 struct BillDraft {
@@ -47,6 +64,7 @@ struct BillDraft {
     var dueDate: Date?
     var billingMonth: Date
     var note: String
+    var legacyAmount: Decimal? = nil
 
     func validated(card: CreditCard?) throws -> (
         billingMonth: Date,
@@ -60,26 +78,39 @@ struct BillDraft {
         }
         let paidAmount = try paidAmountText.optionalDecimal() ?? 0
         guard amount >= 0, paidAmount >= 0 else { throw ValidationError.negativeAmount }
-        guard BillInputRules.isAllowedAmount(amount) else { throw ValidationError.invalidAmount }
+        guard BillInputRules.isAllowedNewAmount(amount) || amount == legacyAmount else {
+            throw ValidationError.invalidAmount
+        }
         guard paidAmount <= amount else { throw ValidationError.paidAmountExceedsAmount }
 
         let calendar = Calendar.current
-        let billingMonth = calendar.date(
+        guard let billingMonth = calendar.date(
             from: calendar.dateComponents([.year, .month], from: billingMonth)
-        )!
+        ) else {
+            throw ValidationError.invalidDate
+        }
+        let resolvedDueDate: Date
+        if let dueDate {
+            resolvedDueDate = dueDate
+        } else if let card {
+            guard let dueDate = BillRules.defaultDueDate(
+                billingMonth: billingMonth,
+                statementDay: card.statementDay,
+                dueDay: card.dueDay,
+                calendar: calendar
+            ) else {
+                throw ValidationError.invalidDate
+            }
+            resolvedDueDate = dueDate
+        } else {
+            resolvedDueDate = billingMonth
+        }
 
         return (
             billingMonth,
             amount,
             paidAmount,
-            dueDate ?? card.map {
-                BillRules.defaultDueDate(
-                    billingMonth: billingMonth,
-                    statementDay: $0.statementDay,
-                    dueDay: $0.dueDay,
-                    calendar: calendar
-                )
-            } ?? billingMonth,
+            resolvedDueDate,
             try BillInputRules.validatedNote(note)
         )
     }
@@ -117,6 +148,7 @@ struct BillPlanDraft {
     var cardID: UUID?
     var note: String
     var occurrenceLimitText: String = ""
+    var legacyFixedAmount: Decimal? = nil
 
     func validated() throws -> BillPlanValues {
         let cleanTitle = try SensitiveReferenceFormatter.validateTitle(title)
@@ -126,7 +158,9 @@ struct BillPlanDraft {
         let parsedAmount = try amountText.optionalDecimal()
         if amountMode == .fixed, parsedAmount == nil { throw ValidationError.invalidAmount }
         if let parsedAmount, parsedAmount < 0 { throw ValidationError.negativeAmount }
-        if let parsedAmount, !BillInputRules.isAllowedAmount(parsedAmount) {
+        if let parsedAmount,
+           !BillInputRules.isAllowedNewAmount(parsedAmount),
+           parsedAmount != legacyFixedAmount {
             throw ValidationError.invalidAmount
         }
         guard (0...23).contains(reminderHour), (0...59).contains(reminderMinute) else {

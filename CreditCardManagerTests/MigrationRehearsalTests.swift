@@ -41,7 +41,7 @@ final class MigrationRehearsalTests: XCTestCase {
             let storeURL = directory.appendingPathComponent("default.store")
             try FileManager.default.copyItem(at: source, to: storeURL)
 
-            let expectedAfterCount = 12
+            let expectedAfterCount = 34
             var occurrenceKeysAfter: Set<String> = []
             var editedDueDateBefore = Date.distantPast
             var partialPaidAmountBefore: Decimal = -1
@@ -95,7 +95,7 @@ final class MigrationRehearsalTests: XCTestCase {
                 let after = try context.fetch(FetchDescriptor<Bill>())
                 let afterPlans = try context.fetch(FetchDescriptor<BillPlan>())
                 XCTAssertEqual(afterPlans.count, 2, "reconcile 后计划数仍为 2")
-                XCTAssertEqual(after.count, expectedAfterCount, "reconcile 后账单数应为 12")
+                XCTAssertEqual(after.count, expectedAfterCount, "reconcile 后账单数应包含前瞻期")
                 assertUniqueNonEmptyOccurrenceKeys(after)
                 occurrenceKeysAfter = Set(after.map(\.occurrenceKey))
 
@@ -107,27 +107,26 @@ final class MigrationRehearsalTests: XCTestCase {
                 XCTAssertEqual(partialAfter.note, partialNoteBefore)
                 XCTAssertEqual(partialAfter.category, partialCategoryBefore)
 
-                assertExactPlanPeriods(
-                    bills: after,
-                    planID: rentPlanID,
-                    expectedDays: [
-                        "2026-03-15", "2026-04-15", "2026-05-15",
-                        "2026-06-15", "2026-07-17", "2026-08-15",
-                    ],
-                    label: "房租"
+                let rentBills = after.filter { $0.plan?.id == rentPlanID }
+                XCTAssertEqual(rentBills.count, 17)
+                XCTAssertEqual(
+                    Set(rentBills.filter { $0.dueDate <= self.date(2026, 7, 24) }.map { self.day($0.dueDate) }),
+                    ["2026-03-15", "2026-04-15", "2026-05-15", "2026-06-15", "2026-07-17"],
+                    "已有房租账期不得被前瞻生成改写"
                 )
-                assertExactPlanPeriods(
-                    bills: after,
-                    planID: broadbandPlanID,
-                    expectedDays: [
-                        "2026-03-10", "2026-04-10", "2026-05-10",
-                        "2026-07-10", "2026-09-10",
-                    ],
-                    label: "宽带"
+                XCTAssertEqual(rentBills.filter { $0.dueDate > self.date(2026, 7, 24) }.count, BillPlanCoordinator.futureOccurrenceCount)
+
+                let broadbandBills = after.filter { $0.plan?.id == broadbandPlanID }
+                XCTAssertEqual(broadbandBills.count, 16)
+                XCTAssertEqual(
+                    Set(broadbandBills.filter { $0.dueDate <= self.date(2026, 7, 24) }.map { self.day($0.dueDate) }),
+                    ["2026-03-10", "2026-04-10", "2026-05-10", "2026-07-10"],
+                    "已有宽带账期不得被前瞻生成改写"
                 )
+                XCTAssertEqual(broadbandBills.filter { $0.dueDate > self.date(2026, 7, 24) }.count, BillPlanCoordinator.futureOccurrenceCount)
                 XCTAssertEqual(after.filter { $0.plan == nil }.count, 1, "应恰好 1 条一次性账单")
 
-                let summary = BillRules.dashboardSummary(
+                let allGeneratedSummary = BillRules.dashboardSummary(
                     snapshots: after.map {
                         DashboardBillSnapshot(
                             amount: $0.amount,
@@ -140,8 +139,24 @@ final class MigrationRehearsalTests: XCTestCase {
                     now: date(2026, 7, 24),
                     calendar: fixedCalendar
                 )
-                XCTAssertEqual(summary.allOutstanding, Decimal(16_860), "全部待还应为 16,860")
-                XCTAssertEqual(summary.overdueOutstanding, Decimal(12_860), "逾期待还应为 12,860")
+                XCTAssertEqual(allGeneratedSummary.allOutstanding, Decimal(56_680), "完整账期列表应包含前瞻未来期")
+
+                let nextMonth = try XCTUnwrap(fixedCalendar.date(byAdding: .month, value: 1, to: date(2026, 7, 1)))
+                let homeDashboardSummary = BillRules.dashboardSummary(
+                    snapshots: after.filter { !$0.isSkipped && $0.dueDate < nextMonth }.map {
+                        DashboardBillSnapshot(
+                            amount: $0.amount,
+                            paid: $0.paidAmount,
+                            dueDate: $0.dueDate,
+                            amountPending: $0.amountPending,
+                            skipped: $0.isSkipped
+                        )
+                    },
+                    now: date(2026, 7, 24),
+                    calendar: fixedCalendar
+                )
+                XCTAssertEqual(homeDashboardSummary.allOutstanding, Decimal(13_240), "首页仅统计本月及逾期，不能被前瞻期膨胀")
+                XCTAssertEqual(homeDashboardSummary.overdueOutstanding, Decimal(12_860), "逾期待还不得被前瞻期改变")
             }
 
             // 旧 ModelContainer 已离开作用域后再打开，避免同一 Store 被两个容器持有
@@ -173,7 +188,7 @@ final class MigrationRehearsalTests: XCTestCase {
 
         try withTemporaryDirectory { directory in
             let storeURL = directory.appendingPathComponent("import.store")
-            let expectedAfterReconcileCount = 12
+            let expectedAfterReconcileCount = 34
 
             var sourcePlanCount = 0
             var sourceBillCount = 0
@@ -215,7 +230,7 @@ final class MigrationRehearsalTests: XCTestCase {
                 let afterReconcile = try context.fetch(FetchDescriptor<Bill>())
                 let afterPlans = try context.fetch(FetchDescriptor<BillPlan>())
                 XCTAssertEqual(afterPlans.count, 2)
-                XCTAssertEqual(afterReconcile.count, expectedAfterReconcileCount, "v1 导入 + reconcile 后账单数应为 12")
+                XCTAssertEqual(afterReconcile.count, expectedAfterReconcileCount, "v1 导入 + reconcile 后账单数应包含前瞻期")
                 assertUniqueNonEmptyOccurrenceKeys(afterReconcile)
 
                 let editedAfter = try XCTUnwrap(afterReconcile.first { $0.id == editedRentID })
@@ -245,6 +260,30 @@ final class MigrationRehearsalTests: XCTestCase {
                         $0.plan?.id == broadbandPlanID && day($0.dueDate) == "2026-09-10"
                     },
                     "导入不得阻塞宽带当前规则账期（2026-09-10）"
+                )
+                let futureRentBills = afterReconcile.filter {
+                    $0.plan?.id == rentPlanID && $0.dueDate > self.date(2026, 7, 24)
+                }
+                // 8 月账期来自旧备份，属于用户已有未来数据，不能因为前瞻窗口而删除或改写。
+                // 当前规则 segment 从其后一天开始，因此新生成的 12 期从 2026-09-15 起算。
+                let preservedAugustRent = try XCTUnwrap(futureRentBills.first { $0.id == augRentID })
+                XCTAssertEqual(day(preservedAugustRent.dueDate), "2026-08-15")
+                let generatedFutureRent = futureRentBills.filter { $0.id != augRentID }
+                XCTAssertEqual(generatedFutureRent.count, BillPlanCoordinator.futureOccurrenceCount)
+                XCTAssertEqual(
+                    Set(generatedFutureRent.map { day($0.dueDate) }),
+                    Set([
+                        "2026-09-15", "2026-10-15", "2026-11-15", "2026-12-15",
+                        "2027-01-15", "2027-02-15", "2027-03-15", "2027-04-15",
+                        "2027-05-15", "2027-06-15", "2027-07-15", "2027-08-15"
+                    ])
+                )
+                XCTAssertEqual(futureRentBills.count, BillPlanCoordinator.futureOccurrenceCount + 1)
+                XCTAssertEqual(
+                    afterReconcile.filter {
+                        $0.plan?.id == broadbandPlanID && $0.dueDate > self.date(2026, 7, 24)
+                    }.count,
+                    BillPlanCoordinator.futureOccurrenceCount
                 )
 
                 let secondAdded = try BillBackupService.restore(document, modelContext: context)

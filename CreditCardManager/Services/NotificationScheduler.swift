@@ -33,6 +33,10 @@ extension NotificationCenterClient {
 
 struct BillReminderSnapshot: Sendable {
     let billID: UUID
+    /// 周期计划身份只用于决定远期账期是否预排逾期催还；不会进入通知内容或路由。
+    let planID: UUID?
+    /// 未被用户编辑、跳过或还款过的计划账期；是否属于未来由调度器的时钟判断。
+    let isCleanPlanOccurrence: Bool
     let cardName: String
     let dueDate: Date
     let remainingAmount: Decimal
@@ -45,6 +49,8 @@ struct BillReminderSnapshot: Sendable {
 
     init(
         billID: UUID,
+        planID: UUID? = nil,
+        isCleanPlanOccurrence: Bool = false,
         cardName: String,
         dueDate: Date,
         remainingAmount: Decimal,
@@ -55,6 +61,8 @@ struct BillReminderSnapshot: Sendable {
         statementDay: Int? = nil
     ) {
         self.billID = billID
+        self.planID = planID
+        self.isCleanPlanOccurrence = isCleanPlanOccurrence
         self.cardName = cardName
         self.dueDate = dueDate
         self.remainingAmount = remainingAmount
@@ -67,6 +75,12 @@ struct BillReminderSnapshot: Sendable {
 
     init(bill: Bill) {
         billID = bill.id
+        planID = bill.plan?.id
+        isCleanPlanOccurrence = planID != nil
+            && !bill.isEdited
+            && !bill.isSkipped
+            && bill.paidAmount == 0
+            && bill.payments.isEmpty
         cardName = bill.displayName
         dueDate = bill.dueDate
         remainingAmount = BillRules.remaining(amount: bill.amount, paid: bill.paidAmount)
@@ -84,6 +98,8 @@ struct BillReminderSnapshot: Sendable {
 }
 
 enum NotificationReconcileFailureStage: String, Sendable, Equatable {
+    case authorization
+    case planning
     case fetch
     case add
     case rollback
@@ -97,6 +113,8 @@ struct NotificationReconcileFailure: Sendable, Equatable {
 }
 
 struct NotificationReconcileReport: Sendable, Equatable {
+    /// 本轮根据账单和当前偏好生成的全部候选提醒数，可能超过系统保留上限。
+    var candidateCount = 0
     var targetCount = 0
     var addedCount = 0
     var updatedCount = 0
@@ -105,6 +123,13 @@ struct NotificationReconcileReport: Sendable, Equatable {
     var failures: [NotificationReconcileFailure] = []
 
     var isSuccessful: Bool { failures.isEmpty }
+    var droppedCount: Int { max(0, candidateCount - targetCount) }
+    var isAtCapacity: Bool { droppedCount > 0 }
+    var capacityDescription: String {
+        "受系统待发提醒数量限制，\(droppedCount) 条提醒未安排。请到「我的」→「提醒设置」查看并重新同步。"
+    }
+    /// 已成功调用通知中心但仍有候选未进入待发队列，需向用户说明而非按完整成功处理。
+    var requiresAttention: Bool { !isSuccessful || isAtCapacity }
 }
 
 /// 差量比较签名。
@@ -317,17 +342,18 @@ final class NotificationScheduler {
 
     func plans(
         for snapshot: BillReminderSnapshot,
-        preferences: NotificationPreferences? = nil
+        preferences: NotificationPreferences? = nil,
+        includeOverdue: Bool = true
     ) -> [ReminderPlan] {
         let prefs = preferences ?? preferencesProvider()
         guard snapshot.amountPending || snapshot.remainingAmount > 0 else { return [] }
 
-        let dueAtTime = calendar.date(
+        guard let dueAtTime = calendar.date(
             bySettingHour: snapshot.reminderHour,
             minute: snapshot.reminderMinute,
             second: 0,
             of: snapshot.dueDate
-        )!
+        ) else { return [] }
         let dueDayStart = calendar.startOfDay(for: snapshot.dueDate)
         let dueMonth = calendar.component(.month, from: snapshot.dueDate)
         let dueDayNum = calendar.component(.day, from: snapshot.dueDate)
@@ -363,13 +389,30 @@ final class NotificationScheduler {
             ))
         }
 
-        plans.append(contentsOf: overduePlans(
-            for: snapshot,
-            dueDayStart: dueDayStart,
-            currentDate: currentDate,
-            preferences: prefs
-        ))
+        if includeOverdue {
+            plans.append(contentsOf: overduePlans(
+                for: snapshot,
+                dueDayStart: dueDayStart,
+                currentDate: currentDate,
+                preferences: prefs
+            ))
+        }
         return plans
+    }
+
+    /// 纯净远期账期先保留最早的到期前/出账催填各一条；到成为最近一期后再恢复完整规则。
+    private func minimalFuturePlans(
+        for snapshot: BillReminderSnapshot,
+        preferences: NotificationPreferences
+    ) -> [ReminderPlan] {
+        let plans = plans(for: snapshot, preferences: preferences, includeOverdue: false)
+        let firstPreDue = plans
+            .filter { $0.kind == .preDue }
+            .min { ($0.fireDate, $0.identifier) < ($1.fireDate, $1.identifier) }
+        let firstFill = plans
+            .filter { $0.kind == .fillAmount }
+            .min { ($0.fireDate, $0.identifier) < ($1.fireDate, $1.identifier) }
+        return [firstPreDue, firstFill].compactMap { $0 }
     }
 
     private func fillAmountPlans(
@@ -378,11 +421,11 @@ final class NotificationScheduler {
         privacy: NotificationPrivacyMode
     ) -> [ReminderPlan] {
         guard snapshot.amountPending, let statementDay = snapshot.statementDay else { return [] }
-        let statementDate = BillRules.statementDate(
+        guard let statementDate = BillRules.statementDate(
             forDueDate: snapshot.dueDate,
             statementDay: statementDay,
             calendar: calendar
-        )
+        ) else { return [] }
         var plans: [ReminderPlan] = []
         for chase in Self.fillChaseOffsets {
             guard let day = calendar.date(byAdding: .day, value: chase, to: statementDate),
@@ -609,23 +652,157 @@ final class NotificationScheduler {
         let effectiveCleanup = cleanupOnlyBillIDs.subtracting(snapshotBillIDs)
 
         let preferences = preferencesProvider()
-        let allPlans = snapshots.flatMap { plans(for: $0, preferences: preferences) }
+        // 权限关闭时不改动仍需提醒的账单，保留用户重新开启通知后的可恢复请求；
+        // 但已还清/跳过的旧提醒和收紧隐私后的稍后提醒必须立即清掉。
+        let authorization = await center.authorizationStatus()
+        if authorization == .denied || authorization == .notDetermined {
+            let pending = await center.pendingRequests()
+            let cleanupIDs = effectiveCleanup.flatMap(Self.allPossibleIdentifiers(for:))
+            let privacySnoozeIDs = preferences.privacyMode == .full ? [] : pending
+                .filter { $0.identifier.hasPrefix(Self.snoozeIdentifierPrefix) }
+                .map(\.identifier)
+            let idsToRemove = Array(Set(cleanupIDs + privacySnoozeIDs))
+            if !idsToRemove.isEmpty {
+                center.removePending(ids: idsToRemove)
+                center.removeDelivered(ids: idsToRemove)
+            }
+            guard !snapshots.isEmpty else {
+                return NotificationReconcileReport(removedCount: idsToRemove.count)
+            }
+            return NotificationReconcileReport(
+                removedCount: idsToRemove.count,
+                failures: [
+                    NotificationReconcileFailure(
+                        billID: nil,
+                        identifier: nil,
+                        stage: .authorization,
+                        message: "系统通知权限未开启，未更新提醒。"
+                    )
+                ]
+            )
+        }
+
+        var planningFailures: [UUID: String] = [:]
+        for snapshot in snapshots where snapshot.amountPending || snapshot.remainingAmount > 0 {
+            guard calendar.date(
+                bySettingHour: snapshot.reminderHour,
+                minute: snapshot.reminderMinute,
+                second: 0,
+                of: snapshot.dueDate
+            ) != nil else {
+                planningFailures[snapshot.billID] = "无法计算提醒日期"
+                continue
+            }
+            guard snapshot.amountPending,
+                  let statementDay = snapshot.statementDay,
+                  BillRules.statementDate(
+                    forDueDate: snapshot.dueDate,
+                    statementDay: statementDay,
+                    calendar: calendar
+                  ) == nil else { continue }
+            planningFailures[snapshot.billID] = "无法计算催填日期"
+        }
+        let failedPlanningBillIDs = Set(planningFailures.keys)
+        let pending = await center.pendingRequests()
+        let existing = pending.filter { $0.identifier.hasPrefix(Self.identifierPrefix) }
+        let snoozeCount = pending.count { $0.identifier.hasPrefix(Self.snoozeIdentifierPrefix) }
+        let reservedPlanCount = existing.count { request in
+            guard let billID = Self.billID(fromIdentifier: request.identifier) else { return false }
+            return failedPlanningBillIDs.contains(billID)
+        }
+        let currentDay = calendar.startOfDay(for: now())
+        let cleanFutureByPlan = Dictionary(grouping: snapshots.compactMap { snapshot -> (UUID, BillReminderSnapshot)? in
+            guard let planID = snapshot.planID,
+                  snapshot.isCleanPlanOccurrence,
+                  calendar.startOfDay(for: snapshot.dueDate) > currentDay else {
+                return nil
+            }
+            return (planID, snapshot)
+        }, by: \.0)
+        let firstCleanFutureBillIDs = cleanFutureByPlan
+        .values
+        .compactMap { entries in
+            entries.map(\.1).min {
+                ($0.dueDate, $0.billID.uuidString) < ($1.dueDate, $1.billID.uuidString)
+            }?.billID
+        }
+        let deferredOverdueBillIDs = Set(cleanFutureByPlan.values.flatMap { entries in
+            entries.map(\.1).map(\.billID).filter { !firstCleanFutureBillIDs.contains($0) }
+        })
+        let existingIDs = Set(existing.map(\.identifier))
+        let retainedFutureSnapshots = snapshots.filter { snapshot in
+            guard snapshot.planID != nil,
+                  calendar.startOfDay(for: snapshot.dueDate) > currentDay else {
+                return false
+            }
+            return deferredOverdueBillIDs.contains(snapshot.billID)
+                || !snapshot.isCleanPlanOccurrence
+        }
+        // 旧版本已为远期账期排好的请求，以及用户操作过的未来账期，均保留并按当前隐私偏好重写。
+        let retainedExistingPlans = retainedFutureSnapshots
+            .filter {
+                !failedPlanningBillIDs.contains($0.billID)
+            }
+            .flatMap { snapshot in
+                plans(for: snapshot, preferences: preferences, includeOverdue: true).filter {
+                    existingIDs.contains($0.identifier)
+                }
+            }
+        let retainedExistingIDs = Set(retainedExistingPlans.map(\.identifier))
+        let candidatePlans = snapshots
+            .filter { !failedPlanningBillIDs.contains($0.billID) }
+            .flatMap { snapshot in
+                // 纯净远期账期只给最早一期预排逾期催还，避免多期前瞻把 60 条配额耗在数月后的催收上。
+                let includeOverdue = !snapshot.isCleanPlanOccurrence
+                    || calendar.startOfDay(for: snapshot.dueDate) <= currentDay
+                    || firstCleanFutureBillIDs.contains(snapshot.billID)
+                let generatedPlans: [ReminderPlan]
+                if deferredOverdueBillIDs.contains(snapshot.billID) {
+                    generatedPlans = minimalFuturePlans(for: snapshot, preferences: preferences)
+                } else {
+                    generatedPlans = plans(
+                        for: snapshot,
+                        preferences: preferences,
+                        includeOverdue: includeOverdue
+                    )
+                }
+                return generatedPlans.filter { !retainedExistingIDs.contains($0.identifier) }
+            }
         let dueDates = snapshots.map(\.dueDate)
         // ponytail: 角标只在通知送达或打开 App 时更新；60 条配额外的提醒、以及按天/周计划尚未生成的
         // 后续账期，要等下一次送达/打开 App 才计入。月度计划基本不受影响。
-        let selectedPlans = NotificationPlanAllocator.select(plans: allPlans).map { plan in
+        let selectedFreshPlans = NotificationPlanAllocator.select(
+            plans: candidatePlans,
+            limit: max(
+                0,
+                NotificationPlanAllocator.defaultLimit
+                    - reservedPlanCount
+                    - snoozeCount
+                    - retainedExistingPlans.count
+            )
+        )
+        let selectedPlans = (retainedExistingPlans + selectedFreshPlans).map { plan in
             var plan = plan
             plan.badge = BadgeCounter.count(at: plan.fireDate, dueDates: dueDates, calendar: calendar)
             return plan
         }
-        var report = NotificationReconcileReport(targetCount: selectedPlans.count)
+        var report = NotificationReconcileReport(
+            candidateCount: candidatePlans.count + retainedExistingPlans.count + reservedPlanCount,
+            targetCount: selectedPlans.count + reservedPlanCount
+        )
+        report.failures.append(contentsOf: planningFailures.map {
+            NotificationReconcileFailure(
+                billID: $0.key,
+                identifier: nil,
+                stage: .planning,
+                message: $0.value
+            )
+        })
 
-        let pending = await center.pendingRequests()
         report.failures.append(contentsOf: await sanitizeSnoozeRequests(
             pending,
             privacy: preferences.privacyMode
         ))
-        let existing = pending.filter { $0.identifier.hasPrefix(Self.identifierPrefix) }
         let existingByID = Dictionary(uniqueKeysWithValues: existing.map { ($0.identifier, $0) })
         let targetByID = Dictionary(uniqueKeysWithValues: selectedPlans.map { ($0.identifier, $0) })
         let targetIDs = Set(targetByID.keys)
@@ -643,7 +820,7 @@ final class NotificationScheduler {
         // 按账单分组处理；失败账单完整回滚到修改前 pending
         let upsertByBill = Dictionary(grouping: toUpsert, by: \.billID)
         let billOrder = upsertByBill.keys.sorted { $0.uuidString < $1.uuidString }
-        var failedBillIDs = Set<UUID>()
+        var failedBillIDs = failedPlanningBillIDs
         var committedUpsertIDs = Set<String>()
 
         for billID in billOrder {

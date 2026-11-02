@@ -84,6 +84,18 @@ final class CreditCardManagerUITests: XCTestCase {
     }
 
     @MainActor
+    func testNewPlanRejectsFractionalCentAmount() {
+        let app = launchCompletedApp(arguments: ["-ui-testing"])
+        app.buttons["bill.add"].tap()
+        app.buttons["bill.category.rent"].tap()
+        type("1.005", into: app.textFields["plan.form.amount"])
+        app.buttons["plan.form.save"].tap()
+        let error = app.staticTexts["plan.form.error"]
+        XCTAssertTrue(error.waitForExistence(timeout: 5))
+        XCTAssertTrue(error.label.contains("最多保留两位小数"))
+    }
+
+    @MainActor
     func testCreditCardPerOccurrencePlanShowsPendingAmount() {
         let app = launchCompletedApp(arguments: ["-ui-testing"])
 
@@ -644,7 +656,11 @@ final class CreditCardManagerUITests: XCTestCase {
     @MainActor
     func testOccurrenceCanSkipRestoreEditDateAndOpenPaymentHistoryEditor() {
         let app = XCUIApplication()
-        app.launchArguments = ["-ui-testing", "-ui-seed-multiple-occurrences"]
+        app.launchArguments = [
+            "-ui-testing",
+            "-ui-notifications-authorized",
+            "-ui-seed-multiple-occurrences"
+        ]
         app.launch()
         completeOnboarding(in: app)
 
@@ -655,8 +671,11 @@ final class CreditCardManagerUITests: XCTestCase {
         type("房租", into: search)
 
         let rows = app.buttons.matching(identifier: "bills.row")
-        XCTAssertTrue(rows.element(boundBy: 0).waitForExistence(timeout: 5))
-        rows.element(boundBy: 0).tap()
+        let currentRow = rows.matching(
+            NSPredicate(format: "label CONTAINS %@", "待还")
+        ).firstMatch
+        XCTAssertTrue(currentRow.waitForExistence(timeout: 5))
+        currentRow.tap()
 
         let skip = app.buttons["bill.occurrence.skip"]
         XCTAssertTrue(skip.waitForExistence(timeout: 5))
@@ -682,7 +701,8 @@ final class CreditCardManagerUITests: XCTestCase {
         app.buttons["取消"].tap()
 
         app.navigationBars.buttons.firstMatch.tap()
-        let paidRow = rows.element(boundBy: 2)
+        // 种子的第 2 期是逾期但有还款流水；逾期在列表中优先显示为“已逾期”。
+        let paidRow = rows.element(boundBy: 1)
         scrollToExistence(of: paidRow, in: app)
         paidRow.tap()
         let payment = app.descendants(matching: .any)["payment.row"].firstMatch
@@ -700,7 +720,7 @@ final class CreditCardManagerUITests: XCTestCase {
         let error = app.staticTexts["payment.edit.error"]
         XCTAssertTrue(error.waitForExistence(timeout: 3))
         XCTAssertTrue(error.isHittable)
-        XCTAssertEqual(error.label, "请输入大于 0 的还款金额")
+        XCTAssertEqual(error.label, "请输入大于 0 的还款金额，最多保留两位小数")
         let errorScreenshot = XCTAttachment(screenshot: app.screenshot())
         errorScreenshot.lifetime = .keepAlways
         add(errorScreenshot)

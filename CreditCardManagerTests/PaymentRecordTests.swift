@@ -301,6 +301,51 @@ final class PaymentRecordTests: XCTestCase {
     }
 
     @MainActor
+    func testLegacyFractionalCentBillCanSettleExactlyAndRoundTripBackup() throws {
+        let source = try makeContainer()
+        let context = source.mainContext
+        let today = date(2026, 8, 7)
+        let billID = UUID()
+        let amount = Decimal(string: "1.005")!
+        let firstPayment = Decimal(string: "1.00")!
+        let remainder = Decimal(string: "0.005")!
+        let bill = Bill(
+            id: billID,
+            billingMonth: date(2026, 8, 1),
+            amount: amount,
+            dueDate: date(2026, 8, 20),
+            title: "旧账单",
+            card: nil
+        )
+        context.insert(bill)
+        try context.save()
+        let coordinator = PaymentRecordCoordinator(
+            modelContext: context,
+            calendar: calendar,
+            now: { today }
+        )
+
+        try coordinator.add(to: bill, amount: firstPayment, paidAt: today)
+        XCTAssertEqual(BillRules.remaining(amount: bill.amount, paid: bill.paidAmount), remainder)
+        try coordinator.add(to: bill, amount: remainder, paidAt: today)
+        XCTAssertEqual(bill.paidAmount, amount)
+        XCTAssertEqual(PaymentRecordCoordinator.activeTotal(for: bill), amount)
+        XCTAssertEqual(BillRules.remaining(amount: bill.amount, paid: bill.paidAmount), 0)
+
+        let document = try BillBackupService.decode(
+            BillBackupService.exportData(modelContext: context, now: today)
+        )
+        let target = try makeContainer()
+        XCTAssertEqual(try BillBackupService.restore(document, modelContext: target.mainContext), 1)
+        let restored = try XCTUnwrap(
+            try target.mainContext.fetch(FetchDescriptor<Bill>()).first { $0.id == billID }
+        )
+        XCTAssertEqual(restored.amount, amount)
+        XCTAssertEqual(restored.paidAmount, amount)
+        XCTAssertEqual(PaymentRecordCoordinator.activeTotal(for: restored), amount)
+    }
+
+    @MainActor
     func testV2BackupKeepsOccurrenceIdentityAndCreatesMigratedAggregate() throws {
         let planID = UUID()
         let billID = UUID()

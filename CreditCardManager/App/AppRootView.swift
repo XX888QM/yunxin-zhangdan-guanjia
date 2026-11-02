@@ -151,6 +151,7 @@ struct AppRootView: View {
         switch newPhase {
         case .active:
             privacyWindow.hide()
+            AppBackgroundRefresh.scheduleNext(isUITesting: !requestsSystemPermission)
             Task {
                 if let message = await NotificationLifecycle.reconcileIfActive(
                     newPhase,

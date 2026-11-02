@@ -69,7 +69,7 @@ struct BillFormView: View {
                     .accessibilityIdentifier("bill.form.amount")
 
                 LabeledContent("已还金额") {
-                    Text(currentPaidAmount.formatted(.number.precision(.fractionLength(0...2))))
+                    Text(currentPaidAmount.formatted(.number.precision(.fractionLength(0...BillInputRules.displayFractionDigits(for: currentPaidAmount)))))
                         .foregroundStyle(.secondary)
                 }
                 .accessibilityIdentifier("bill.form.paidAmount")
@@ -141,12 +141,16 @@ struct BillFormView: View {
 
     private func updateDefaultDueDate() {
         guard let card = cards.first(where: { $0.id == selectedCardID }) else { return }
-        dueDate = BillRules.defaultDueDate(
+        guard let calculatedDueDate = BillRules.defaultDueDate(
             billingMonth: billingMonth,
             statementDay: card.statementDay,
             dueDay: card.dueDay,
             calendar: .current
-        )
+        ) else {
+            errorMessage = "无法生成默认还款日，请手动选择日期。"
+            return
+        }
+        dueDate = calculatedDueDate
     }
 
     private var billingYears: [Int] {
@@ -191,7 +195,8 @@ struct BillFormView: View {
                 paidAmountText: String(describing: currentPaidAmount),
                 dueDate: dueDate,
                 billingMonth: billingMonth,
-                note: note
+                note: note,
+                legacyAmount: bill?.amount
             ).validated(card: card)
 
             if let bill {
@@ -217,12 +222,15 @@ struct BillFormView: View {
             }
             isSaving = true
             Task {
-                let reminderSucceeded = await NotificationCoordinator(
+                let reminderReport = await NotificationCoordinator(
                     modelContext: modelContext,
                     scheduler: notificationScheduler
-                ).reconcile().isSuccessful
+                ).reconcile()
                 isSaving = false
-                if reminderSucceeded {
+                if reminderReport.isSuccessful && reminderReport.isAtCapacity {
+                    dismissAfterWarning = true
+                    notificationWarning = "账单已保存，但\(reminderReport.capacityDescription)"
+                } else if reminderReport.isSuccessful {
                     dismiss()
                 } else {
                     dismissAfterWarning = true
@@ -383,10 +391,11 @@ struct RepaymentSheet: View {
         let payment: Decimal
         if isFullPayment {
             payment = remaining
-        } else if let partial = BillInputRules.decimal(from: amountText), partial > 0 {
+        } else if let partial = BillInputRules.decimal(from: amountText), partial > 0,
+                  (BillInputRules.isAllowedNewAmount(partial) || partial == remaining) {
             payment = partial
         } else {
-            errorMessage = "请输入大于 0 的还款金额"
+            errorMessage = "请输入大于 0 的还款金额，最多保留两位小数"
             return
         }
         guard payment <= remaining else {
@@ -410,6 +419,9 @@ struct RepaymentSheet: View {
                 if result.postSaveReport.scheduleErrorMessage != nil {
                     postSaveWarningTitle = "账单更新失败"
                     postSaveWarning = "还款已记录，但下一期生成失败，重开 App 会自动补上。"
+                } else if result.postSaveReport.notificationReport.isSuccessful && result.postSaveReport.notificationReport.isAtCapacity {
+                    postSaveWarningTitle = "部分提醒未安排"
+                    postSaveWarning = "还款已记录，但\(result.postSaveReport.notificationReport.capacityDescription)"
                 } else if !result.postSaveReport.notificationReport.isSuccessful {
                     postSaveWarningTitle = "提醒未生效"
                     postSaveWarning = "还款已记录，提醒未生效"
@@ -428,7 +440,7 @@ struct RepaymentSheet: View {
 }
 
 private func spokenCurrency(_ amount: Decimal) -> String {
-    "人民币 \(amount.formatted(.number.precision(.fractionLength(0...2)))) 元"
+    "人民币 \(amount.formatted(.number.precision(.fractionLength(0...BillInputRules.displayFractionDigits(for: amount))))) 元"
 }
 
 private extension BillStatus {
@@ -457,11 +469,13 @@ private extension ValidationError {
     var billMessage: String {
         switch self {
         case .invalidAmount:
-            "请输入有效金额"
+            "请输入有效金额，最多保留两位小数"
         case .negativeAmount:
             "金额不能小于 0"
         case .paidAmountExceedsAmount:
             "已还金额不能超过账单金额"
+        case .invalidDate:
+            "日期无效，请重新选择"
         default:
             "请检查输入内容"
         }
@@ -630,6 +644,10 @@ struct BillPlanFormView: View {
     @State private var showsMoreInfo: Bool
     /// 总期数；空 = 不限期。
     @State private var occurrenceLimitText: String
+    @FocusState private var isOccurrenceLimitFocused: Bool
+    @State private var showsLimitReductionConfirm = false
+    @State private var futureRecalculationCount = 0
+    @State private var noLongerGeneratedCount = 0
 
     init(
         kind: BillKind = .creditCard,
@@ -696,6 +714,14 @@ struct BillPlanFormView: View {
         }
         .navigationTitle(navigationTitle)
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItemGroup(placement: .keyboard) {
+                Spacer()
+                Button("完成") {
+                    isOccurrenceLimitFocused = false
+                }
+            }
+        }
         .safeAreaInset(edge: .bottom) { saveButton }
         .alert(
             "保存未完全生效",
@@ -707,6 +733,12 @@ struct BillPlanFormView: View {
             Button("好") { finish() }
         } message: {
             Text(postSaveWarning ?? "")
+        }
+        .alert("调整总期数？", isPresented: $showsLimitReductionConfirm) {
+            Button("继续保存", role: .destructive) { save(skipLimitReductionWarning: true) }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("将重新计算 \(futureRecalculationCount) 笔尚未操作的未来账期，其中 \(noLongerGeneratedCount) 笔超出新总期数，不再生成。已到期、已编辑、已跳过或已有还款记录的账期会保留。")
         }
         .interactiveDismissDisabled(isSaving)
     }
@@ -765,7 +797,14 @@ struct BillPlanFormView: View {
                     TextField("不限期", text: $occurrenceLimitText)
                         .keyboardType(.numberPad)
                         .multilineTextAlignment(.trailing)
+                        .focused($isOccurrenceLimitFocused)
                         .accessibilityIdentifier("plan.form.occurrenceLimit")
+                }
+                if let expectedLastOccurrenceDate {
+                    Text("共 \(occurrenceLimitText.trimmingCharacters(in: .whitespacesAndNewlines)) 期，预计最后一期：\(dateText(expectedLastOccurrenceDate))")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .accessibilityIdentifier("plan.form.expectedFinalDate")
                 }
             }
             if kind == .creditCard {
@@ -917,7 +956,7 @@ struct BillPlanFormView: View {
     }
 
     private var saveButton: some View {
-        Button(action: save) {
+        Button(action: { save() }) {
             Text(isSaving ? "正在保存…" : "保存")
                 .font(.headline)
                 .foregroundStyle(.white)
@@ -932,7 +971,7 @@ struct BillPlanFormView: View {
         .accessibilityIdentifier("plan.form.save")
     }
 
-    private func save() {
+    private func save(skipLimitReductionWarning: Bool = false) {
         errorMessage = nil
         let components = Calendar.current.dateComponents([.hour, .minute], from: reminderTime)
         let resolvedAmountMode: AmountMode = kind == .creditCard ? amountMode
@@ -953,7 +992,8 @@ struct BillPlanFormView: View {
                 reminderMinute: components.minute ?? 0,
                 cardID: selectedCardID,
                 note: note,
-                occurrenceLimitText: occurrenceLimitText
+                occurrenceLimitText: occurrenceLimitText,
+                legacyFixedAmount: isCopy ? nil : plan?.fixedAmount
             ).validated()
 
             let resolvedCategory = values.category
@@ -965,6 +1005,13 @@ struct BillPlanFormView: View {
                 payeeName,
                 category: resolvedCategory
             )
+            if !skipLimitReductionWarning,
+               let impact = limitChangeImpact(newLimit: values.occurrenceLimit) {
+                futureRecalculationCount = impact.recalculated
+                noLongerGeneratedCount = impact.noLongerGenerated
+                showsLimitReductionConfirm = true
+                return
+            }
             // 编辑：字段改动不在这里预改，交给 coordinator 在快照之后、单次 save 之前套用；
             // 失败时整体回滚并把计划字段还原到编辑前，避免半成品状态或残留的内存改动被 autosave 写盘。
             let applyEditedFields: (BillPlan) -> Void = { plan in
@@ -1050,6 +1097,10 @@ struct BillPlanFormView: View {
                     scheduler: notificationScheduler
                 ).reconcile()
                 isSaving = false
+                if reminderErrors.isSuccessful && reminderErrors.isAtCapacity {
+                    postSaveWarning = "计划已保存，但\(reminderErrors.capacityDescription)"
+                    return
+                }
                 guard reminderErrors.isSuccessful else {
                     postSaveWarning = "计划已保存，但提醒未生效，请稍后重试。"
                     return
@@ -1068,6 +1119,75 @@ struct BillPlanFormView: View {
 
     private func finish() {
         if let onFinish { onFinish() } else { dismiss() }
+    }
+
+    private var expectedLastOccurrenceDate: Date? {
+        let trimmedLimit = occurrenceLimitText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard recurrenceUnit != .none,
+              let limit = Int(trimmedLimit),
+              (1...600).contains(limit) else { return nil }
+
+        let calendar = Calendar.current
+        if let plan,
+           let existing = plan.bills.first(where: {
+               $0.occurrenceIndex == limit - 1
+                   && !isCleanFutureOccurrence($0, today: calendar.startOfDay(for: Date()), calendar: calendar)
+           }) {
+            return existing.scheduledDueDate
+        }
+        let rule = RecurrenceRule(startDate: startDate, unit: recurrenceUnit, interval: recurrenceInterval)
+        let today = calendar.startOfDay(for: Date())
+        let base: Int
+        let effectiveDate: Date
+        if let plan {
+            let retained = plan.bills.filter { !isCleanFutureOccurrence($0, today: today, calendar: calendar) }
+            base = (retained.map(\.occurrenceIndex).filter { $0 >= 0 }.max() ?? -1) + 1
+            let latestRetainedFuture = retained
+                .map { calendar.startOfDay(for: $0.scheduledDueDate) }
+                .filter { $0 > today }
+                .max()
+            let tomorrow = calendar.date(byAdding: .day, value: 1, to: today) ?? today
+            effectiveDate = max(tomorrow, latestRetainedFuture.flatMap {
+                calendar.date(byAdding: .day, value: 1, to: $0)
+            } ?? tomorrow)
+        } else {
+            base = 0
+            effectiveDate = startDate
+        }
+        let target = limit - 1
+        guard target >= base,
+              let firstSource = RecurrenceCalculator.firstOccurrenceIndex(
+                rule: rule,
+                onOrAfter: max(rule.startDate, effectiveDate),
+                calendar: calendar
+              ) else { return nil }
+        return RecurrenceCalculator.occurrence(
+            rule: rule,
+            index: firstSource + target - base,
+            calendar: calendar
+        )?.scheduledDate
+    }
+
+    private func limitChangeImpact(newLimit: Int?) -> (recalculated: Int, noLongerGenerated: Int)? {
+        guard let plan, let newLimit else { return nil }
+        let oldLimit = plan.occurrenceLimit
+        guard oldLimit.map({ newLimit < $0 }) ?? true else { return nil }
+
+        let calendar = Calendar.current
+        let today = calendar.startOfDay(for: Date())
+        let cleanFuture = plan.bills.filter { isCleanFutureOccurrence($0, today: today, calendar: calendar) }
+        return (
+            recalculated: cleanFuture.count,
+            noLongerGenerated: cleanFuture.filter { $0.occurrenceIndex >= newLimit }.count
+        )
+    }
+
+    private func isCleanFutureOccurrence(_ bill: Bill, today: Date, calendar: Calendar) -> Bool {
+        calendar.startOfDay(for: bill.scheduledDueDate) > today
+            && !bill.isEdited
+            && !bill.isSkipped
+            && bill.paidAmount == 0
+            && bill.payments.isEmpty
     }
 
     private func reminderOffsetLabel(_ offset: Int) -> String {
@@ -1089,7 +1209,7 @@ struct CategoryFormConfig {
     let field2: FieldSpec?
 }
 
-private extension BillCategory {
+extension BillCategory {
     static let lifeCategories: [BillCategory] = [.phone, .broadband, .rent, .property, .insurance, .mortgage, .carLoan, .custom]
 
     /// 各类账单点开后的专属默认值与高级字段；参考字段标题统一走 SensitiveReferenceFormatter。
@@ -1212,9 +1332,10 @@ private extension ValidationError {
         case .emptyBillName: "请输入账单名称"
         case .invalidRecurrenceInterval: "间隔请填 1 到 999"
         case .invalidReminderTime: "提醒时间无效"
-        case .invalidAmount: "请输入有效金额"
+        case .invalidAmount: "请输入有效金额，最多保留两位小数"
         case .negativeAmount: "金额不能小于 0"
         case .invalidOccurrenceLimit: "总期数请填 1 到 600，不限期请留空"
+        case .invalidDate: "日期无效，请重新选择"
         default: "请检查输入内容"
         }
     }
@@ -1275,8 +1396,9 @@ struct PendingAmountFillSheet: View {
 
     private func save() {
         errorMessage = nil
-        guard let amount = BillInputRules.decimal(from: amountText), amount > 0 else {
-            errorMessage = "请输入大于 0 的金额"
+        guard let amount = BillInputRules.decimal(from: amountText), amount > 0,
+              BillInputRules.isAllowedNewAmount(amount) else {
+            errorMessage = "请输入大于 0 的金额，最多保留两位小数"
             return
         }
         do {
@@ -1300,6 +1422,10 @@ struct PendingAmountFillSheet: View {
                     scheduler: notificationScheduler
                 ).reconcile()
                 isSaving = false
+                if report.isSuccessful && report.isAtCapacity {
+                    errorMessage = "已保存，但\(report.capacityDescription)"
+                    return
+                }
                 guard report.isSuccessful else {
                     errorMessage = "已保存，但提醒未生效，请稍后重试。"
                     return
@@ -1346,7 +1472,7 @@ struct BillAmountEditSheet: View {
                         .keyboardType(.decimalPad)
                         .accessibilityIdentifier("bill.edit.amount")
                     LabeledContent("已还金额") {
-                        Text(bill.paidAmount.formatted(.number.precision(.fractionLength(0...2))))
+                        Text(bill.paidAmount.formatted(.number.precision(.fractionLength(0...BillInputRules.displayFractionDigits(for: bill.paidAmount)))))
                             .foregroundStyle(.secondary)
                     }
                     .accessibilityIdentifier("bill.edit.paid")
@@ -1403,8 +1529,9 @@ struct BillAmountEditSheet: View {
 
     private func save() {
         errorMessage = nil
-        guard let amount = BillInputRules.decimal(from: amountText), amount >= 0 else {
-            errorMessage = "请输入有效金额"
+        guard let amount = BillInputRules.decimal(from: amountText), amount >= 0,
+              (BillInputRules.isAllowedNewAmount(amount) || amount == bill.amount) else {
+            errorMessage = "请输入有效金额，最多保留两位小数"
             return
         }
         guard amount >= bill.paidAmount else {
@@ -1434,6 +1561,10 @@ struct BillAmountEditSheet: View {
                     modelContext: modelContext,
                     scheduler: notificationScheduler
                 ).reconcile()
+                if reminderErrors.isSuccessful && reminderErrors.isAtCapacity {
+                    errorMessage = "已保存，但\(reminderErrors.capacityDescription)"
+                    return
+                }
                 guard reminderErrors.isSuccessful else {
                     errorMessage = "已保存，但提醒未生效，请稍后重试。"
                     return
@@ -1451,6 +1582,36 @@ struct BillAmountEditSheet: View {
 }
 
 // MARK: - 计划详情与单期操作
+
+private func installmentProgressText(
+    _ plan: BillPlan,
+    now: Date = Date(),
+    calendar: Calendar = .current
+) -> String? {
+    guard plan.recurrenceUnit != .none, let limit = plan.occurrenceLimit else { return nil }
+    let inRange = plan.bills.filter { (0..<limit).contains($0.occurrenceIndex) }
+    let open = plan.bills
+        .filter { !$0.isSkipped && ($0.amountPending || BillRules.remaining(amount: $0.amount, paid: $0.paidAmount) > 0) }
+        .min { $0.dueDate < $1.dueDate }
+
+    if let open {
+        guard (0..<limit).contains(open.occurrenceIndex) else {
+            return "有保留账期待处理"
+        }
+        let number = min(limit, max(1, open.occurrenceIndex + 1))
+        return number == limit
+            ? "第 \(number)/\(limit) 期 · 最后一期待处理"
+            : "第 \(number)/\(limit) 期 · 进行中"
+    }
+    let expectedIndexes = Set(0..<limit)
+    let generatedIndexes = Set(inRange.map(\.occurrenceIndex))
+    guard plan.hasGeneratedLastOccurrence, generatedIndexes == expectedIndexes else {
+        return "进行中 · 共 \(limit) 期"
+    }
+    return inRange.contains(where: \.isSkipped)
+        ? "共 \(limit) 期 · 账期已结束（含跳过）"
+        : "共 \(limit) 期 · 已全部结清"
+}
 
 struct BillPlanDetailView: View {
     @Environment(\.modelContext) private var modelContext
@@ -1481,9 +1642,15 @@ struct BillPlanDetailView: View {
 
     private var today: Date { calendar.startOfDay(for: Date()) }
 
-    /// 所有账期（包括已跳过），按到期日倒序。
+    /// 当前待处理期固定在首项，剩余账期维持到期日倒序，方便查看未来安排。
     private var sortedBills: [Bill] {
-        plan.bills.sorted { $0.dueDate > $1.dueDate }
+        let openID = openBill?.id
+        return plan.bills.sorted { lhs, rhs in
+            if lhs.id == openID { return rhs.id != openID }
+            if rhs.id == openID { return false }
+            if lhs.dueDate != rhs.dueDate { return lhs.dueDate > rhs.dueDate }
+            return lhs.id.uuidString < rhs.id.uuidString
+        }
     }
 
     /// 当前未结清的那一期（最早的一期）
@@ -1620,6 +1787,10 @@ struct BillPlanDetailView: View {
                     if plan.recurrenceUnit != .none, let limit = plan.occurrenceLimit {
                         Text("共 \(limit) 期")
                             .accessibilityIdentifier("plan.detail.occurrenceLimit")
+                        if let progress = installmentProgressText(plan, now: Date(), calendar: calendar) {
+                            Text(progress)
+                                .accessibilityIdentifier("plan.detail.installmentProgress")
+                        }
                     }
                 }
                 .font(.footnote)
@@ -1783,7 +1954,7 @@ struct BillPlanDetailView: View {
     }
 
     private func amountText(_ value: Decimal) -> String {
-        value.formatted(.number.precision(.fractionLength(2)).grouping(.automatic))
+        value.formatted(.number.precision(.fractionLength(0...BillInputRules.displayFractionDigits(for: value))).grouping(.automatic))
     }
 
     private func shortDate(_ date: Date) -> String {
@@ -1805,7 +1976,9 @@ struct BillPlanDetailView: View {
                     scheduler: notificationScheduler
                 ).reconcile()
                 isStopping = false
-                if !report.isSuccessful {
+                if report.isSuccessful && report.isAtCapacity {
+                    message = "计划已停止，但\(report.capacityDescription)"
+                } else if !report.isSuccessful {
                     message = "计划已停止，但提醒更新未完全成功，请稍后重开 App 重试。"
                 }
             }
@@ -1865,7 +2038,7 @@ struct BillPlanListView: View {
                             VStack(alignment: .leading, spacing: 4) {
                                 Text(plan.title).font(.headline)
                                 Text(!plan.isActive ? "已停止"
-                                     : plan.hasGeneratedLastOccurrence ? "已到最后一期" : "进行中")
+                                     : installmentProgressText(plan) ?? "进行中")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
