@@ -69,7 +69,7 @@ final class SettingsConfidenceUITests: XCTestCase {
     }
 
     @MainActor
-    func testOpeningAppWarnsWhenReminderCapacityIsExceeded() {
+    func testReminderCapacityWarningIsShownOnceAndThenStaysInSettings() {
         let app = XCUIApplication()
         app.launchArguments = [
             "-ui-testing",
@@ -78,12 +78,27 @@ final class SettingsConfidenceUITests: XCTestCase {
         ]
         app.launch()
 
-        let warning = alertText(app, containing: "提醒未安排")
-        XCTAssertTrue(warning.waitForExistence(timeout: 8))
-        XCTAssertTrue(warning.label.contains("系统待发提醒数量限制"))
-        keepScreenshot(of: app, named: "提醒容量不足提示")
+        let warning = alertText(app, containing: "提醒暂未安排")
+        XCTAssertTrue(warning.waitForExistence(timeout: 10), "首次容量超限应明确告知用户")
         app.alerts.buttons["好"].tap()
         XCTAssertTrue(app.tabBars.buttons["待办"].waitForExistence(timeout: 5))
+
+        XCUIDevice.shared.press(.home)
+        app.activate()
+        XCTAssertTrue(app.tabBars.buttons["待办"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.alerts.firstMatch.exists, "同一容量状态回到前台不能重复打断用户")
+
+        app.tabBars.buttons["我的"].tap()
+        app.buttons["settings.defaultReminder"].tap()
+        let capacity = app.staticTexts["notification.settings.capacity"]
+        XCTAssertTrue(capacity.waitForExistence(timeout: 10), "容量状态应在提醒设置中完成异步对账后显示")
+        XCTAssertTrue(capacity.label.contains("已优先安排近期提醒"))
+        XCTAssertTrue(capacity.label.contains("重新同步不会突破上限"))
+        XCTAssertFalse(app.alerts.firstMatch.exists, "自动同步不应因容量已满打断用户")
+        keepScreenshot(of: app, named: "提醒容量说明")
+
+        app.navigationBars["提醒设置"].buttons.firstMatch.tap()
+        XCTAssertTrue(app.navigationBars["我的"].waitForExistence(timeout: 5), "返回后应回到设置页")
     }
 
     @MainActor

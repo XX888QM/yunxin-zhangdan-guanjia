@@ -892,6 +892,40 @@ final class NotificationSchedulerTests: XCTestCase {
         XCTAssertTrue(retained.allSatisfy { !$0.content.body.contains("待缴") })
     }
 
+    func testExistingFarFutureRequestsDoNotDisplaceNewlyDueBillAtCapacity() async {
+        let center = StatefulNotificationCenterClient()
+        let planID = UUID()
+        let now = date(2026, 7, 1, 0)
+        let scheduler = NotificationScheduler(
+            center: center,
+            calendar: calendar,
+            now: { now },
+            preferencesProvider: { self.prefs(overdue: .dailyOnce, privacy: .full) }
+        )
+        let future = (0..<8).map { index in
+            BillReminderSnapshot(
+                billID: UUID(), planID: planID, isCleanPlanOccurrence: false,
+                cardName: "远期账单\(index)", dueDate: date(2026, 8, 1 + index, 9),
+                remainingAmount: 100, reminderOffsets: [0]
+            )
+        }
+        _ = await scheduler.reconcile(future)
+        XCTAssertEqual(center.pending.count, NotificationPlanAllocator.defaultLimit)
+
+        let newlyDue = BillReminderSnapshot(
+            billID: UUID(), cardName: "今天到期", dueDate: date(2026, 7, 1, 9),
+            remainingAmount: 100, reminderOffsets: [0]
+        )
+        let report = await scheduler.reconcile(future + [newlyDue])
+
+        XCTAssertEqual(center.pending.count, NotificationPlanAllocator.defaultLimit)
+        XCTAssertTrue(
+            center.pending.contains { $0.identifier.contains(newlyDue.billID.uuidString) },
+            "新近到期账单必须优先于旧远期请求获得提醒"
+        )
+        XCTAssertTrue(report.isAtCapacity)
+    }
+
     func testNewRequestIsAddedBeforeStaleRemoval() async {
         let keepID = UUID()
         let dropID = UUID()
@@ -1414,6 +1448,132 @@ final class NotificationSchedulerTests: XCTestCase {
         XCTAssertEqual(report.droppedCount, 1)
         XCTAssertTrue(report.isAtCapacity)
         XCTAssertTrue(report.requiresAttention)
+    }
+
+    func testCapacityReplacementReleasesSlotsBeforeAddingNewRequests() async {
+        let center = StatefulNotificationCenterClient()
+        let scheduler = NotificationScheduler(
+            center: center,
+            calendar: calendar,
+            now: { self.date(2026, 7, 1, 0) },
+            preferencesProvider: { self.prefs(overdue: .off, privacy: .full) }
+        )
+        let old = (0..<60).map { index in
+            BillReminderSnapshot(
+                billID: UUID(), cardName: "旧账单\(index)", dueDate: date(2026, 8, 20, 9),
+                remainingAmount: 1, reminderOffsets: [0]
+            )
+        }
+        _ = await scheduler.reconcile(old)
+        XCTAssertEqual(center.pending.count, 60)
+
+        center.pendingLimit = 60
+        let replacement = (0..<60).map { index in
+            BillReminderSnapshot(
+                billID: UUID(), cardName: "新账单\(index)", dueDate: date(2026, 8, 20, 9),
+                remainingAmount: 1, reminderOffsets: [0]
+            )
+        }
+        let report = await scheduler.reconcile(replacement)
+
+        XCTAssertTrue(report.isSuccessful)
+        XCTAssertEqual(center.pending.count, 60)
+        XCTAssertTrue(center.pending.allSatisfy { request in
+            replacement.contains { request.identifier.contains($0.billID.uuidString) }
+        })
+    }
+
+    func testCapacityReplacementRestoresOldRequestsWhenAddFails() async {
+        let center = StatefulNotificationCenterClient()
+        let scheduler = NotificationScheduler(
+            center: center,
+            calendar: calendar,
+            now: { self.date(2026, 7, 1, 0) },
+            preferencesProvider: { self.prefs(overdue: .off, privacy: .full) }
+        )
+        let old = (0..<60).map { index in
+            BillReminderSnapshot(
+                billID: UUID(), cardName: "旧账单\(index)", dueDate: date(2026, 8, 20, 9),
+                remainingAmount: 1, reminderOffsets: [0]
+            )
+        }
+        _ = await scheduler.reconcile(old)
+        let originalIDs = Set(center.pending.map(\.identifier))
+
+        center.pendingLimit = 60
+        center.failOnAddIndex = 2
+        let replacement = (0..<60).map { index in
+            BillReminderSnapshot(
+                billID: UUID(), cardName: "新账单\(index)", dueDate: date(2026, 8, 20, 9),
+                remainingAmount: 1, reminderOffsets: [0]
+            )
+        }
+        let report = await scheduler.reconcile(replacement)
+
+        XCTAssertFalse(report.isSuccessful)
+        XCTAssertEqual(report.addedCount, 0)
+        XCTAssertEqual(Set(center.pending.map(\.identifier)), originalIDs)
+    }
+
+    func testOtherPendingNotificationReservesOneReminderSlot() async throws {
+        let center = StatefulNotificationCenterClient()
+        let content = UNMutableNotificationContent()
+        content.title = "测试"
+        content.body = "测试"
+        try await center.add(UNNotificationRequest(
+            identifier: "ccm.test.capacity",
+            content: content,
+            trigger: UNTimeIntervalNotificationTrigger(timeInterval: 60, repeats: false)
+        ))
+        let scheduler = NotificationScheduler(
+            center: center,
+            calendar: calendar,
+            now: { self.date(2026, 7, 1, 0) },
+            preferencesProvider: { self.prefs(overdue: .off, privacy: .full) }
+        )
+        let snapshots = (0..<60).map { index in
+            BillReminderSnapshot(
+                billID: UUID(), cardName: "账单\(index)", dueDate: date(2026, 8, 20, 9),
+                remainingAmount: 1, reminderOffsets: [0]
+            )
+        }
+
+        let report = await scheduler.reconcile(snapshots)
+
+        XCTAssertEqual(report.targetCount, 59)
+        XCTAssertEqual(center.pending.count, 60)
+        XCTAssertTrue(center.pending.contains { $0.identifier == "ccm.test.capacity" })
+    }
+
+    func testUnconfirmedAddKeepsExistingReminderAndReportsFailure() async {
+        let oldBillID = UUID()
+        let replacementBillID = UUID()
+        let center = StatefulNotificationCenterClient()
+        let scheduler = NotificationScheduler(
+            center: center,
+            calendar: calendar,
+            now: { self.date(2026, 7, 1, 0) },
+            preferencesProvider: { self.prefs(overdue: .off, privacy: .full) }
+        )
+        _ = await scheduler.reconcile([
+            BillReminderSnapshot(
+                billID: oldBillID, cardName: "旧账单", dueDate: date(2026, 8, 20, 9),
+                remainingAmount: 1, reminderOffsets: [0]
+            )
+        ])
+        let originalIDs = Set(center.pending.map(\.identifier))
+
+        center.discardIdentifiersContaining = replacementBillID.uuidString
+        let report = await scheduler.reconcile([
+            BillReminderSnapshot(
+                billID: replacementBillID, cardName: "新账单", dueDate: date(2026, 8, 20, 9),
+                remainingAmount: 1, reminderOffsets: [0]
+            )
+        ])
+
+        XCTAssertFalse(report.isSuccessful)
+        XCTAssertEqual(Set(center.pending.map(\.identifier)), originalIDs)
+        XCTAssertTrue(report.failures.contains { $0.identifier?.contains(replacementBillID.uuidString) == true })
     }
 
     func testDeniedAuthorizationReportsFailureAndPreservesExistingReminders() async {
@@ -2272,6 +2432,8 @@ private final class StatefulNotificationCenterClient: NotificationCenterClient {
     private(set) var addedCountSinceReset = 0
     private(set) var removedPendingSinceReset = 0
     var failNextAdds = 0
+    var pendingLimit: Int?
+    var discardIdentifiersContaining: String?
     /// 本轮从 1 起算的第 N 次 add 失败（跨 reset 不累计，只计连续 add 次数）
     var failOnAddIndex: Int?
     private var addIndex = 0
@@ -2318,6 +2480,7 @@ private final class StatefulNotificationCenterClient: NotificationCenterClient {
             throw FakeNotificationError.addFailed
         }
         if let failOnAddIndex, addIndex == failOnAddIndex {
+            self.failOnAddIndex = nil
             inRollbackPhase = true
             throw FakeNotificationError.addFailed
         }
@@ -2325,8 +2488,16 @@ private final class StatefulNotificationCenterClient: NotificationCenterClient {
             inRollbackPhase = true
             throw FakeNotificationError.addFailed
         }
+        if let pendingLimit,
+           !pending.contains(where: { $0.identifier == request.identifier }),
+           pending.count >= pendingLimit {
+            throw FakeNotificationError.addFailed
+        }
         operationLog.append("add")
         addedCountSinceReset += 1
+        if let needle = discardIdentifiersContaining, request.identifier.contains(needle) {
+            return
+        }
         pending.removeAll { $0.identifier == request.identifier }
         pending.append(request)
     }

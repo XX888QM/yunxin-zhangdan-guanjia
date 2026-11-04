@@ -7,6 +7,7 @@ final class AppSession: ObservableObject {
     static let faceIDEnabledKey = "faceIDEnabled"
     static let lastSuccessfulBackupAtKey = "lastSuccessfulBackupAt"
     static let backupReminderSnoozedUntilKey = "backupReminderSnoozedUntil"
+    static let hasShownReminderCapacityWarningKey = "hasShownReminderCapacityWarning"
 
     @Published private(set) var hasCompletedOnboarding: Bool
     /// 历史键名 faceIDEnabled；语义为「应用锁」（设备身份验证，含 Face ID + 设备密码）。
@@ -26,6 +27,19 @@ final class AppSession: ObservableObject {
     func snoozeBackupReminder(until date: Date) {
         backupReminderSnoozedUntil = date
         defaults.set(date, forKey: Self.backupReminderSnoozedUntilKey)
+    }
+
+    /// 容量恢复后允许下次再次超限时提示一次，避免每次回前台重复打断用户。
+    func shouldShowReminderCapacityWarning(isAtCapacity: Bool) -> Bool {
+        guard isAtCapacity else {
+            defaults.set(false, forKey: Self.hasShownReminderCapacityWarningKey)
+            return false
+        }
+        guard !defaults.bool(forKey: Self.hasShownReminderCapacityWarningKey) else {
+            return false
+        }
+        defaults.set(true, forKey: Self.hasShownReminderCapacityWarningKey)
+        return true
     }
 
     init(

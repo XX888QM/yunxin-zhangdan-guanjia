@@ -211,6 +211,16 @@ final class AppSessionTests: XCTestCase {
         XCTAssertTrue(defaults.bool(forKey: AppSession.hasCompletedOnboardingKey))
     }
 
+    func testReminderCapacityWarningIsShownOnceUntilCapacityRecovers() {
+        let defaults = makeDefaults()
+        let session = makeSession(defaults: defaults, authentication: FakeAuthenticationClient())
+
+        XCTAssertTrue(session.shouldShowReminderCapacityWarning(isAtCapacity: true))
+        XCTAssertFalse(session.shouldShowReminderCapacityWarning(isAtCapacity: true))
+        XCTAssertFalse(session.shouldShowReminderCapacityWarning(isAtCapacity: false))
+        XCTAssertTrue(session.shouldShowReminderCapacityWarning(isAtCapacity: true))
+    }
+
     // MARK: - 设备身份验证 / 并发 / inactive
 
     func testDeviceOwnerAuthenticationAllowsPasscodeFallback() async {

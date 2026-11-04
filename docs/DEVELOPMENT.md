@@ -11,7 +11,7 @@
 | UI / 数据 | SwiftUI / SwiftData |
 | 系统能力 | UserNotifications / LocalAuthentication / WidgetKit / App Groups |
 | Bundle ID | `com.yunxin.creditcardmanager` |
-| 版本 | `1.0.7 (10)` |
+| 版本 | `1.0.9 (13)` |
 | 设备方向 | iPhone 竖屏 |
 
 除 Apple 系统框架外，项目没有第三方运行时或测试依赖。`project.yml` 是工程配置的事实来源，显式固定 Xcode 版本、工程格式和中文产品名，避免不同 XcodeGen 默认值产生无关工程差异；生成的 `CreditCardManager.xcodeproj` 一并纳入 Git，方便直接打开。
@@ -190,9 +190,9 @@ project.yml                XcodeGen 工程定义
 - 周期对账会补齐规则生效日起至今天的全部账期，并保留最近一个未来账期。计划编辑只替换纯净未来账期，不改历史、逾期、已还款、已编辑或跳过账期。
 - 账单状态由金额和日期实时计算；首页所有待还金额统一使用 `BillRules.remaining(amount:paid:)`。
 - 到期提醒标识遵循 `ccm.bill.<UUID>.day.<offset>`。待补催填为 `fill.0`/`fill.1`/`fill.3`（需 `CreditCard.statementDay`）。逾期提醒按全局频率使用稳定 token：`od1`（每天一次）、`od2`（每两天一次）、`od3`（每天三次）；关闭逾期则不产生逾期标识。
-- 延后提醒使用 `ccm.snooze.<UUID>`，不占 `ccm.bill.` 的 60 条公平分配额度，但账单还清或删除时必须一并精确清理。
+- 延后提醒使用 `ccm.snooze.<UUID>`，不参与账单提醒的公平排序，但会占用待发容量；账单还清或删除时必须一并精确清理。
 - 主 App 与 Widget 都必须带 `group.com.yunxin.creditcardmanager` entitlement；新增机器或发版前用 `-allowProvisioningUpdates` 刷新两个 target 的 profile，并核对签名 entitlements。Widget 不得直接读取或迁移生产 SwiftData Store，只读未来 35 天候选快照并按日筛选 7 天窗口。
-- 本地通知采用差量对账：`NotificationScheduler.reconcile` 只处理 `ccm.bill.` 前缀，比较 identifier/标题/正文/触发时间后分类 unchanged / new / changed / stale；先 add/upsert，再删 stale。普通 reconcile **禁止** `removeAllPending`。某账单 add 失败时保留该账单旧通知，不影响其他账单。
+- 本地通知采用差量对账：`NotificationScheduler.reconcile` 只处理 `ccm.bill.` 前缀，比较 identifier/标题/正文/触发时间后分类 unchanged / new / changed / stale；通常先 add/upsert，再删 stale；容量不足时先确认腾位，新增失败或未入队时恢复被腾位和覆盖的旧请求并报告。普通 reconcile **禁止** `removeAllPending`。
 - 待发上限 60 条，由 `NotificationPlanAllocator` 公平分配：先每账单一条，再轮询到期前提醒，最后轮询逾期；输入相同结果稳定。
 - 全局偏好 `NotificationPreferences`（UserDefaults）：默认逾期「每天一次」、隐私「显示名称隐藏金额」。设置变更后立即差量重排。
 - 通知权限请求提醒、声音和角标；角标只显示逾期与今天到期的笔数。

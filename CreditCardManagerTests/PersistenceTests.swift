@@ -1978,7 +1978,7 @@ final class PersistenceTests: XCTestCase {
     }
 
     @MainActor
-    func testNotificationLifecycleWarnsWhenReminderCapacityIsExceeded() async throws {
+    func testNotificationLifecycleCanPromptWhenReminderCapacityIsExceeded() async throws {
         let container = try ModelContainer(
             for: CreditCard.self, Bill.self, BillPlan.self, PaymentRecord.self,
             configurations: ModelConfiguration(isStoredInMemoryOnly: true)
@@ -1995,9 +1995,10 @@ final class PersistenceTests: XCTestCase {
         let prompt = await NotificationLifecycle.reconcileIfActive(
             .active,
             modelContext: context,
-            scheduler: NotificationScheduler(center: PersistenceNotificationCenter())
+            scheduler: NotificationScheduler(center: PersistenceNotificationCenter()),
+            shouldShowCapacityWarning: { $0.isAtCapacity }
         )
-        XCTAssertTrue(prompt?.contains("提醒未安排") ?? false)
+        XCTAssertTrue(prompt?.contains("提醒暂未安排") ?? false)
     }
 }
 
@@ -2013,6 +2014,7 @@ private final class PersistenceNotificationCenter: NotificationCenterClient {
     var didRemoveAllDelivered = false
     private(set) var addedRequestCount = 0
     private(set) var authorizationRequestCount = 0
+    private var pending: [UNNotificationRequest] = []
     private let shouldFailAdds: Bool
     private let status: UNAuthorizationStatus
 
@@ -2032,11 +2034,19 @@ private final class PersistenceNotificationCenter: NotificationCenterClient {
     func add(_ request: UNNotificationRequest) async throws {
         if shouldFailAdds { throw PersistenceTestError.saveFailed }
         addedRequestCount += 1
+        pending.removeAll { $0.identifier == request.identifier }
+        pending.append(request)
     }
-    func pendingRequests() async -> [UNNotificationRequest] { [] }
-    func removePending(ids: [String]) { removedPendingIDs.append(contentsOf: ids) }
+    func pendingRequests() async -> [UNNotificationRequest] { pending }
+    func removePending(ids: [String]) {
+        removedPendingIDs.append(contentsOf: ids)
+        pending.removeAll { ids.contains($0.identifier) }
+    }
     func removeDelivered(ids: [String]) { removedDeliveredIDs.append(contentsOf: ids) }
-    func removeAllPending() { didRemoveAllPending = true }
+    func removeAllPending() {
+        didRemoveAllPending = true
+        pending.removeAll()
+    }
     func removeAllDelivered() { didRemoveAllDelivered = true }
 }
 

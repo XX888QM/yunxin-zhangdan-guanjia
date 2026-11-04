@@ -126,7 +126,7 @@ struct NotificationReconcileReport: Sendable, Equatable {
     var droppedCount: Int { max(0, candidateCount - targetCount) }
     var isAtCapacity: Bool { droppedCount > 0 }
     var capacityDescription: String {
-        "受系统待发提醒数量限制，\(droppedCount) 条提醒未安排。请到「我的」→「提醒设置」查看并重新同步。"
+        "受系统待发提醒数量限制，\(droppedCount) 条提醒暂未安排；已优先安排近期提醒。可到「我的」→「提醒设置」调整提醒频率。"
     }
     /// 已成功调用通知中心但仍有候选未进入待发队列，需向用户说明而非按完整成功处理。
     var requiresAttention: Bool { !isSuccessful || isAtCapacity }
@@ -705,7 +705,8 @@ final class NotificationScheduler {
         let failedPlanningBillIDs = Set(planningFailures.keys)
         let pending = await center.pendingRequests()
         let existing = pending.filter { $0.identifier.hasPrefix(Self.identifierPrefix) }
-        let snoozeCount = pending.count { $0.identifier.hasPrefix(Self.snoozeIdentifierPrefix) }
+        // 待发上限由同一 App 的全部本地通知共享；测试和稍后提醒也必须预留位置。
+        let nonBillPendingCount = pending.count { !$0.identifier.hasPrefix(Self.identifierPrefix) }
         let reservedPlanCount = existing.count { request in
             guard let billID = Self.billID(fromIdentifier: request.identifier) else { return false }
             return failedPlanningBillIDs.contains(billID)
@@ -772,16 +773,17 @@ final class NotificationScheduler {
         // ponytail: 角标只在通知送达或打开 App 时更新；60 条配额外的提醒、以及按天/周计划尚未生成的
         // 后续账期，要等下一次送达/打开 App 才计入。月度计划基本不受影响。
         let selectedFreshPlans = NotificationPlanAllocator.select(
-            plans: candidatePlans,
+            // 已存在的远期请求也必须和本轮候选一起按触发时间分配，
+            // 否则它们会占满配额并挤掉新近到期的账单。
+            plans: retainedExistingPlans + candidatePlans,
             limit: max(
                 0,
                 NotificationPlanAllocator.defaultLimit
                     - reservedPlanCount
-                    - snoozeCount
-                    - retainedExistingPlans.count
+                    - nonBillPendingCount
             )
         )
-        let selectedPlans = (retainedExistingPlans + selectedFreshPlans).map { plan in
+        let selectedPlans = selectedFreshPlans.map { plan in
             var plan = plan
             plan.badge = BadgeCounter.count(at: plan.fireDate, dueDates: dueDates, calendar: calendar)
             return plan
@@ -817,11 +819,81 @@ final class NotificationScheduler {
             }
         }
 
+        let staleBeforeUpsert = existing.filter { request in
+            guard !targetIDs.contains(request.identifier) else { return false }
+            guard let billID = Self.billID(fromIdentifier: request.identifier) else { return true }
+            return !failedPlanningBillIDs.contains(billID)
+        }
+        let newlyIntroducedCount = toUpsert.count { existingByID[$0.identifier] == nil }
+        // 容量按通知中心当前全部待发请求计算，包含 snooze、测试提醒等本 App 的请求。
+        let slotsToRelease = max(
+            0,
+            pending.count + newlyIntroducedCount - NotificationPlanAllocator.defaultLimit
+        )
+        guard staleBeforeUpsert.count >= slotsToRelease else {
+            report.failures.append(NotificationReconcileFailure(
+                billID: nil,
+                identifier: nil,
+                stage: .add,
+                message: "系统待发提醒数量已满，无法安全替换旧提醒。"
+            ))
+            await center.setBadgeCount(BadgeCounter.count(at: now(), dueDates: dueDates, calendar: calendar))
+            return report
+        }
+
+        let capacityEvictions = Array(staleBeforeUpsert.prefix(slotsToRelease))
+        if !capacityEvictions.isEmpty {
+            let ids = capacityEvictions.map(\.identifier)
+            center.removePending(ids: ids)
+            var pendingAfterRemoval = await center.pendingRequests()
+            for _ in 0..<2 where ids.contains(where: { id in
+                pendingAfterRemoval.contains { $0.identifier == id }
+            }) {
+                try? await Task.sleep(nanoseconds: 50_000_000)
+                pendingAfterRemoval = await center.pendingRequests()
+            }
+            let pendingIDs = Set(pendingAfterRemoval.map(\.identifier))
+            let confirmedRemoved = capacityEvictions.filter { !pendingIDs.contains($0.identifier) }
+            guard confirmedRemoved.count == capacityEvictions.count else {
+                for original in confirmedRemoved {
+                    do {
+                        try await center.add(original)
+                    } catch {
+                        report.failures.append(NotificationReconcileFailure(
+                            billID: Self.billID(fromIdentifier: original.identifier),
+                            identifier: original.identifier,
+                            stage: .rollback,
+                            message: error.localizedDescription
+                        ))
+                    }
+                }
+                let restoredPending = await center.pendingRequests()
+                let restoredIDs = Set(restoredPending.map(\.identifier))
+                for original in confirmedRemoved where !restoredIDs.contains(original.identifier) {
+                    report.failures.append(NotificationReconcileFailure(
+                        billID: Self.billID(fromIdentifier: original.identifier),
+                        identifier: original.identifier,
+                        stage: .rollback,
+                        message: "未能恢复被移除的旧提醒。"
+                    ))
+                }
+                report.failures.append(NotificationReconcileFailure(
+                    billID: nil,
+                    identifier: nil,
+                    stage: .add,
+                    message: "系统未确认释放旧提醒，未更新提醒队列。"
+                ))
+                await center.setBadgeCount(BadgeCounter.count(at: now(), dueDates: dueDates, calendar: calendar))
+                return report
+            }
+        }
+
         // 按账单分组处理；失败账单完整回滚到修改前 pending
         let upsertByBill = Dictionary(grouping: toUpsert, by: \.billID)
         let billOrder = upsertByBill.keys.sorted { $0.uuidString < $1.uuidString }
         var failedBillIDs = failedPlanningBillIDs
         var committedUpsertIDs = Set<String>()
+        var hasUpsertFailure = false
 
         for billID in billOrder {
             let plansForBill = upsertByBill[billID] ?? []
@@ -852,6 +924,7 @@ final class NotificationScheduler {
             }
 
             if let failedIdentifier {
+                hasUpsertFailure = true
                 failedBillIDs.insert(billID)
                 report.failures.append(NotificationReconcileFailure(
                     billID: billID,
@@ -881,6 +954,63 @@ final class NotificationScheduler {
                 report.addedCount += billAdded
                 report.updatedCount += billUpdated
             }
+        }
+
+        let pendingAfterUpsert = await center.pendingRequests()
+        let pendingAfterUpsertIDs = Set(pendingAfterUpsert.map(\.identifier))
+        let successfulTargetIDs = targetIDs.filter { id in
+            guard let billID = Self.billID(fromIdentifier: id) else { return true }
+            return !failedBillIDs.contains(billID)
+        }
+        let unconfirmedTargetIDs = successfulTargetIDs.filter { !pendingAfterUpsertIDs.contains($0) }
+        for id in unconfirmedTargetIDs {
+            report.failures.append(NotificationReconcileFailure(
+                billID: Self.billID(fromIdentifier: id),
+                identifier: id,
+                stage: .add,
+                message: "系统未确认该提醒已加入待发队列。"
+            ))
+        }
+
+        // 为腾出容量而删除过旧请求时，本轮必须全量回滚；系统未确认新请求入队也同样回滚，
+        // 否则某账单失败会让其他账单的旧提醒被永久淘汰。
+        if (hasUpsertFailure && !capacityEvictions.isEmpty) || !unconfirmedTargetIDs.isEmpty {
+            let newlyIntroducedIDs = committedUpsertIDs.filter { existingByID[$0] == nil }
+            if !newlyIntroducedIDs.isEmpty {
+                center.removePending(ids: Array(newlyIntroducedIDs))
+            }
+            let overwrittenIDs = committedUpsertIDs.filter { existingByID[$0] != nil }
+            let originalsToRestore = Dictionary(
+                uniqueKeysWithValues: (capacityEvictions + overwrittenIDs.compactMap { existingByID[$0] })
+                    .map { ($0.identifier, $0) }
+            ).values
+            for original in originalsToRestore {
+                do {
+                    try await center.add(original)
+                } catch {
+                    report.failures.append(NotificationReconcileFailure(
+                        billID: Self.billID(fromIdentifier: original.identifier),
+                        identifier: original.identifier,
+                        stage: .rollback,
+                        message: error.localizedDescription
+                    ))
+                }
+            }
+            report.addedCount = 0
+            report.updatedCount = 0
+            let restoredPending = await center.pendingRequests()
+            let restoredIDs = Set(restoredPending.map(\.identifier))
+            let expectedOriginalIDs = Set(capacityEvictions.map(\.identifier)).union(overwrittenIDs)
+            for id in expectedOriginalIDs where !restoredIDs.contains(id) {
+                report.failures.append(NotificationReconcileFailure(
+                    billID: Self.billID(fromIdentifier: id),
+                    identifier: id,
+                    stage: .rollback,
+                    message: "未能恢复原有提醒。"
+                ))
+            }
+            await center.setBadgeCount(BadgeCounter.count(at: now(), dueDates: dueDates, calendar: calendar))
+            return report
         }
 
         // 全部账单 add/rollback 结束后，再删成功账单的 stale pending
@@ -1216,6 +1346,7 @@ final class NotificationScheduler {
 final class UITestNotificationCenterClient: NotificationCenterClient {
     private let status: UNAuthorizationStatus
     private let failsToAdd: Bool
+    private var pending: [String: UNNotificationRequest] = [:]
 
     init(status: UNAuthorizationStatus, failsToAdd: Bool = false) {
         self.status = status
@@ -1231,11 +1362,16 @@ final class UITestNotificationCenterClient: NotificationCenterClient {
         if failsToAdd {
             throw NSError(domain: "UITestNotificationCenterClient", code: 1)
         }
+        pending[request.identifier] = request
     }
-    func pendingRequests() async -> [UNNotificationRequest] { [] }
-    func removePending(ids: [String]) {}
+    func pendingRequests() async -> [UNNotificationRequest] { Array(pending.values) }
+    func removePending(ids: [String]) {
+        for id in ids {
+            pending.removeValue(forKey: id)
+        }
+    }
     func removeDelivered(ids: [String]) {}
-    func removeAllPending() {}
+    func removeAllPending() { pending.removeAll() }
     func removeAllDelivered() {}
 }
 #endif

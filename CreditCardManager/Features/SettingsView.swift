@@ -647,7 +647,7 @@ struct ReminderSettingsView: View {
                     .accessibilityIdentifier("notification.settings.scheduledCount")
                 if let latestReport, latestReport.isSuccessful {
                     if latestReport.isAtCapacity {
-                        Text("本轮生成 \(latestReport.candidateCount) 条候选提醒，受 60 条上限影响，\(latestReport.droppedCount) 条提醒未安排。请定期打开 App 更新提醒。")
+                        Text("本轮生成 \(latestReport.candidateCount) 条候选提醒，受 60 条上限影响，\(latestReport.droppedCount) 条暂未安排；已优先安排近期提醒。重新同步不会突破上限，可调整提醒频率后再同步。")
                             .foregroundStyle(.secondary)
                             .accessibilityIdentifier("notification.settings.capacity")
                     } else {
@@ -671,7 +671,7 @@ struct ReminderSettingsView: View {
             } header: {
                 Text("状态")
             } footer: {
-                Text("周期计划最多提前生成 12 个未来账期，受总期数限制时可能更少。最近一期按设置提醒；新生成的更远账期最多预排一次到期前提醒，设置了账单日时最多再安排一次催填。逾期提醒只预排一段时间，待发提醒最多保留 60 条。请定期打开 App 更新账期和提醒，长期不打开可能漏掉后续提醒。“重新同步提醒”只更新已有账期。")
+                Text("周期计划最多提前生成 12 个未来账期，受总期数限制时可能更少。最近一期按设置提醒；新生成的更远账期最多预排一次到期前提醒，设置了账单日时最多再安排一次催填。逾期提醒只预排一段时间，待发提醒最多保留 60 条。App 会优先安排近期提醒；超过上限的提醒需在空出名额或调整频率后才能安排。请定期打开 App 更新账期和提醒，长期不打开可能漏掉后续提醒。“重新同步提醒”只更新已有账期。")
             }
         }
         .navigationTitle("提醒设置")
