@@ -393,7 +393,8 @@ struct CreditCardManagerApp: App {
         let context = ModelContext(container)
         let calendar = Calendar.current
         let today = calendar.startOfDay(for: Date())
-        let dueDate = calendar.date(byAdding: .day, value: 14, to: today) ?? today
+        // 近 7 天内到期才会触发容量提示；远期排不下属于正常补排。
+        let dueDate = calendar.date(byAdding: .day, value: 3, to: today) ?? today
         let billingMonth = calendar.date(
             from: calendar.dateComponents([.year, .month], from: dueDate)
         ) ?? dueDate

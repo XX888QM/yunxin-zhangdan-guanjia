@@ -78,7 +78,7 @@ final class SettingsConfidenceUITests: XCTestCase {
         ]
         app.launch()
 
-        let warning = alertText(app, containing: "提醒暂未安排")
+        let warning = alertText(app, containing: "提醒未能安排")
         XCTAssertTrue(warning.waitForExistence(timeout: 10), "首次容量超限应明确告知用户")
         app.alerts.buttons["好"].tap()
         XCTAssertTrue(app.tabBars.buttons["待办"].waitForExistence(timeout: 5))
@@ -92,8 +92,8 @@ final class SettingsConfidenceUITests: XCTestCase {
         app.buttons["settings.defaultReminder"].tap()
         let capacity = app.staticTexts["notification.settings.capacity"]
         XCTAssertTrue(capacity.waitForExistence(timeout: 10), "容量状态应在提醒设置中完成异步对账后显示")
-        XCTAssertTrue(capacity.label.contains("已优先安排近期提醒"))
-        XCTAssertTrue(capacity.label.contains("重新同步不会突破上限"))
+        XCTAssertTrue(capacity.label.contains("近 7 天内有"))
+        XCTAssertTrue(capacity.label.contains("可调整提醒频率"))
         XCTAssertFalse(app.alerts.firstMatch.exists, "自动同步不应因容量已满打断用户")
         keepScreenshot(of: app, named: "提醒容量说明")
 

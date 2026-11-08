@@ -923,7 +923,7 @@ final class NotificationSchedulerTests: XCTestCase {
             center.pending.contains { $0.identifier.contains(newlyDue.billID.uuidString) },
             "新近到期账单必须优先于旧远期请求获得提醒"
         )
-        XCTAssertTrue(report.isAtCapacity)
+        XCTAssertGreaterThan(report.droppedCount, 0)
     }
 
     func testNewRequestIsAddedBeforeStaleRemoval() async {
@@ -1446,8 +1446,61 @@ final class NotificationSchedulerTests: XCTestCase {
         XCTAssertEqual(report.candidateCount, 61)
         XCTAssertEqual(report.targetCount, 60)
         XCTAssertEqual(report.droppedCount, 1)
+        XCTAssertEqual(report.nearTermDroppedCount, 0)
+        XCTAssertFalse(report.isAtCapacity, "一个月后的提醒排不下是正常补排，不打扰用户")
+        XCTAssertFalse(report.requiresAttention)
+    }
+
+    func testOnlyNearTermDroppedRemindersRequireAttention() async {
+        let center = StatefulNotificationCenterClient()
+        let scheduler = NotificationScheduler(
+            center: center,
+            calendar: calendar,
+            now: { self.date(2026, 7, 1, 0) },
+            preferencesProvider: { self.prefs(overdue: .off, privacy: .full) }
+        )
+        let snapshots = (0..<61).map { index in
+            BillReminderSnapshot(
+                billID: UUID(),
+                cardName: "近期账单\(index)",
+                dueDate: date(2026, 7, 2 + index % 5, 9),
+                remainingAmount: 1,
+                reminderOffsets: [0]
+            )
+        }
+
+        let report = await scheduler.reconcile(snapshots)
+
+        XCTAssertEqual(report.nearTermDroppedCount, 1)
         XCTAssertTrue(report.isAtCapacity)
-        XCTAssertTrue(report.requiresAttention)
+        XCTAssertTrue(report.capacityDescription.contains("近 7 天内有 1 条"))
+    }
+
+    func testNearTermOverdueBeatsFarFuturePreDueForRemainingSlots() {
+        let now = date(2026, 7, 1, 0)
+        let overdueBill = UUID()
+        let overdue = (1...5).map { day in
+            ReminderPlan(
+                billID: overdueBill, kind: .overdue,
+                identifier: "ccm.bill.\(overdueBill.uuidString).od1.\(day)",
+                fireDate: date(2026, 7, day + 1, 9), title: "", body: ""
+            )
+        }
+        let farBill = UUID()
+        let far = (0..<5).map { month in
+            ReminderPlan(
+                billID: farBill, kind: .preDue,
+                identifier: "ccm.bill.\(farBill.uuidString).day.\(month)",
+                fireDate: date(2026, 9 + month, 1, 9), title: "", body: ""
+            )
+        }
+        let cutoff = date(2026, 7, 8, 0)
+        let selected = NotificationPlanAllocator.select(plans: far + overdue, limit: 6, nearTermCutoff: cutoff)
+        XCTAssertEqual(Set(selected.map(\.identifier)), Set(overdue.map(\.identifier) + [far[0].identifier]),
+                       "近 7 天的逾期催还先分配，剩余名额再给远期")
+        let legacy = NotificationPlanAllocator.select(plans: far + overdue, limit: 6)
+        XCTAssertGreaterThan(legacy.filter { $0.billID == farBill }.count, 1, "不传截止时间时保持原分配规则")
+        _ = now
     }
 
     func testCapacityReplacementReleasesSlotsBeforeAddingNewRequests() async {

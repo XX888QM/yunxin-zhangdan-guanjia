@@ -1984,7 +1984,7 @@ final class PersistenceTests: XCTestCase {
             configurations: ModelConfiguration(isStoredInMemoryOnly: true)
         )
         let context = container.mainContext
-        let dueDate = Date().addingTimeInterval(86_400 * 14)
+        let dueDate = Date().addingTimeInterval(86_400 * 3)
         for _ in 0..<61 {
             context.insert(Bill(
                 billingMonth: dueDate, amount: 100, dueDate: dueDate,
@@ -1998,7 +1998,7 @@ final class PersistenceTests: XCTestCase {
             scheduler: NotificationScheduler(center: PersistenceNotificationCenter()),
             shouldShowCapacityWarning: { $0.isAtCapacity }
         )
-        XCTAssertTrue(prompt?.contains("提醒暂未安排") ?? false)
+        XCTAssertTrue(prompt?.contains("提醒未能安排") ?? false)
     }
 }
 

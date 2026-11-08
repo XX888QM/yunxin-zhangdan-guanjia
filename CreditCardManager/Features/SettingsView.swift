@@ -646,8 +646,10 @@ struct ReminderSettingsView: View {
                 Text("当前系统待发 \(scheduledCount) 条账单提醒（最多 60 条）")
                     .accessibilityIdentifier("notification.settings.scheduledCount")
                 if let latestReport, latestReport.isSuccessful {
-                    if latestReport.isAtCapacity {
-                        Text("本轮生成 \(latestReport.candidateCount) 条候选提醒，受 60 条上限影响，\(latestReport.droppedCount) 条暂未安排；已优先安排近期提醒。重新同步不会突破上限，可调整提醒频率后再同步。")
+                    if latestReport.droppedCount > 0 {
+                        Text(latestReport.isAtCapacity
+                             ? "本轮生成 \(latestReport.candidateCount) 条候选提醒，受 60 条上限影响，近 7 天内有 \(latestReport.nearTermDroppedCount) 条未能安排，可调整提醒频率后再同步。"
+                             : "本轮生成 \(latestReport.candidateCount) 条候选提醒，近期提醒已全部安排；\(latestReport.droppedCount) 条较远的提醒会在打开 App 或后台刷新时陆续补上。")
                             .foregroundStyle(.secondary)
                             .accessibilityIdentifier("notification.settings.capacity")
                     } else {

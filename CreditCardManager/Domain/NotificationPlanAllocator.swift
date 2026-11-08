@@ -33,6 +33,24 @@ enum NotificationPlanAllocator {
     /// - 第一轮：每笔账单保证最近一条（优先到期前，否则逾期）
     /// - 第二轮起：按账单轮询补到期前提醒
     /// - 最后：轮询补逾期提醒
+    /// 传入 `nearTermCutoff` 时分两层：先在截止时间前的提醒里按下述规则分配，
+    /// 剩余名额再分给更远的提醒——近期逾期催还不会被几个月后的到期提醒挤掉。
+    /// ponytail: 此时「每笔保证一条」只在各层内成立；近期占满时远期账单可能暂时一条都没有，
+    /// 靠打开 App / 后台刷新在它进入近期后补排。需要跨层保底再加第三层。
+    static func select(
+        plans: [ReminderPlan],
+        limit: Int = defaultLimit,
+        nearTermCutoff: Date?
+    ) -> [ReminderPlan] {
+        guard let nearTermCutoff else { return select(plans: plans, limit: limit) }
+        let nearTerm = select(plans: plans.filter { $0.fireDate < nearTermCutoff }, limit: limit)
+        let later = select(
+            plans: plans.filter { $0.fireDate >= nearTermCutoff },
+            limit: limit - nearTerm.count
+        )
+        return nearTerm + later
+    }
+
     static func select(plans: [ReminderPlan], limit: Int = defaultLimit) -> [ReminderPlan] {
         guard limit > 0, !plans.isEmpty else { return [] }
 

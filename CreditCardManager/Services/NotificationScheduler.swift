@@ -116,6 +116,8 @@ struct NotificationReconcileReport: Sendable, Equatable {
     /// 本轮根据账单和当前偏好生成的全部候选提醒数，可能超过系统保留上限。
     var candidateCount = 0
     var targetCount = 0
+    /// 排不下的提醒中，触发时间落在未来 `nearTermDays` 天内的条数；只有它会打扰用户。
+    var nearTermDroppedCount = 0
     var addedCount = 0
     var updatedCount = 0
     var unchangedCount = 0
@@ -123,10 +125,13 @@ struct NotificationReconcileReport: Sendable, Equatable {
     var failures: [NotificationReconcileFailure] = []
 
     var isSuccessful: Bool { failures.isEmpty }
+    static let nearTermDays = 7
     var droppedCount: Int { max(0, candidateCount - targetCount) }
-    var isAtCapacity: Bool { droppedCount > 0 }
+    /// 远期提醒排不下是常态（系统最多保留 64 条，打开 App/后台刷新会继续补排），不算异常；
+    /// 只有近 7 天内该响的提醒也排不下才需要告诉用户。
+    var isAtCapacity: Bool { nearTermDroppedCount > 0 }
     var capacityDescription: String {
-        "受系统待发提醒数量限制，\(droppedCount) 条提醒暂未安排；已优先安排近期提醒。可到「我的」→「提醒设置」调整提醒频率。"
+        "受系统待发提醒数量限制，近 \(Self.nearTermDays) 天内有 \(nearTermDroppedCount) 条提醒未能安排。可到「我的」→「提醒设置」调整提醒频率。"
     }
     /// 已成功调用通知中心但仍有候选未进入待发队列，需向用户说明而非按完整成功处理。
     var requiresAttention: Bool { !isSuccessful || isAtCapacity }
@@ -772,6 +777,9 @@ final class NotificationScheduler {
         let dueDates = snapshots.map(\.dueDate)
         // ponytail: 角标只在通知送达或打开 App 时更新；60 条配额外的提醒、以及按天/周计划尚未生成的
         // 后续账期，要等下一次送达/打开 App 才计入。月度计划基本不受影响。
+        let nearTermLimit = calendar.date(
+            byAdding: .day, value: NotificationReconcileReport.nearTermDays, to: now()
+        ) ?? now()
         let selectedFreshPlans = NotificationPlanAllocator.select(
             // 已存在的远期请求也必须和本轮候选一起按触发时间分配，
             // 否则它们会占满配额并挤掉新近到期的账单。
@@ -781,16 +789,21 @@ final class NotificationScheduler {
                 NotificationPlanAllocator.defaultLimit
                     - reservedPlanCount
                     - nonBillPendingCount
-            )
+            ),
+            nearTermCutoff: nearTermLimit
         )
         let selectedPlans = selectedFreshPlans.map { plan in
             var plan = plan
             plan.badge = BadgeCounter.count(at: plan.fireDate, dueDates: dueDates, calendar: calendar)
             return plan
         }
+        let selectedIDs = Set(selectedPlans.map(\.identifier))
         var report = NotificationReconcileReport(
             candidateCount: candidatePlans.count + retainedExistingPlans.count + reservedPlanCount,
-            targetCount: selectedPlans.count + reservedPlanCount
+            targetCount: selectedPlans.count + reservedPlanCount,
+            nearTermDroppedCount: (retainedExistingPlans + candidatePlans).count {
+                !selectedIDs.contains($0.identifier) && $0.fireDate < nearTermLimit
+            }
         )
         report.failures.append(contentsOf: planningFailures.map {
             NotificationReconcileFailure(
