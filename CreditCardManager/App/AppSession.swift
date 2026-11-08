@@ -7,7 +7,7 @@ final class AppSession: ObservableObject {
     static let faceIDEnabledKey = "faceIDEnabled"
     static let lastSuccessfulBackupAtKey = "lastSuccessfulBackupAt"
     static let backupReminderSnoozedUntilKey = "backupReminderSnoozedUntil"
-    static let hasShownReminderCapacityWarningKey = "hasShownReminderCapacityWarning"
+    static let reminderCapacityWarningBillIDsKey = "reminderCapacityWarningBillIDs"
 
     @Published private(set) var hasCompletedOnboarding: Bool
     /// 历史键名 faceIDEnabled；语义为「应用锁」（设备身份验证，含 Face ID + 设备密码）。
@@ -29,16 +29,19 @@ final class AppSession: ObservableObject {
         defaults.set(date, forKey: Self.backupReminderSnoozedUntilKey)
     }
 
-    /// 容量恢复后允许下次再次超限时提示一次，避免每次回前台重复打断用户。
-    func shouldShowReminderCapacityWarning(isAtCapacity: Bool) -> Bool {
-        guard isAtCapacity else {
-            defaults.set(false, forKey: Self.hasShownReminderCapacityWarningKey)
+    /// 同一批或更少的近期无提醒账单不重复提示；出现新账单或风险恢复后再提示。
+    func shouldShowReminderCapacityWarning(uncoveredBillIDs: Set<UUID>) -> Bool {
+        guard !uncoveredBillIDs.isEmpty else {
+            defaults.removeObject(forKey: Self.reminderCapacityWarningBillIDsKey)
             return false
         }
-        guard !defaults.bool(forKey: Self.hasShownReminderCapacityWarningKey) else {
+        let identifiers = uncoveredBillIDs.map(\.uuidString).sorted()
+        let current = Set(identifiers)
+        let previous = Set(defaults.stringArray(forKey: Self.reminderCapacityWarningBillIDsKey) ?? [])
+        defaults.set(identifiers, forKey: Self.reminderCapacityWarningBillIDsKey)
+        guard !current.isSubset(of: previous) else {
             return false
         }
-        defaults.set(true, forKey: Self.hasShownReminderCapacityWarningKey)
         return true
     }
 

@@ -1992,13 +1992,16 @@ final class PersistenceTests: XCTestCase {
             ))
         }
         try context.save()
+        let scheduler = NotificationScheduler(
+            center: PersistenceNotificationCenter(),
+            capacityWarningPolicy: { !$0.isEmpty }
+        )
         let prompt = await NotificationLifecycle.reconcileIfActive(
             .active,
             modelContext: context,
-            scheduler: NotificationScheduler(center: PersistenceNotificationCenter()),
-            shouldShowCapacityWarning: { $0.isAtCapacity }
+            scheduler: scheduler
         )
-        XCTAssertTrue(prompt?.contains("提醒未能安排") ?? false)
+        XCTAssertTrue(prompt?.contains("未安排任何近期提醒") ?? false)
     }
 }
 

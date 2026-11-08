@@ -134,6 +134,7 @@ struct CreditCardManagerApp: App {
             ReminderDefaults.store = defaults
             if startLocked || enableShieldTrigger
                 || arguments.contains("-ui-seed-reminder-capacity")
+                || arguments.contains("-ui-seed-reminder-coverage")
                 || arguments.contains("-ui-seed-legacy-backup-conflict") {
                 defaults.set(true, forKey: AppSession.hasCompletedOnboardingKey)
             }
@@ -164,6 +165,12 @@ struct CreditCardManagerApp: App {
         authentication = SystemAuthenticationClient()
 #endif
         appStorageDefaults = defaults
+        if isUITesting, arguments.contains("-ui-seed-reminder-coverage") {
+            defaults.set(
+                OverdueReminderFrequency.threeTimesDaily.rawValue,
+                forKey: NotificationPreferences.overdueFrequencyKey
+            )
+        }
 
         let configuration = ModelConfiguration(isStoredInMemoryOnly: isUITesting)
         var failsFirstLoad = isUITesting && arguments.contains("-ui-fail-store-once")
@@ -179,6 +186,12 @@ struct CreditCardManagerApp: App {
             )
         }
         _dataStore = StateObject(wrappedValue: dataStore)
+
+        let session = AppSession(
+            defaults: defaults,
+            appLock: AppLockService(authentication: authentication)
+        )
+        _session = StateObject(wrappedValue: session)
 
         let preferencesProvider: () -> NotificationPreferences = {
             NotificationPreferences.load(from: defaults)
@@ -200,26 +213,25 @@ struct CreditCardManagerApp: App {
                     status: status,
                     failsToAdd: arguments.contains("-ui-notifications-add-fails")
                 ),
-                preferencesProvider: preferencesProvider
+                preferencesProvider: preferencesProvider,
+                capacityWarningPolicy: session.shouldShowReminderCapacityWarning
             )
         } else {
             notificationScheduler = NotificationScheduler(
-                preferencesProvider: preferencesProvider
+                preferencesProvider: preferencesProvider,
+                capacityWarningPolicy: session.shouldShowReminderCapacityWarning
             )
         }
 #else
         notificationScheduler = NotificationScheduler(
-            preferencesProvider: preferencesProvider
+            preferencesProvider: preferencesProvider,
+            capacityWarningPolicy: session.shouldShowReminderCapacityWarning
         )
 #endif
         notificationScheduler.setNavigationModel(navigation)
         NotificationScheduler.installForegroundPresentation()
         requestsSystemPermission = !isUITesting
 
-        _session = StateObject(wrappedValue: AppSession(
-            defaults: defaults,
-            appLock: AppLockService(authentication: authentication)
-        ))
         let didRegisterBackgroundRefresh = AppBackgroundRefresh.register(
             isUITesting: isUITesting,
             containerProvider: { dataStore.container },
@@ -253,6 +265,11 @@ struct CreditCardManagerApp: App {
            arguments.contains("-ui-seed-reminder-capacity"),
            let container = dataStore.container {
             Self.seedReminderCapacity(in: container)
+        }
+        if isUITesting,
+           arguments.contains("-ui-seed-reminder-coverage"),
+           let container = dataStore.container {
+            Self.seedReminderCoverage(in: container)
         }
         if isUITesting,
            arguments.contains("-ui-seed-legacy-backup-conflict"),
@@ -414,6 +431,42 @@ struct CreditCardManagerApp: App {
         } catch {
             Logger.persistence.error(
                 "UI 测试提醒容量种子保存失败: \(String(describing: error), privacy: .public)"
+            )
+        }
+    }
+
+    /// 仅 UI 测试：4 笔逾期账单即使当天已过 20 点仍至少生成 72 条近期催还，
+    /// 每笔保留一条后仍会少排重复提醒。
+    private static func seedReminderCoverage(in container: ModelContainer) {
+        let context = ModelContext(container)
+        let calendar = Calendar.current
+        let today = calendar.startOfDay(for: Date())
+        let remoteDueDate = calendar.date(byAdding: .day, value: 20, to: today) ?? today
+        let bills = (0..<4).map { index in
+            Bill(
+                billingMonth: today,
+                amount: 100,
+                dueDate: today,
+                title: "逾期重复提醒测试\(index + 1)",
+                category: .rent,
+                card: nil
+            )
+        } + [
+            Bill(
+                billingMonth: remoteDueDate,
+                amount: 100,
+                dueDate: remoteDueDate,
+                title: "远期保底提醒测试",
+                category: .rent,
+                card: nil
+            )
+        ]
+        insertSeedBills(bills, into: context)
+        do {
+            try context.save()
+        } catch {
+            Logger.persistence.error(
+                "UI 测试提醒覆盖种子保存失败: \(String(describing: error), privacy: .public)"
             )
         }
     }

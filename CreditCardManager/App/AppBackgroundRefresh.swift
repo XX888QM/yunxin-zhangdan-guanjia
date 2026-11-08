@@ -110,7 +110,7 @@ enum AppBackgroundRefresh {
         if !report.isSuccessful {
             Logger.backgroundRefresh.error("后台提醒同步失败: \(report.failures.count, privacy: .public) 项")
         } else if report.isAtCapacity {
-            Logger.backgroundRefresh.warning("后台提醒同步受容量限制: 近期 \(report.nearTermDroppedCount, privacy: .public) 条未安排")
+            Logger.backgroundRefresh.warning("后台提醒同步受容量限制: 近期 \(report.nearTermUncoveredBillCount, privacy: .public) 笔账单无提醒")
         }
         return BackgroundRefreshResult(
             didReconcilePlans: didReconcilePlans,

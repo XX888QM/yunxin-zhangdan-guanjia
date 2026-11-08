@@ -78,7 +78,7 @@ final class SettingsConfidenceUITests: XCTestCase {
         ]
         app.launch()
 
-        let warning = alertText(app, containing: "提醒未能安排")
+        let warning = alertText(app, containing: "未安排任何近期提醒")
         XCTAssertTrue(warning.waitForExistence(timeout: 10), "首次容量超限应明确告知用户")
         app.alerts.buttons["好"].tap()
         XCTAssertTrue(app.tabBars.buttons["待办"].waitForExistence(timeout: 5))
@@ -93,12 +93,45 @@ final class SettingsConfidenceUITests: XCTestCase {
         let capacity = app.staticTexts["notification.settings.capacity"]
         XCTAssertTrue(capacity.waitForExistence(timeout: 10), "容量状态应在提醒设置中完成异步对账后显示")
         XCTAssertTrue(capacity.label.contains("近 7 天内有"))
-        XCTAssertTrue(capacity.label.contains("可调整提醒频率"))
+        XCTAssertTrue(capacity.label.contains("笔账单未安排任何近期提醒"))
         XCTAssertFalse(app.alerts.firstMatch.exists, "自动同步不应因容量已满打断用户")
         keepScreenshot(of: app, named: "提醒容量说明")
 
         app.navigationBars["提醒设置"].buttons.firstMatch.tap()
         XCTAssertTrue(app.navigationBars["我的"].waitForExistence(timeout: 5), "返回后应回到设置页")
+    }
+
+    @MainActor
+    func testReminderCapacityDropsRepeatsWithoutInterruptingCoveredBills() {
+        let app = XCUIApplication()
+        app.launchArguments = [
+            "-ui-testing",
+            "-ui-notifications-authorized",
+            "-ui-seed-reminder-coverage"
+        ]
+        app.launch()
+
+        XCTAssertTrue(app.tabBars.buttons["待办"].waitForExistence(timeout: 5))
+        XCTAssertFalse(
+            app.alerts.firstMatch.waitForExistence(timeout: 2),
+            "每笔账单已有提醒时，少排重复提醒不应打断用户"
+        )
+
+        app.tabBars.buttons["我的"].tap()
+        app.buttons["settings.defaultReminder"].tap()
+        let capacity = app.staticTexts["notification.settings.capacity"]
+        XCTAssertTrue(capacity.waitForExistence(timeout: 10))
+        XCTAssertTrue(capacity.label.contains("近期每笔账单至少已安排一条"))
+        XCTAssertTrue(capacity.label.contains("会尝试补排"))
+        XCTAssertFalse(app.alerts.firstMatch.exists)
+        keepScreenshot(of: app, named: "重复提醒暂未排入说明")
+
+        app.navigationBars["提醒设置"].buttons.firstMatch.tap()
+        XCTAssertTrue(app.navigationBars["我的"].waitForExistence(timeout: 5))
+        XCUIDevice.shared.press(.home)
+        app.activate()
+        XCTAssertTrue(app.tabBars.buttons["我的"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.alerts.firstMatch.exists, "回到 App 也不能因重复提醒未排入而弹窗")
     }
 
     @MainActor

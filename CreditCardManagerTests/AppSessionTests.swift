@@ -211,14 +211,19 @@ final class AppSessionTests: XCTestCase {
         XCTAssertTrue(defaults.bool(forKey: AppSession.hasCompletedOnboardingKey))
     }
 
-    func testReminderCapacityWarningIsShownOnceUntilCapacityRecovers() {
+    func testReminderCapacityWarningOnlyRepeatsForNewOrRestoredBills() {
         let defaults = makeDefaults()
         let session = makeSession(defaults: defaults, authentication: FakeAuthenticationClient())
+        let first = UUID()
+        let second = UUID()
 
-        XCTAssertTrue(session.shouldShowReminderCapacityWarning(isAtCapacity: true))
-        XCTAssertFalse(session.shouldShowReminderCapacityWarning(isAtCapacity: true))
-        XCTAssertFalse(session.shouldShowReminderCapacityWarning(isAtCapacity: false))
-        XCTAssertTrue(session.shouldShowReminderCapacityWarning(isAtCapacity: true))
+        XCTAssertTrue(session.shouldShowReminderCapacityWarning(uncoveredBillIDs: [first, second]))
+        let reopened = makeSession(defaults: defaults, authentication: FakeAuthenticationClient())
+        XCTAssertFalse(reopened.shouldShowReminderCapacityWarning(uncoveredBillIDs: [first, second]))
+        XCTAssertFalse(reopened.shouldShowReminderCapacityWarning(uncoveredBillIDs: [first]))
+        XCTAssertTrue(reopened.shouldShowReminderCapacityWarning(uncoveredBillIDs: [first, second]))
+        XCTAssertFalse(reopened.shouldShowReminderCapacityWarning(uncoveredBillIDs: []))
+        XCTAssertTrue(reopened.shouldShowReminderCapacityWarning(uncoveredBillIDs: [first]))
     }
 
     // MARK: - 设备身份验证 / 并发 / inactive

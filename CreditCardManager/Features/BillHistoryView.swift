@@ -603,7 +603,7 @@ struct BillOccurrenceDetailView: View {
                     .voidAndReconcile(payment, notificationScheduler: notificationScheduler)
                 if result.postSaveReport.scheduleErrorMessage != nil {
                     message = "还款已撤销，但账期更新失败，重开 App 会自动补上。"
-                } else if result.postSaveReport.notificationReport.isSuccessful && result.postSaveReport.notificationReport.isAtCapacity {
+                } else if notificationScheduler.shouldPresentCapacityWarning(for: result.postSaveReport.notificationReport) {
                     message = "还款已撤销，但\(result.postSaveReport.notificationReport.capacityDescription)"
                 } else if !result.postSaveReport.notificationReport.isSuccessful {
                     message = "还款已撤销，提醒未生效。"
@@ -725,7 +725,7 @@ private struct PaymentRecordEditSheet: View {
                     )
                 if result.postSaveReport.scheduleErrorMessage != nil {
                     errorMessage = "还款已保存，但账期更新失败，重开 App 会自动补上。"
-                } else if result.postSaveReport.notificationReport.isSuccessful && result.postSaveReport.notificationReport.isAtCapacity {
+                } else if notificationScheduler.shouldPresentCapacityWarning(for: result.postSaveReport.notificationReport) {
                     errorMessage = "还款已保存，但\(result.postSaveReport.notificationReport.capacityDescription)"
                 } else if !result.postSaveReport.notificationReport.isSuccessful {
                     errorMessage = "还款已保存，提醒未生效。"

@@ -227,7 +227,7 @@ struct BillFormView: View {
                     scheduler: notificationScheduler
                 ).reconcile()
                 isSaving = false
-                if reminderReport.isSuccessful && reminderReport.isAtCapacity {
+                if notificationScheduler.shouldPresentCapacityWarning(for: reminderReport) {
                     dismissAfterWarning = true
                     notificationWarning = "账单已保存，但\(reminderReport.capacityDescription)"
                 } else if reminderReport.isSuccessful {
@@ -419,7 +419,7 @@ struct RepaymentSheet: View {
                 if result.postSaveReport.scheduleErrorMessage != nil {
                     postSaveWarningTitle = "账单更新失败"
                     postSaveWarning = "还款已记录，但下一期生成失败，重开 App 会自动补上。"
-                } else if result.postSaveReport.notificationReport.isSuccessful && result.postSaveReport.notificationReport.isAtCapacity {
+                } else if notificationScheduler.shouldPresentCapacityWarning(for: result.postSaveReport.notificationReport) {
                     postSaveWarningTitle = "部分提醒未安排"
                     postSaveWarning = "还款已记录，但\(result.postSaveReport.notificationReport.capacityDescription)"
                 } else if !result.postSaveReport.notificationReport.isSuccessful {
@@ -1097,7 +1097,7 @@ struct BillPlanFormView: View {
                     scheduler: notificationScheduler
                 ).reconcile()
                 isSaving = false
-                if reminderErrors.isSuccessful && reminderErrors.isAtCapacity {
+                if notificationScheduler.shouldPresentCapacityWarning(for: reminderErrors) {
                     postSaveWarning = "计划已保存，但\(reminderErrors.capacityDescription)"
                     return
                 }
@@ -1422,7 +1422,7 @@ struct PendingAmountFillSheet: View {
                     scheduler: notificationScheduler
                 ).reconcile()
                 isSaving = false
-                if report.isSuccessful && report.isAtCapacity {
+                if notificationScheduler.shouldPresentCapacityWarning(for: report) {
                     errorMessage = "已保存，但\(report.capacityDescription)"
                     return
                 }
@@ -1561,7 +1561,7 @@ struct BillAmountEditSheet: View {
                     modelContext: modelContext,
                     scheduler: notificationScheduler
                 ).reconcile()
-                if reminderErrors.isSuccessful && reminderErrors.isAtCapacity {
+                if notificationScheduler.shouldPresentCapacityWarning(for: reminderErrors) {
                     errorMessage = "已保存，但\(reminderErrors.capacityDescription)"
                     return
                 }
@@ -1976,7 +1976,7 @@ struct BillPlanDetailView: View {
                     scheduler: notificationScheduler
                 ).reconcile()
                 isStopping = false
-                if report.isSuccessful && report.isAtCapacity {
+                if notificationScheduler.shouldPresentCapacityWarning(for: report) {
                     message = "计划已停止，但\(report.capacityDescription)"
                 } else if !report.isSuccessful {
                     message = "计划已停止，但提醒更新未完全成功，请稍后重开 App 重试。"

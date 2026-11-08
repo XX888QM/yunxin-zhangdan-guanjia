@@ -156,10 +156,7 @@ struct AppRootView: View {
                 if let message = await NotificationLifecycle.reconcileIfActive(
                     newPhase,
                     modelContext: modelContext,
-                    scheduler: notificationScheduler,
-                    shouldShowCapacityWarning: {
-                        session.shouldShowReminderCapacityWarning(isAtCapacity: $0.isAtCapacity)
-                    }
+                    scheduler: notificationScheduler
                 ) {
                     navigation.showMessage(message)
                 }

@@ -1472,8 +1472,9 @@ final class NotificationSchedulerTests: XCTestCase {
         let report = await scheduler.reconcile(snapshots)
 
         XCTAssertEqual(report.nearTermDroppedCount, 1)
+        XCTAssertEqual(report.nearTermUncoveredBillCount, 1)
         XCTAssertTrue(report.isAtCapacity)
-        XCTAssertTrue(report.capacityDescription.contains("近 7 天内有 1 条"))
+        XCTAssertTrue(report.capacityDescription.contains("近 7 天内有 1 笔账单"))
     }
 
     func testNearTermOverdueBeatsFarFuturePreDueForRemainingSlots() {
@@ -1501,6 +1502,84 @@ final class NotificationSchedulerTests: XCTestCase {
         let legacy = NotificationPlanAllocator.select(plans: far + overdue, limit: 6)
         XCTAssertGreaterThan(legacy.filter { $0.billID == farBill }.count, 1, "不传截止时间时保持原分配规则")
         _ = now
+    }
+
+    func testCapacityKeepsOneReminderForLaterBillBeforeNearTermRepeats() async {
+        let now = date(2026, 7, 1, 10)
+        let center = StatefulNotificationCenterClient()
+        let scheduler = NotificationScheduler(
+            center: center,
+            calendar: calendar,
+            now: { now },
+            preferencesProvider: { self.prefs(overdue: .threeTimesDaily, privacy: .full) }
+        )
+        var snapshots = (0..<3).map { index in
+            BillReminderSnapshot(
+                billID: UUID(),
+                cardName: "逾期账单\(index)",
+                dueDate: date(2026, 6, 30, 9),
+                remainingAmount: 100,
+                reminderOffsets: [0]
+            )
+        }
+        let laterBillID = UUID()
+        snapshots.append(BillReminderSnapshot(
+            billID: laterBillID,
+            cardName: "第八天到期",
+            dueDate: date(2026, 7, 9, 9),
+            remainingAmount: 100,
+            reminderOffsets: [0]
+        ))
+
+        let report = await scheduler.reconcile(snapshots)
+
+        XCTAssertTrue(report.isSuccessful)
+        XCTAssertEqual(center.pending.count, NotificationPlanAllocator.defaultLimit)
+        XCTAssertEqual(report.nearTermDroppedCount, 1, "少排的是一条近期重复催还")
+        XCTAssertEqual(report.nearTermUncoveredBillCount, 0, "每笔近期账单仍有至少一条提醒")
+        XCTAssertFalse(report.isAtCapacity, "少排重复催还只在设置页说明，不打断用户")
+        XCTAssertTrue(
+            center.pending.contains { NotificationScheduler.billID(fromIdentifier: $0.identifier) == laterBillID },
+            "近期重复催还不能挤掉另一笔账单唯一的到期提醒"
+        )
+    }
+
+    func testNearTermSelectionKeepsTrueEarliestReminderForEachBill() {
+        let firstBillID = UUID()
+        let secondBillID = UUID()
+        let cutoff = date(2026, 7, 8, 0)
+        let earliestOverdue = ReminderPlan(
+            billID: firstBillID,
+            kind: .overdue,
+            identifier: "first.overdue",
+            fireDate: date(2026, 7, 2, 9),
+            title: "",
+            body: ""
+        )
+        let laterPreDue = ReminderPlan(
+            billID: firstBillID,
+            kind: .preDue,
+            identifier: "first.predue",
+            fireDate: date(2026, 7, 6, 9),
+            title: "",
+            body: ""
+        )
+        let secondBill = ReminderPlan(
+            billID: secondBillID,
+            kind: .preDue,
+            identifier: "second.predue",
+            fireDate: date(2026, 7, 3, 9),
+            title: "",
+            body: ""
+        )
+
+        let selected = NotificationPlanAllocator.select(
+            plans: [laterPreDue, secondBill, earliestOverdue],
+            limit: 2,
+            nearTermCutoff: cutoff
+        )
+
+        XCTAssertEqual(Set(selected.map(\.identifier)), ["first.overdue", "second.predue"])
     }
 
     func testCapacityReplacementReleasesSlotsBeforeAddingNewRequests() async {

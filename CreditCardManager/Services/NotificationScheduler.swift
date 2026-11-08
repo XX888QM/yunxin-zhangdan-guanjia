@@ -116,8 +116,10 @@ struct NotificationReconcileReport: Sendable, Equatable {
     /// 本轮根据账单和当前偏好生成的全部候选提醒数，可能超过系统保留上限。
     var candidateCount = 0
     var targetCount = 0
-    /// 排不下的提醒中，触发时间落在未来 `nearTermDays` 天内的条数；只有它会打扰用户。
+    /// 近期待发中未入选的请求数，包含少排的重复提醒。
     var nearTermDroppedCount = 0
+    /// 近期待发候选中，一条近期提醒也未入选的账期。
+    var nearTermUncoveredBillIDs = Set<UUID>()
     var addedCount = 0
     var updatedCount = 0
     var unchangedCount = 0
@@ -127,11 +129,11 @@ struct NotificationReconcileReport: Sendable, Equatable {
     var isSuccessful: Bool { failures.isEmpty }
     static let nearTermDays = 7
     var droppedCount: Int { max(0, candidateCount - targetCount) }
-    /// 远期提醒排不下是常态（系统最多保留 64 条，打开 App/后台刷新会继续补排），不算异常；
-    /// 只有近 7 天内该响的提醒也排不下才需要告诉用户。
-    var isAtCapacity: Bool { nearTermDroppedCount > 0 }
+    var nearTermUncoveredBillCount: Int { nearTermUncoveredBillIDs.count }
+    /// 少排重复提醒只在设置页说明；近期账期完全没有提醒时需要警告。
+    var isAtCapacity: Bool { !nearTermUncoveredBillIDs.isEmpty }
     var capacityDescription: String {
-        "受系统待发提醒数量限制，近 \(Self.nearTermDays) 天内有 \(nearTermDroppedCount) 条提醒未能安排。可到「我的」→「提醒设置」调整提醒频率。"
+        "受待发提醒容量限制，近 \(Self.nearTermDays) 天内有 \(nearTermUncoveredBillCount) 笔账单未安排任何近期提醒。请到「我的」→「提醒设置」查看并调整提醒频率。"
     }
     /// 已成功调用通知中心但仍有候选未进入待发队列，需向用户说明而非按完整成功处理。
     var requiresAttention: Bool { !isSuccessful || isAtCapacity }
@@ -259,6 +261,7 @@ final class NotificationScheduler {
     private let calendar: Calendar
     private let now: () -> Date
     private let preferencesProvider: () -> NotificationPreferences
+    private let capacityWarningPolicy: (Set<UUID>) -> Bool
     private var operationTail: Task<Void, Never>?
     private weak var navigation: AppNavigationModel?
 
@@ -266,15 +269,22 @@ final class NotificationScheduler {
         center: any NotificationCenterClient = SystemNotificationCenterClient(),
         calendar: Calendar = .current,
         now: @escaping () -> Date = Date.init,
-        preferencesProvider: @escaping () -> NotificationPreferences = { NotificationPreferences.load() }
+        preferencesProvider: @escaping () -> NotificationPreferences = { NotificationPreferences.load() },
+        capacityWarningPolicy: @escaping (Set<UUID>) -> Bool = { !$0.isEmpty }
     ) {
         self.center = center
         self.calendar = calendar
         self.now = now
         self.preferencesProvider = preferencesProvider
+        self.capacityWarningPolicy = capacityWarningPolicy
         Self.presentationDelegate.responseHandler = { [weak self] response in
             await self?.handle(response)
         }
+    }
+
+    func shouldPresentCapacityWarning(for report: NotificationReconcileReport) -> Bool {
+        guard report.isSuccessful else { return false }
+        return capacityWarningPolicy(report.nearTermUncoveredBillIDs)
     }
 
     static func installForegroundPresentation() {
@@ -798,12 +808,17 @@ final class NotificationScheduler {
             return plan
         }
         let selectedIDs = Set(selectedPlans.map(\.identifier))
+        let nearTermBillIDs = Set((retainedExistingPlans + candidatePlans)
+            .filter { $0.fireDate < nearTermLimit }.map(\.billID))
+        let selectedNearTermBillIDs = Set(selectedPlans
+            .filter { $0.fireDate < nearTermLimit }.map(\.billID))
         var report = NotificationReconcileReport(
             candidateCount: candidatePlans.count + retainedExistingPlans.count + reservedPlanCount,
             targetCount: selectedPlans.count + reservedPlanCount,
             nearTermDroppedCount: (retainedExistingPlans + candidatePlans).count {
                 !selectedIDs.contains($0.identifier) && $0.fireDate < nearTermLimit
-            }
+            },
+            nearTermUncoveredBillIDs: nearTermBillIDs.subtracting(selectedNearTermBillIDs)
         )
         report.failures.append(contentsOf: planningFailures.map {
             NotificationReconcileFailure(

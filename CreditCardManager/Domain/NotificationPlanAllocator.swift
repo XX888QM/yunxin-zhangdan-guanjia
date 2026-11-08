@@ -33,22 +33,43 @@ enum NotificationPlanAllocator {
     /// - 第一轮：每笔账单保证最近一条（优先到期前，否则逾期）
     /// - 第二轮起：按账单轮询补到期前提醒
     /// - 最后：轮询补逾期提醒
-    /// 传入 `nearTermCutoff` 时分两层：先在截止时间前的提醒里按下述规则分配，
-    /// 剩余名额再分给更远的提醒——近期逾期催还不会被几个月后的到期提醒挤掉。
-    /// ponytail: 此时「每笔保证一条」只在各层内成立；近期占满时远期账单可能暂时一条都没有，
-    /// 靠打开 App / 后台刷新在它进入近期后补排。需要跨层保底再加第三层。
+    /// 传入 `nearTermCutoff` 时，先跨所有账单保留一条，再优先安排截止时间前的重复提醒。
+    /// 这样近期催还不会挤掉另一笔账单唯一的到期提醒。
     static func select(
         plans: [ReminderPlan],
         limit: Int = defaultLimit,
         nearTermCutoff: Date?
     ) -> [ReminderPlan] {
         guard let nearTermCutoff else { return select(plans: plans, limit: limit) }
-        let nearTerm = select(plans: plans.filter { $0.fireDate < nearTermCutoff }, limit: limit)
-        let later = select(
-            plans: plans.filter { $0.fireDate >= nearTermCutoff },
-            limit: limit - nearTerm.count
+        guard limit > 0, !plans.isEmpty else { return [] }
+
+        let guaranteed = Dictionary(grouping: plans, by: \.billID)
+            .values
+            .compactMap { candidates in
+                candidates.min {
+                    ($0.fireDate, kindPriority($0.kind), $0.identifier)
+                        < ($1.fireDate, kindPriority($1.kind), $1.identifier)
+                }
+            }
+            .sorted {
+                ($0.fireDate, kindPriority($0.kind), $0.identifier)
+                    < ($1.fireDate, kindPriority($1.kind), $1.identifier)
+            }
+            .prefix(limit)
+            .map { $0 }
+        guard guaranteed.count < limit else { return guaranteed }
+
+        let guaranteedIDs = Set(guaranteed.map(\.identifier))
+        let remaining = plans.filter { !guaranteedIDs.contains($0.identifier) }
+        let nearTerm = select(
+            plans: remaining.filter { $0.fireDate < nearTermCutoff },
+            limit: limit - guaranteed.count
         )
-        return nearTerm + later
+        let later = select(
+            plans: remaining.filter { $0.fireDate >= nearTermCutoff },
+            limit: limit - guaranteed.count - nearTerm.count
+        )
+        return guaranteed + nearTerm + later
     }
 
     static func select(plans: [ReminderPlan], limit: Int = defaultLimit) -> [ReminderPlan] {
@@ -143,6 +164,14 @@ enum NotificationPlanAllocator {
         guard !ids.contains(plan.identifier) else { return }
         selected.append(plan)
         ids.insert(plan.identifier)
+    }
+
+    private static func kindPriority(_ kind: ReminderKind) -> Int {
+        switch kind {
+        case .preDue: 0
+        case .fillAmount: 1
+        case .overdue: 2
+        }
     }
 
     private static func roundRobin(

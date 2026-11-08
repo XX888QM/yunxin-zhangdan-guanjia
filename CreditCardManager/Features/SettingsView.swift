@@ -447,7 +447,7 @@ struct SettingsView: View {
                     modelContext: modelContext,
                     scheduler: notificationScheduler
                 ).reconcile()
-                if reminderErrors.isSuccessful && reminderErrors.isAtCapacity {
+                if notificationScheduler.shouldPresentCapacityWarning(for: reminderErrors) {
                     message = "已新增 \(added) 条计划或账期记录，\(skipped) 条因相同标识或账期被跳过；\(reminderErrors.capacityDescription)"
                 } else if reminderErrors.isSuccessful {
                     message = added > 0
@@ -648,8 +648,8 @@ struct ReminderSettingsView: View {
                 if let latestReport, latestReport.isSuccessful {
                     if latestReport.droppedCount > 0 {
                         Text(latestReport.isAtCapacity
-                             ? "本轮生成 \(latestReport.candidateCount) 条候选提醒，受 60 条上限影响，近 7 天内有 \(latestReport.nearTermDroppedCount) 条未能安排，可调整提醒频率后再同步。"
-                             : "本轮生成 \(latestReport.candidateCount) 条候选提醒，近期提醒已全部安排；\(latestReport.droppedCount) 条较远的提醒会在打开 App 或后台刷新时陆续补上。")
+                             ? "本轮生成 \(latestReport.candidateCount) 条候选提醒，受 60 条上限影响，近 7 天内有 \(latestReport.nearTermUncoveredBillCount) 笔账单未安排任何近期提醒，可调整提醒频率后再同步。"
+                             : "本轮生成 \(latestReport.candidateCount) 条候选提醒，近期每笔账单至少已安排一条；\(latestReport.droppedCount) 条重复或较远提醒暂未排入。打开 App 或系统允许后台刷新时会尝试补排，名额仍不足时不会安排。")
                             .foregroundStyle(.secondary)
                             .accessibilityIdentifier("notification.settings.capacity")
                     } else {
@@ -673,7 +673,7 @@ struct ReminderSettingsView: View {
             } header: {
                 Text("状态")
             } footer: {
-                Text("周期计划最多提前生成 12 个未来账期，受总期数限制时可能更少。最近一期按设置提醒；新生成的更远账期最多预排一次到期前提醒，设置了账单日时最多再安排一次催填。逾期提醒只预排一段时间，待发提醒最多保留 60 条。App 会优先安排近期提醒；超过上限的提醒需在空出名额或调整频率后才能安排。请定期打开 App 更新账期和提醒，长期不打开可能漏掉后续提醒。“重新同步提醒”只更新已有账期。")
+                Text("周期计划最多提前生成 12 个未来账期，受总期数限制时可能更少。最近一期按设置提醒；新生成的更远账期最多预排一次到期前提醒，设置了账单日时最多再安排一次催填。逾期提醒只预排一段时间，待发提醒最多保留 60 条。App 会先尽量给每笔账单安排一条提醒，再优先安排近期重复提醒；超过上限的提醒需在空出名额或调整频率后才能安排。请定期打开 App 更新账期和提醒，长期不打开可能漏掉后续提醒。“重新同步提醒”只更新已有账期。")
             }
         }
         .navigationTitle("提醒设置")

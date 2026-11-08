@@ -657,7 +657,7 @@ enum NotificationLifecycle {
         _ scenePhase: ScenePhase,
         modelContext: ModelContext,
         scheduler: NotificationScheduler,
-        shouldShowCapacityWarning: (NotificationReconcileReport) -> Bool = { _ in false }
+        shouldShowCapacityWarning: ((NotificationReconcileReport) -> Bool)? = nil
     ) async -> String? {
         guard scenePhase == .active else { return nil }
         await scheduler.refreshBadgeAuthorizationIfNeeded()
@@ -676,7 +676,8 @@ enum NotificationLifecycle {
         ).reconcile()
         if !report.isSuccessful, userMessage == nil {
             userMessage = "部分提醒未同步，请在「我的」→「提醒设置」中重新同步。"
-        } else if userMessage == nil, shouldShowCapacityWarning(report) {
+        } else if userMessage == nil,
+                  shouldShowCapacityWarning?(report) ?? scheduler.shouldPresentCapacityWarning(for: report) {
             userMessage = report.capacityDescription
         }
         return userMessage
