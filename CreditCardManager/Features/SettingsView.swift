@@ -28,6 +28,7 @@ struct SettingsView: View {
     @State private var pendingImport: BillBackupDocumentModel?
     @AppStorage(AppTheme.storageKey) private var appTheme = AppTheme.system.rawValue
     @AppStorage(BudgetPreference.key) private var monthlyBudget = 0.0
+    @FocusState private var budgetFocused: Bool
 
     var body: some View {
         NavigationStack {
@@ -52,6 +53,15 @@ struct SettingsView: View {
             }
             .contentMargins(.bottom, 88, for: .scrollContent)
             .navigationTitle("我的")
+            .toolbar {
+                ToolbarItemGroup(placement: .keyboard) {
+                    if budgetFocused {
+                        Spacer()
+                        Button("完成") { budgetFocused = false }
+                            .accessibilityIdentifier("settings.budget.done")
+                    }
+                }
+            }
             .onAppear { refreshNotificationStatus() }
             .onChange(of: scenePhase) { _, phase in
                 if phase == .active { refreshNotificationStatus() }
@@ -240,6 +250,7 @@ struct SettingsView: View {
                     Text("¥").foregroundStyle(.secondary)
                     TextField("不限", value: $monthlyBudget, format: .number)
                         .keyboardType(.decimalPad)
+                        .focused($budgetFocused)
                         .multilineTextAlignment(.trailing)
                         .frame(minWidth: 60, maxWidth: 120)
                         .accessibilityIdentifier("settings.budget")

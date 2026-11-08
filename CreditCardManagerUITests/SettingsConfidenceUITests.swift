@@ -135,6 +135,30 @@ final class SettingsConfidenceUITests: XCTestCase {
     }
 
     @MainActor
+    func testStatisticsKeepsCentsInMonthlyBudget() {
+        let app = launchSettings(arguments: ["-ui-notifications-authorized", "-ui-seed-dashboard"])
+        let budget = app.textFields["settings.budget"]
+        scrollUntilHittable(budget, in: app)
+        budget.tap()
+        let existing = budget.value as? String ?? ""
+        budget.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: existing.count))
+        budget.typeText("100.5")
+        let done = app.buttons["settings.budget.done"]
+        XCTAssertTrue(done.waitForExistence(timeout: 3))
+        done.tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 3))
+        app.tabBars.buttons["统计"].tap()
+
+        let target = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "目标 ¥")).firstMatch
+        XCTAssertTrue(target.waitForExistence(timeout: 5))
+        XCTAssertTrue(target.label.contains("100.5"), "统计页不能把包含分的还款目标取整")
+        keepScreenshot(of: app, named: "还款目标保留分")
+        app.tabBars.buttons["我的"].tap()
+        scrollUntilHittable(budget, in: app)
+        XCTAssertTrue((budget.value as? String ?? "").contains("100.5"))
+    }
+
+    @MainActor
     func testSettingsExplainsBackupTimeIsLocalSuccessHistoryOnly() {
         let app = launchSettings(arguments: ["-ui-notifications-authorized"])
 

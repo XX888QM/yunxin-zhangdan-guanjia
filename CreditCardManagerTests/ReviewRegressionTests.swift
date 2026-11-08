@@ -4,6 +4,17 @@ import XCTest
 @testable import CreditCardManager
 
 final class ReviewRegressionTests: XCTestCase {
+    func testMonthlyBudgetUsesDecimalCentsWithoutFloatingPointRemainders() throws {
+        let target = BudgetPreference.amount(from: 100.05)
+        XCTAssertEqual(target, try XCTUnwrap(Decimal(string: "100.05")))
+        let due = try XCTUnwrap(Decimal(string: "100.06"))
+        XCTAssertEqual(due - target, try XCTUnwrap(Decimal(string: "0.01")))
+        XCTAssertEqual(BudgetPreference.amount(from: 100.5), try XCTUnwrap(Decimal(string: "100.5")))
+        XCTAssertEqual(BudgetPreference.amount(from: .infinity), 0)
+        XCTAssertEqual(BudgetPreference.amount(from: .nan), 0)
+        XCTAssertEqual(BudgetPreference.amount(from: -1), 0)
+    }
+
     @MainActor
     func testFailedBillEditRestoresAllFieldsAndSubsequentDiskSave() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

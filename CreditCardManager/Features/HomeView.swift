@@ -768,12 +768,20 @@ private struct DashboardBillCard: View {
 
 enum BudgetPreference {
     static let key = "monthlyBudget"
+
+    static func amount(from storedValue: Double) -> Decimal {
+        guard storedValue.isFinite, storedValue >= 0 else { return 0 }
+        // 保留既有 Double 偏好，通过十进制文本转换，避免把浮点尾数带入金额计算。
+        return Decimal(string: String(storedValue), locale: Locale(identifier: "en_US_POSIX")) ?? 0
+    }
 }
 
 struct StatisticsView: View {
     @Environment(AppNavigationModel.self) private var navigation
     @Query(sort: \Bill.dueDate) private var bills: [Bill]
     @AppStorage(BudgetPreference.key) private var monthlyBudget = 0.0
+
+    private var budgetAmount: Decimal { BudgetPreference.amount(from: monthlyBudget) }
 
     private var snapshots: [BillStatisticsSnapshot] {
         bills.map {
@@ -857,7 +865,7 @@ struct StatisticsView: View {
                     LabeledContent("待补金额", value: "\(currentTotals.pendingAmountCount) 笔")
                         .accessibilityIdentifier("statistics.pending")
                 }
-                if monthlyBudget > 0 {
+                if budgetAmount > 0 {
                     budgetSection
                 }
                 if !categoryTotals.isEmpty {
@@ -958,23 +966,23 @@ struct StatisticsView: View {
 
     @ViewBuilder
     private var budgetSection: some View {
-        let due = amountDouble(currentTotals.due)
-        let ratio = monthlyBudget > 0 ? due / monthlyBudget : 0
-        let over = due > monthlyBudget
+        let due = currentTotals.due
+        let ratio = budgetAmount > 0 ? amountDouble(due / budgetAmount) : 0
+        let over = due > budgetAmount
         Section("本月还款目标") {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
                     Text("本月应还 \(currency(currentTotals.due))")
                         .font(.subheadline)
                     Spacer()
-                    Text("目标 ¥\(monthlyBudget, specifier: "%.0f")")
+                    Text("目标 \(currency(budgetAmount))")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                 }
                 ProgressView(value: min(ratio, 1))
                     .tint(over ? .red : .accentColor)
                 if over {
-                    Text("已超出目标 \(currency(Decimal(due - monthlyBudget)))")
+                    Text("已超出目标 \(currency(due - budgetAmount))")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.red)
                 } else {
