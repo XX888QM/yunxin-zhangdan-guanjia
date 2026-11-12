@@ -35,6 +35,9 @@ struct BillBackupRecord: Codable {
     var updatedAt: Date?
     /// v1/v2 备份无此字段，缺失时由导入逻辑用 paidAmount 生成一条历史累计记录。
     var payments: [PaymentBackupRecord]? = nil
+    /// v5 起：最低还款额、到期事项完成时间。
+    var minimumPayment: Decimal? = nil
+    var completedAt: Date? = nil
 }
 
 struct PlanBackupRecord: Codable {
@@ -60,6 +63,10 @@ struct PlanBackupRecord: Codable {
     var statementDay: Int?
     /// v4 起：计划总期数；nil 表示不限期。v1–v3 备份必须为空。
     var occurrenceLimit: Int? = nil
+    /// v5 起：账单日后第 N 天还款、宽限天数、记账对象。v1–v4 备份必须为空。
+    var dueDaysAfterStatement: Int? = nil
+    var graceDays: Int? = nil
+    var ownerName: String? = nil
     var bills: [BillBackupRecord]
 }
 
@@ -85,6 +92,8 @@ enum BackupError: LocalizedError {
     case invalidPaymentRecord(UUID)
     case paymentLedgerMismatch(UUID)
     case paymentTotalExceedsBill(UUID)
+    /// 导出前发现某笔账单备注超长（1.0.4 及以前没有字数限制），指出是哪一笔，方便用户自行修改。
+    case exportNoteTooLong(billName: String, dueDate: Date)
 
     var errorDescription: String? {
         switch self {
@@ -112,13 +121,15 @@ enum BackupError: LocalizedError {
             "备份中的还款流水与已还总额不一致，未导入任何数据。"
         case .paymentTotalExceedsBill:
             "备份中的已还总额超过账单金额，未导入任何数据。"
+        case let .exportNoteTooLong(billName, dueDate):
+            "「\(billName)」\(dueDate.formatted(.dateTime.year().month().day().locale(Locale(identifier: "zh-Hans-CN"))))这一期的备注超过 \(BillInputRules.maximumNoteLength) 字，请到该账期详情缩短备注后再导出。"
         }
     }
 }
 
 @MainActor
 enum BillBackupService {
-    static let currentVersion = 4
+    static let currentVersion = 5
     static let maximumImportBytes = 10 * 1024 * 1024
     static let maximumPlanCount = 2_000
     static let maximumBillCount = 50_000
@@ -146,6 +157,9 @@ enum BillBackupService {
     static func exportData(modelContext: ModelContext, now: Date) throws -> Data {
         let plans = try modelContext.fetch(FetchDescriptor<BillPlan>())
         let bills = try modelContext.fetch(FetchDescriptor<Bill>())
+        if let tooLong = bills.first(where: { ($0.note?.count ?? 0) > BillInputRules.maximumNoteLength }) {
+            throw BackupError.exportNoteTooLong(billName: tooLong.displayName, dueDate: tooLong.dueDate)
+        }
 
         let planRecords = plans.map { plan in
             PlanBackupRecord(
@@ -173,6 +187,9 @@ enum BillBackupService {
                     return day
                 }(),
                 occurrenceLimit: plan.occurrenceLimit,
+                dueDaysAfterStatement: plan.dueDaysAfterStatement,
+                graceDays: plan.graceDays,
+                ownerName: plan.ownerName,
                 bills: bills.filter { $0.plan?.id == plan.id }.map(record(for:))
             )
         }
@@ -188,7 +205,8 @@ enum BillBackupService {
         try validateImportDocument(document)
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        // 不缩进排版：同样 10 MiB 上限下能多容纳约一倍的账单。
+        encoder.outputFormatting = [.sortedKeys]
         let data = try encoder.encode(document)
         guard data.count <= maximumImportBytes else { throw BackupError.backupTooLarge }
         return data
@@ -406,7 +424,9 @@ enum BillBackupService {
                     if lhs.createdAt != rhs.createdAt { return lhs.createdAt < rhs.createdAt }
                     return lhs.id.uuidString < rhs.id.uuidString
                 }
-                .map(paymentRecord(for:))
+                .map(paymentRecord(for:)),
+            minimumPayment: bill.minimumPayment,
+            completedAt: bill.completedAt
         )
     }
 
@@ -446,7 +466,10 @@ enum BillBackupService {
             payeeName: record.payeeName,
             scheduleEffectiveDate: record.scheduleEffectiveDate,
             scheduleBaseIndex: record.scheduleBaseIndex ?? 0,
-            occurrenceLimit: record.occurrenceLimit
+            occurrenceLimit: record.occurrenceLimit,
+            dueDaysAfterStatement: record.dueDaysAfterStatement,
+            graceDays: record.graceDays,
+            ownerName: record.ownerName
         )
     }
 
@@ -473,7 +496,9 @@ enum BillBackupService {
             createdAt: record.createdAt ?? Date(),
             updatedAt: record.updatedAt,
             plan: plan,
-            card: plan?.card
+            card: plan?.card,
+            minimumPayment: record.minimumPayment,
+            completedAt: record.completedAt
         )
     }
 
@@ -670,10 +695,16 @@ enum BillBackupService {
                     existingOccurrenceKeys: existingOccurrenceKeys
                 )
             }
+            let unit = RecurrenceUnit(rawValue: record.recurrenceUnitRaw) ?? .none
             let rule = RecurrenceRule(
                 startDate: record.startDate,
-                unit: RecurrenceUnit(rawValue: record.recurrenceUnitRaw) ?? .none,
-                interval: max(1, record.recurrenceInterval)
+                unit: unit,
+                interval: max(1, record.recurrenceInterval),
+                statementOffset: {
+                    guard unit == .month, let day = record.statementDay,
+                          let days = record.dueDaysAfterStatement else { return nil }
+                    return RecurrenceRule.StatementOffset(statementDay: day, days: days)
+                }()
             )
             let scheduleEffectiveDate: Date
             let scheduleBaseIndex: Int
@@ -792,6 +823,20 @@ enum BillBackupService {
                 throw BackupError.invalidContent
             }
         }
+        if record.dueDaysAfterStatement != nil || record.graceDays != nil || record.ownerName != nil {
+            guard version >= 5 else { throw BackupError.invalidContent }
+        }
+        if let days = record.dueDaysAfterStatement {
+            guard PlanRepaymentRules.dueDaysAfterStatementRange.contains(days),
+                  recurrenceUnit == .month else { throw BackupError.invalidContent }
+        }
+        if let grace = record.graceDays {
+            guard PlanRepaymentRules.graceDaysRange.contains(grace) else { throw BackupError.invalidContent }
+        }
+        if let owner = record.ownerName {
+            guard !owner.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  owner.count <= PlanRepaymentRules.ownerNameMaxLength else { throw BackupError.invalidContent }
+        }
 
         if amountMode == .fixed {
             guard let amount = record.fixedAmount, isAllowedAmount(amount) else {
@@ -876,6 +921,15 @@ enum BillBackupService {
               record.paidAmount <= record.amount,
               !record.amountPending || (record.amount == 0 && record.paidAmount == 0) else {
             throw BackupError.invalidContent
+        }
+        if record.minimumPayment != nil || record.completedAt != nil {
+            guard version >= 5 else { throw BackupError.invalidContent }
+        }
+        if let minimum = record.minimumPayment {
+            guard isAllowedAmount(minimum), minimum <= record.amount else { throw BackupError.invalidContent }
+        }
+        if let completedAt = record.completedAt {
+            guard isAllowedDate(completedAt) else { throw BackupError.invalidContent }
         }
 
         do {

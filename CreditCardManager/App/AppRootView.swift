@@ -37,6 +37,7 @@ struct AppRootView: View {
     @State private var unlockRequestID: UUID?
     @State private var unlockPrompt = UnlockPromptPolicy()
     @StateObject private var privacyWindow = PrivacyShieldWindowController()
+    @StateObject private var autoBackup = AutoBackupService(defaults: AppRootView.autoBackupDefaults)
     @State private var hostWindowScene: UIWindowScene?
     @ObservedObject private var session: AppSession
     @ObservedObject private var appLock: AppLockService
@@ -67,6 +68,17 @@ struct AppRootView: View {
         if session.faceIDEnabled && !session.appLock.isUnlocked {
             _unlockPrompt = State(initialValue: UnlockPromptPolicy(autoPromptArmed: true))
         }
+    }
+
+    /// 与 CreditCardManagerApp 的 appStorageDefaults 一致：UI 测试用独立 suite（App.init 已清空），生产用 `.standard`。
+    private static var autoBackupDefaults: UserDefaults {
+#if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("-ui-testing"),
+           let defaults = UserDefaults(suiteName: "com.yunxin.creditcardmanager.ui-testing") {
+            return defaults
+        }
+#endif
+        return .standard
     }
 
     /// 视图级后备：窗口已接管时永远 false，禁止两层同时显示。
@@ -100,6 +112,7 @@ struct AppRootView: View {
             }
         }
         .environment(\.locale, Locale(identifier: "zh-Hans-CN"))
+        .environmentObject(autoBackup)
         .preferredColorScheme(AppTheme(rawValue: appTheme)?.colorScheme ?? nil)
         .background {
             WindowSceneReader { scene in
@@ -169,6 +182,7 @@ struct AppRootView: View {
                 unlockPrompt.consumeAutoPrompt()
                 startUnlock(manual: false)
             }
+            runAutoBackupIfNeeded()
         case .inactive:
             presentWindowShieldIfPossible()
             if appLock.isAuthenticating {
@@ -185,6 +199,22 @@ struct AppRootView: View {
             unlockPrompt.noteLockedDueToLifecycle(isAuthenticationPanel: false)
         @unknown default:
             break
+        }
+    }
+
+    /// 回前台时按天自动备份到用户选的文件夹；不展示任何内容，锁定状态下也可执行，不影响应用锁流程。
+    private func runAutoBackupIfNeeded() {
+        guard session.hasCompletedOnboarding, autoBackup.shouldRun(now: Date()) else { return }
+        // 推迟到本轮场景切换之后，避免文件协调阻塞解锁弹窗。
+        Task { @MainActor in
+            let now = Date()
+            let outcome = await autoBackup.runIfNeededInBackground(
+                makeData: { try BillBackupService.exportData(modelContext: modelContext, now: now) },
+                now: now
+            )
+            if case .succeeded = outcome {
+                session.recordSuccessfulBackup(at: now)
+            }
         }
     }
 

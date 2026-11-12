@@ -51,7 +51,7 @@ final class MigrationRehearsalTests: XCTestCase {
 
             try autoreleasepool {
                 let container = try ModelContainer(
-                    for: Schema(versionedSchema: AppSchemaV4.self),
+                    for: Schema(versionedSchema: AppSchemaV5.self),
                     migrationPlan: AppSchemaMigrationPlan.self,
                     configurations: [ModelConfiguration(url: storeURL)]
                 )
@@ -162,7 +162,7 @@ final class MigrationRehearsalTests: XCTestCase {
             // 旧 ModelContainer 已离开作用域后再打开，避免同一 Store 被两个容器持有
             try autoreleasepool {
                 let reopened = try ModelContainer(
-                    for: Schema(versionedSchema: AppSchemaV4.self),
+                    for: Schema(versionedSchema: AppSchemaV5.self),
                     migrationPlan: AppSchemaMigrationPlan.self,
                     configurations: [ModelConfiguration(url: storeURL)]
                 )
@@ -198,7 +198,7 @@ final class MigrationRehearsalTests: XCTestCase {
 
             try autoreleasepool {
                 let container = try ModelContainer(
-                    for: Schema(versionedSchema: AppSchemaV4.self),
+                    for: Schema(versionedSchema: AppSchemaV5.self),
                     configurations: [ModelConfiguration(url: storeURL)]
                 )
                 let context = container.mainContext
@@ -305,7 +305,7 @@ final class MigrationRehearsalTests: XCTestCase {
             let freshURL = directory.appendingPathComponent("v3-restore.store")
             try autoreleasepool {
                 let fresh = try ModelContainer(
-                    for: Schema(versionedSchema: AppSchemaV4.self),
+                    for: Schema(versionedSchema: AppSchemaV5.self),
                     configurations: [ModelConfiguration(url: freshURL)]
                 )
                 let restoredCount = try BillBackupService.restore(v3Document, modelContext: fresh.mainContext)

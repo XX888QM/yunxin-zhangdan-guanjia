@@ -1003,6 +1003,60 @@ final class OccurrenceTests: XCTestCase {
     }
 
     @MainActor
+    func testNewPlanWithOldStartDateCanSkipPastPeriodsAndKeepTotalCount() throws {
+        let today = date(2026, 3, 20)
+        let (container, plan) = try makePlan(start: date(2025, 3, 10))
+        plan.occurrenceLimit = 24
+        let context = container.mainContext
+        let coordinator = BillPlanCoordinator(modelContext: context, calendar: calendar, now: { today })
+        XCTAssertEqual(
+            BillPlanCoordinator.pastOccurrenceCount(
+                rule: plan.recurrenceRule, occurrenceLimit: 24, asOf: today, calendar: calendar
+            ),
+            13,
+            "2025-03-10 到 2026-03-10 共 13 期已过去"
+        )
+
+        try coordinator.installNewPlan(plan, asOf: today, initialAmount: nil, skipPastPeriods: true)
+
+        let generated = try bills(for: plan, in: context)
+        XCTAssertEqual(generated.first.map { day($0.scheduledDueDate) }, "2026-04-10", "不补出任何已过去的账期")
+        XCTAssertEqual(generated.first?.occurrenceIndex, 13, "序号接着真实期数，总期数仍按 24 期结束")
+        XCTAssertTrue(generated.allSatisfy { $0.scheduledDueDate >= today })
+
+        // 一直对账到最后，也不会超过 24 期。
+        try BillPlanCoordinator(modelContext: context, calendar: calendar, now: { self.date(2030, 1, 1) }).reconcile()
+        XCTAssertEqual(try bills(for: plan, in: context).map(\.occurrenceIndex).max(), 23)
+    }
+
+    @MainActor
+    func testEditingSkipPastPlanBeforeFirstPeriodKeepsRealPeriodNumbers() throws {
+        let today = date(2026, 3, 20)
+        let (container, plan) = try makePlan(start: date(2025, 3, 10))
+        plan.occurrenceLimit = 24
+        let context = container.mainContext
+        let coordinator = BillPlanCoordinator(modelContext: context, calendar: calendar, now: { today })
+        try coordinator.installNewPlan(plan, asOf: today, initialAmount: nil, skipPastPeriods: true)
+
+        // 第一期到期前改个名字：所有未来账期会重排，但序号不能退回 0。
+        try coordinator.replaceFutureInstances(for: plan, from: today, applyFields: { $0.title = "房贷" })
+
+        XCTAssertEqual(try bills(for: plan, in: context).map(\.occurrenceIndex).min(), 13)
+        try BillPlanCoordinator(modelContext: context, calendar: calendar, now: { self.date(2030, 1, 1) }).reconcile()
+        XCTAssertEqual(try bills(for: plan, in: context).map(\.occurrenceIndex).max(), 23)
+        XCTAssertEqual(try bills(for: plan, in: context).count, 11, "13 期已跳过，只生成剩下 11 期")
+    }
+
+    func testAmountParsingAcceptsDotAndLocaleDecimalSeparator() {
+        let german = Locale(identifier: "de_DE")
+        XCTAssertEqual(BillInputRules.decimal(from: "12.5", locale: german), Decimal(string: "12.5"))
+        XCTAssertEqual(BillInputRules.decimal(from: "12,5", locale: german), Decimal(string: "12.5"))
+        XCTAssertEqual(BillInputRules.decimal(from: "12.5", locale: Locale(identifier: "zh_CN")), Decimal(string: "12.5"))
+        XCTAssertNil(BillInputRules.decimal(from: "12a", locale: german))
+        XCTAssertNil(BillInputRules.decimal(from: "", locale: german))
+    }
+
+    @MainActor
     private func makePlan(
         start: Date,
         recurrence: RecurrenceUnit = .month,

@@ -18,6 +18,8 @@ enum BillEditTransaction {
         let note = bill.note
         let isEdited = bill.isEdited
         let updatedAt = bill.updatedAt
+        let minimumPayment = bill.minimumPayment
+        let completedAt = bill.completedAt
         do {
             changes()
             guard BillInputRules.isAllowedAmount(bill.amount) else {
@@ -25,6 +27,9 @@ enum BillEditTransaction {
             }
             guard bill.amount >= bill.paidAmount else {
                 throw ValidationError.paidAmountExceedsAmount
+            }
+            if let minimum = bill.minimumPayment {
+                guard minimum >= 0, minimum <= bill.amount else { throw ValidationError.invalidAmount }
             }
             bill.note = try BillInputRules.validatedNote(bill.note ?? "")
             if let save { try save() } else { try modelContext.save() }
@@ -38,6 +43,8 @@ enum BillEditTransaction {
             bill.note = note
             bill.isEdited = isEdited
             bill.updatedAt = updatedAt
+            bill.minimumPayment = minimumPayment
+            bill.completedAt = completedAt
             throw error
         }
     }

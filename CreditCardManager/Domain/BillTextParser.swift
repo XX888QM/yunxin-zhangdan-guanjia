@@ -1,0 +1,414 @@
+import Foundation
+
+/// 从账单短信 / 账单截图 OCR 文本里识别出的字段。任何字段没有把握都保持 nil，由用户自己填。
+struct ParsedBillText: Sendable, Equatable {
+    var bankName: String?
+    var cardLastFour: String?
+    /// 本期应还 / 本期账单金额 / 应还款额等；溢缴款、负数、外币一律不当作应还。
+    var statementAmount: Decimal?
+    var minimumPayment: Decimal?
+    var dueDate: Date?
+    var statementDate: Date?
+
+    var isEmpty: Bool {
+        bankName == nil && cardLastFour == nil && statementAmount == nil
+            && minimumPayment == nil && dueDate == nil && statementDate == nil
+    }
+}
+
+/// 纯本地、纯规则的账单文本解析器：只用 Foundation，不联网、不猜测。
+///
+/// 思路：先把 OCR 噪声归一化（全角转半角、数字串里的 O→0、汉字间空格），再按「标签 → 紧跟的值」逐行匹配；
+/// 标签行后面没有值时，按「表头行 + 下一行数值」的列对齐方式取值（App 账单截图常见）。
+/// 同一字段出现多个候选时取优先级最高的标签；最高优先级里有互相矛盾的值则放弃（nil）。
+enum BillTextParser {
+    static func parse(_ text: String, now: Date, calendar: Calendar) -> ParsedBillText {
+        let normalized = normalize(text)
+        var collector = Collector()
+        let lines = normalized.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
+        for (index, line) in lines.enumerated() {
+            collectLabelled(line: line, nextLine: index + 1 < lines.count ? lines[index + 1] : nil, into: &collector)
+        }
+        collectDueDateSuffixes(in: normalized, into: &collector)
+
+        func date(_ field: Field) -> Date? {
+            collector.best(field).flatMap { value -> Date? in
+                guard case let .date(year, month, day) = value else { return nil }
+                return resolveDate(year: year, month: month, day: day, field: field, now: now, calendar: calendar)
+            }
+        }
+        func amount(_ field: Field) -> Decimal? {
+            guard case let .amount(value)? = collector.best(field) else { return nil }
+            return value
+        }
+        return ParsedBillText(
+            bankName: bankName(in: normalized),
+            cardLastFour: cardLastFour(in: normalized),
+            statementAmount: amount(.statementAmount),
+            minimumPayment: amount(.minimumPayment),
+            dueDate: date(.dueDate),
+            statementDate: date(.statementDate)
+        )
+    }
+
+    // MARK: - 标签表（改识别范围只需改这里）
+
+    private enum Field {
+        case statementAmount, minimumPayment, dueDate, statementDate
+        /// 只用于占位：额度、溢缴款等标签参与表头列对齐，但值被丢弃。
+        case ignored
+
+        var isDate: Bool { self == .dueDate || self == .statementDate }
+    }
+
+    /// 标签按字段分组，数组内越靠前优先级越高。匹配时同一位置长标签优先（「最低应还」不会被当成「应还」）。
+    private static let labelTable: [(Field, [String])] = [
+        (.statementAmount, [
+            "本期应还款额", "本期应还金额", "本期应还款", "本期应还总额", "本期应还", "本月应还", "本期待还金额",
+            "本期待还", "本月待还", "应还款额", "应还金额", "应还总额", "待还金额", "本期账单金额", "账单金额",
+            "本期账单", "应还",
+        ]),
+        (.minimumPayment, ["最低还款额", "最低还款金额", "最低应还款额", "最低应还款", "最低应还", "最低还款"]),
+        (.dueDate, [
+            "到期还款日期", "到期还款日", "最后还款日期", "最后还款日", "最迟还款日", "还款截止日", "还款到期日",
+            "还款日期", "到期日", "还款日", "请于", "请在", "须于", "需于",
+        ]),
+        (.statementDate, ["本期账单日", "账单日期", "账单日", "出账日期", "出账日"]),
+        (.ignored, [
+            "信用额度", "可用额度", "临时额度", "预借现金额度", "额度", "溢缴款", "积分", "上期账单金额", "上期应还",
+            "上期还款金额", "本期已还", "已还金额", "已还款", "分期",
+        ]),
+    ]
+
+    /// 标签前紧挨这些词时说明不是本期应还（如「上期账单金额」「最低应还」已由长标签兜住，这里再保险一次）。
+    private static let negativePrefixes = ["最低", "上期", "已"]
+
+    /// 金额后紧跟这些词视为外币或贷方余额，不当作人民币应还。
+    private static let rejectedAmountSuffixes = ["美元", "USD", "US$", "港币", "港元", "HKD", "欧元", "EUR", "日元", "JPY", "英镑", "GBP", "CR"]
+
+    /// 银行/平台：规范名 + 别名。取正文中最早出现的那个（短信签名【xx银行】通常在最前）。
+    /// 中信/广发/光大/民生/兴业/华夏/平安这类可能出现在普通词里的字不单独作别名，必须带「银行/信用卡」，避免「发扬光大」之类误识别。
+    private static let bankTable: [(String, [String])] = [
+        ("招商银行", ["招商银行", "招行"]),
+        ("工商银行", ["工商银行", "工行"]),
+        ("建设银行", ["建设银行", "建行"]),
+        ("农业银行", ["农业银行", "农行"]),
+        ("中国银行", ["中国银行", "中行"]),
+        ("交通银行", ["交通银行", "交行"]),
+        ("中信银行", ["中信银行", "中信信用卡", "中信卡"]),
+        ("光大银行", ["光大银行", "光大信用卡"]),
+        ("民生银行", ["民生银行", "民生信用卡"]),
+        ("浦发银行", ["浦发银行", "浦东发展银行", "浦发"]),
+        ("广发银行", ["广发银行", "广发信用卡", "广发卡"]),
+        ("平安银行", ["平安银行", "平安信用卡"]),
+        ("兴业银行", ["兴业银行", "兴业信用卡"]),
+        ("华夏银行", ["华夏银行", "华夏信用卡"]),
+        ("邮储银行", ["邮储银行", "邮政储蓄银行", "邮储"]),
+        ("花呗", ["花呗"]),
+        ("京东白条", ["京东白条", "白条"]),
+    ]
+
+    /// 标签与值之间允许出现的字符：空白、冒号、括号、「为/是」、币种与单位。
+    private static let gapPattern = #"(?:[ \t:()\[\]【】=为是¥]|元|人民币|RMB|CNY|金额)*"#
+    /// 金额主体：千分位（允许逗号两侧有空格）、空格分组（必须带小数）、纯数字；小数点两侧允许空格；「3200,50」视为 OCR 把小数点认成逗号。
+    private static let numberPattern = #"(\d{1,3}(?: ?, ?\d{3})+|\d{1,3}(?: \d{3})+(?= ?\. ?\d)|\d+)(?: ?\. ?(\d{1,2})|,(\d{2}))?"#
+    private static let amountPattern = #"([-−])? ?(?:¥|RMB|CNY|人民币)? ?([-−])? ?"# + numberPattern
+    /// 日期：带年（年月日 / 2026-11-25 / 2026/11/25 / 2026.11.25）、月日（11月25日）、无年短格式（11-25、11/25）。
+    private static let fullDatePattern = #"(\d{4}) ?[年/.\-] ?(\d{1,2}) ?[月/.\-] ?(\d{1,2}) ?[日号]?"#
+    private static let monthDayPattern = #"(\d{1,2}) ?月 ?(\d{1,2}) ?[日号]?"#
+    private static let shortDatePattern = #"(\d{1,2}) ?[/\-] ?(\d{1,2})(?![\d/\-.])"#
+
+    private static let leadingAmount = regex("^" + gapPattern + amountPattern)
+    private static let leadingDate = regex("^" + gapPattern + "(?:" + fullDatePattern + "|" + monthDayPattern + "|" + shortDatePattern + ")")
+    private static let anyAmount = regex("(?<![\\d.,])" + amountPattern)
+    private static let anyDate = regex("(?<!\\d)(?:" + fullDatePattern + "|" + monthDayPattern + "|" + shortDatePattern + ")")
+    private static let dueSuffix = regex("(?<!\\d)(?:" + fullDatePattern + "|" + monthDayPattern + ") ?(?:之前|前)? ?(?:到期|还款|还清)")
+    private static let cardLabelled = regex(#"(?:卡号后四位|卡号末四位|末四位|末4位|后四位|后4位|尾号|尾数)(?:为|是|:| )*(\d{4})(?!\d)"#)
+    private static let cardMasked = regex(#"[*xX•·]{2,} ?(\d{4})(?!\d)"#)
+    private static let hanSpace = regex(#"(?<=\p{Han}) +(?=\p{Han})"#)
+
+    // MARK: - 归一化
+
+    /// 全角转半角、统一符号、修正数字串里的 O/o、去掉汉字之间的 OCR 空格。保留换行。
+    static func normalize(_ text: String) -> String {
+        var scalars = String.UnicodeScalarView()
+        for scalar in text.unicodeScalars {
+            switch scalar.value {
+            case 0xFF01...0xFF5E: scalars.append(Unicode.Scalar(scalar.value - 0xFEE0)!)
+            case 0x3000, 0x00A0: scalars.append(" ")
+            case 0xFFE5: scalars.append("¥")
+            case 0x2212: scalars.append("-")
+            case 0x3001, 0xFF64: scalars.append(",") // 、
+            case 0x000D: break
+            default: scalars.append(scalar)
+            }
+        }
+        let fixed = fixLetterOInDigits(String(scalars))
+        return hanSpace.stringByReplacingMatches(
+            in: fixed, range: NSRange(fixed.startIndex..., in: fixed), withTemplate: ""
+        )
+    }
+
+    /// 只把「紧跟在数字（或数字后的 . ,）之后」的 O/o 改成 0，且其后不是英文字母，避免误改 RMB/OK 等单词。
+    private static func fixLetterOInDigits(_ text: String) -> String {
+        var chars = Array(text)
+        var i = 0
+        while i < chars.count {
+            guard chars[i] == "O" || chars[i] == "o" else { i += 1; continue }
+            var end = i
+            while end < chars.count, chars[end] == "O" || chars[end] == "o" { end += 1 }
+            let left: Character? = i > 0 ? chars[i - 1] : nil
+            let leftOK: Bool = {
+                guard let left else { return false }
+                if left.isASCIIDigit { return true }
+                return (left == "." || left == ",") && i > 1 && chars[i - 2].isASCIIDigit
+            }()
+            let rightOK = end == chars.count || !(chars[end].isASCII && chars[end].isLetter)
+            if leftOK && rightOK {
+                for k in i..<end { chars[k] = "0" }
+            }
+            i = end
+        }
+        return String(chars)
+    }
+
+    // MARK: - 标签匹配
+
+    private struct LabelHit {
+        let field: Field
+        let priority: Int
+        let range: Range<String.Index>
+    }
+
+    private enum Value: Equatable {
+        case amount(Decimal)
+        case date(year: Int?, month: Int, day: Int)
+    }
+
+    /// 解析某个位置的值：.value 成功；.rejected 识别到了但不可用（负数、外币）；nil 没有值。
+    private enum TokenResult {
+        case value(Value)
+        case rejected
+    }
+
+    private struct Collector {
+        var candidates: [(field: Field, priority: Int, value: Value)] = []
+
+        mutating func add(_ field: Field, _ priority: Int, _ value: Value) {
+            guard field != .ignored else { return }
+            candidates.append((field, priority, value))
+        }
+
+        /// 最高优先级的唯一值；同优先级出现不同值说明有歧义，返回 nil。
+        func best(_ field: Field) -> Value? {
+            let matches = candidates.filter { $0.field == field }
+            guard let top = matches.map(\.priority).min() else { return nil }
+            let values = matches.filter { $0.priority == top }.map(\.value)
+            return values.allSatisfy { $0 == values[0] } ? values[0] : nil
+        }
+    }
+
+    /// 找出一行里所有不重叠的标签：同起点长标签优先，被否定前缀修饰的金额标签丢弃。
+    private static func labelHits(in line: String) -> [LabelHit] {
+        var all: [LabelHit] = []
+        for (field, labels) in labelTable {
+            for (priority, label) in labels.enumerated() {
+                var searchStart = line.startIndex
+                while let range = line.range(of: label, range: searchStart..<line.endIndex) {
+                    all.append(LabelHit(field: field, priority: priority, range: range))
+                    searchStart = range.upperBound
+                }
+            }
+        }
+        all.sort { line.distance(from: $0.range.lowerBound, to: $0.range.upperBound) > line.distance(from: $1.range.lowerBound, to: $1.range.upperBound) }
+        var kept: [LabelHit] = []
+        for hit in all where !kept.contains(where: { $0.range.overlaps(hit.range) }) {
+            kept.append(hit)
+        }
+        return kept
+            .filter { hit in
+                hit.field.isDate || hit.field == .ignored
+                    || !negativePrefixes.contains { line[..<hit.range.lowerBound].hasSuffix($0) }
+            }
+            .sorted { $0.range.lowerBound < $1.range.lowerBound }
+    }
+
+    private static func collectLabelled(line: String, nextLine: String?, into collector: inout Collector) {
+        let hits = labelHits(in: line)
+        guard !hits.isEmpty else { return }
+        var unresolved = 0
+        for hit in hits {
+            switch leadingToken(String(line[hit.range.upperBound...]), isDate: hit.field.isDate) {
+            case let .value(value)?: collector.add(hit.field, hit.priority, value)
+            case .rejected?: break
+            case nil: unresolved += 1
+            }
+        }
+        // 表头行：整行只有标签（及冒号、括号、「(元)」等），值在下一行。
+        guard unresolved == hits.count, isHeaderOnly(line, hits: hits),
+              let nextLine, labelHits(in: nextLine).isEmpty else { return }
+        if hits.count == 1 {
+            if case let .value(value)? = leadingToken(nextLine, isDate: hits[0].field.isDate) {
+                collector.add(hits[0].field, hits[0].priority, value)
+            }
+            return
+        }
+        let tokens = valueTokens(in: nextLine)
+        guard tokens.count == hits.count else { return } // 列数对不上就不猜
+        for (hit, token) in zip(hits, tokens) {
+            guard case let .value(value) = token else { continue }
+            if case .date = value, hit.field.isDate { collector.add(hit.field, hit.priority, value) }
+            if case .amount = value, !hit.field.isDate { collector.add(hit.field, hit.priority, value) }
+        }
+    }
+
+    private static func isHeaderOnly(_ line: String, hits: [LabelHit]) -> Bool {
+        var rest = line
+        for hit in hits.reversed() { rest.removeSubrange(hit.range) }
+        rest = rest.replacingOccurrences(of: "(元)", with: "")
+        return rest.allSatisfy { " \t:()[]【】".contains($0) }
+    }
+
+    /// 「11月25日前还款」「2026年11月25日到期」这类日期在前、动词在后的到期日，优先级低于显式标签。
+    private static func collectDueDateSuffixes(in text: String, into collector: inout Collector) {
+        for match in dueSuffix.matches(in: text, range: NSRange(text.startIndex..., in: text)) {
+            if let value = dateValue(from: match, in: text, groupOffset: 1) {
+                collector.add(.dueDate, 100, value)
+            }
+        }
+    }
+
+    // MARK: - 值解析
+
+    private static func leadingToken(_ tail: String, isDate: Bool) -> TokenResult? {
+        let range = NSRange(tail.startIndex..., in: tail)
+        if isDate {
+            guard let match = leadingDate.firstMatch(in: tail, range: range) else { return nil }
+            return dateValue(from: match, in: tail, groupOffset: 1).map { .value($0) }
+        }
+        // 先排除「标签后其实是日期」：如「应还款日 11-25」。
+        if let dateMatch = leadingDate.firstMatch(in: tail, range: range),
+           let amountMatch = leadingAmount.firstMatch(in: tail, range: range),
+           dateMatch.range.upperBound > amountMatch.range.upperBound {
+            return nil
+        }
+        guard let match = leadingAmount.firstMatch(in: tail, range: range) else { return nil }
+        return amountToken(from: match, in: tail, groupOffset: 1)
+    }
+
+    /// 下一行的所有值（表头列对齐用），日期优先占位，剩下的再按金额识别。
+    private static func valueTokens(in line: String) -> [TokenResult] {
+        let range = NSRange(line.startIndex..., in: line)
+        var found: [(NSRange, TokenResult)] = []
+        for match in anyDate.matches(in: line, range: range) {
+            if let value = dateValue(from: match, in: line, groupOffset: 1) {
+                found.append((match.range, .value(value)))
+            }
+        }
+        for match in anyAmount.matches(in: line, range: range)
+        where !found.contains(where: { NSIntersectionRange($0.0, match.range).length > 0 }) {
+            guard let token = amountToken(from: match, in: line, groupOffset: 1) else { return [] } // 有无法确认的数字就整体放弃
+            found.append((match.range, token))
+        }
+        return found.sorted { $0.0.location < $1.0.location }.map(\.1)
+    }
+
+    /// amountPattern 的分组：负号、负号、整数、小数、逗号小数。
+    private static func amountToken(from match: NSTextCheckingResult, in text: String, groupOffset g: Int) -> TokenResult? {
+        func group(_ i: Int) -> String? {
+            Range(match.range(at: g + i), in: text).map { String(text[$0]) }
+        }
+        guard let integer = group(2), let end = Range(match.range, in: text)?.upperBound else { return nil }
+        let fraction = group(3) ?? group(4)
+        let rest = text[end...]
+        if fraction == nil {
+            // 无小数时后面还紧跟数字（如「3 200」），无法确定数字边界，不猜。
+            if rest.range(of: #"^ ?[.,]? ?\d"#, options: .regularExpression) != nil { return nil }
+        } else if rest.first?.isASCIIDigit == true {
+            return nil
+        }
+        let trimmed = rest.drop(while: { $0 == " " })
+        if let first = trimmed.first, "年月日号/".contains(first) { return nil }
+        if trimmed.range(of: #"^-\d"#, options: .regularExpression) != nil { return nil }
+        if group(0) != nil || group(1) != nil { return .rejected } // 负数 = 溢缴/贷方余额
+        if rejectedAmountSuffixes.contains(where: { trimmed.uppercased().hasPrefix($0) }) { return .rejected }
+
+        let digits = integer.filter(\.isASCIIDigit)
+        let literal = fraction.map { "\(digits).\($0)" } ?? digits
+        guard let value = Decimal(string: literal, locale: Locale(identifier: "en_US_POSIX")) else { return nil }
+        return .value(.amount(value))
+    }
+
+    /// 日期三种格式共 7 个分组：(年,月,日) | (月,日) | (月,日)。
+    private static func dateValue(from match: NSTextCheckingResult, in text: String, groupOffset g: Int) -> Value? {
+        func int(_ i: Int) -> Int? {
+            Range(match.range(at: g + i), in: text).flatMap { Int(text[$0]) }
+        }
+        let parts: (Int?, Int, Int)?
+        if let year = int(0), let month = int(1), let day = int(2) {
+            if let end = Range(match.range, in: text)?.upperBound, text[end...].first?.isASCIIDigit == true { return nil }
+            parts = (year, month, day)
+        } else if let month = int(3), let day = int(4) {
+            parts = (nil, month, day)
+        } else if let month = int(5), let day = int(6) {
+            parts = (nil, month, day)
+        } else {
+            parts = nil
+        }
+        guard let (year, month, day) = parts, (1...12).contains(month), (1...31).contains(day) else { return nil }
+        if let year, !(2000...2100).contains(year) { return nil }
+        return .date(year: year, month: month, day: day)
+    }
+
+    /// 无年份时：到期日取「今天往前 7 天」当天或之后最近的一次（刚过几天的到期日仍算今年）；
+    /// 账单日取「今天往后 7 天」当天或之前最近的一次（账单日通常已经过去）。日期不存在（如 2月30日）返回 nil。
+    private static func resolveDate(year: Int?, month: Int, day: Int, field: Field, now: Date, calendar: Calendar) -> Date? {
+        func make(_ y: Int) -> Date? {
+            guard let date = calendar.date(from: DateComponents(year: y, month: month, day: day)) else { return nil }
+            let c = calendar.dateComponents([.year, .month, .day], from: date)
+            return c.year == y && c.month == month && c.day == day ? date : nil
+        }
+        if let year { return make(year) }
+        let today = calendar.startOfDay(for: now)
+        let currentYear = calendar.component(.year, from: today)
+        let years = (currentYear - 4)...(currentYear + 4) // 覆盖 2月29日
+        if field == .dueDate {
+            guard let anchor = calendar.date(byAdding: .day, value: -7, to: today) else { return nil }
+            return years.lazy.compactMap(make).first { $0 >= anchor }
+        }
+        guard let anchor = calendar.date(byAdding: .day, value: 7, to: today) else { return nil }
+        return years.reversed().lazy.compactMap(make).first { $0 <= anchor }
+    }
+
+    // MARK: - 银行与卡号
+
+    private static func bankName(in text: String) -> String? {
+        var best: (String.Index, String)?
+        for (name, aliases) in bankTable {
+            for alias in aliases {
+                if let range = text.range(of: alias), best == nil || range.lowerBound < best!.0 {
+                    best = (range.lowerBound, name)
+                }
+            }
+        }
+        return best?.1
+    }
+
+    /// 卡号后四位；出现两个不同的后四位时不猜。
+    private static func cardLastFour(in text: String) -> String? {
+        let range = NSRange(text.startIndex..., in: text)
+        let found = (cardLabelled.matches(in: text, range: range) + cardMasked.matches(in: text, range: range))
+            .compactMap { Range($0.range(at: 1), in: text).map { String(text[$0]) } }
+        guard let first = found.first, found.allSatisfy({ $0 == first }) else { return nil }
+        return first
+    }
+
+    private static func regex(_ pattern: String) -> NSRegularExpression {
+        // ponytail: 模式都是本文件里的常量，写错应在单测里立刻崩出来。
+        try! NSRegularExpression(pattern: pattern, options: [.caseInsensitive])
+    }
+}
+
+private extension Character {
+    var isASCIIDigit: Bool { isASCII && isNumber }
+}

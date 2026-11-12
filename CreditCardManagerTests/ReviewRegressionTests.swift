@@ -21,7 +21,7 @@ final class ReviewRegressionTests: XCTestCase {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         let url = directory.appendingPathComponent("review.store")
-        let container = try ModelContainer(for: Schema(versionedSchema: AppSchemaV4.self),
+        let container = try ModelContainer(for: Schema(versionedSchema: AppSchemaV5.self),
                                            configurations: [ModelConfiguration(url: url)])
         let context = container.mainContext
         context.autosaveEnabled = false
@@ -54,7 +54,7 @@ final class ReviewRegressionTests: XCTestCase {
 
         bill.updatedAt = date.addingTimeInterval(1)
         try context.save()
-        let reopened = try ModelContainer(for: Schema(versionedSchema: AppSchemaV4.self),
+        let reopened = try ModelContainer(for: Schema(versionedSchema: AppSchemaV5.self),
                                           configurations: [ModelConfiguration(url: url)])
         let stored = try XCTUnwrap(reopened.mainContext.fetch(FetchDescriptor<Bill>()).first)
         XCTAssertEqual(stored.amount, 0)
@@ -147,7 +147,7 @@ final class ReviewRegressionTests: XCTestCase {
 
     @MainActor
     private func memoryContainer() throws -> ModelContainer {
-        try ModelContainer(for: Schema(versionedSchema: AppSchemaV4.self),
+        try ModelContainer(for: Schema(versionedSchema: AppSchemaV5.self),
                            configurations: [ModelConfiguration(isStoredInMemoryOnly: true)])
     }
 }

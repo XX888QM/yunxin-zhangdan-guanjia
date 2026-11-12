@@ -7,10 +7,16 @@ enum BillInputRules {
 
     static func decimal(from raw: String, locale: Locale = .current) -> Decimal? {
         let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        let scanner = Scanner(string: value)
-        scanner.locale = locale
-        guard !value.isEmpty, scanner.scanDecimal() != nil, scanner.isAtEnd else { return nil }
-        return Decimal(string: value, locale: locale)
+        guard !value.isEmpty else { return nil }
+        // 预填的金额文本总是用「.」作小数点；手机地区用「,」作小数点（如德国）时也要能原样保存。
+        for candidate in [locale, Locale(identifier: "en_US_POSIX")] {
+            let scanner = Scanner(string: value)
+            scanner.locale = candidate
+            if scanner.scanDecimal() != nil, scanner.isAtEnd {
+                return Decimal(string: value, locale: candidate)
+            }
+        }
+        return nil
     }
 
     static func isAllowedAmount(_ amount: Decimal) -> Bool {
@@ -45,6 +51,13 @@ enum BillInputRules {
 /// 计划总期数（分期/贷款）。空 = 不限期；仅对重复计划有效。
 enum PlanOccurrenceLimit {
     static let allowedRange = 1...600
+}
+
+/// 1.0.11 还款规则字段的取值边界（表单与备份共用）。
+enum PlanRepaymentRules {
+    static let dueDaysAfterStatementRange = 1...60
+    static let graceDaysRange = 0...10
+    static let ownerNameMaxLength = 10
 }
 
 enum ValidationError: Error, Equatable {

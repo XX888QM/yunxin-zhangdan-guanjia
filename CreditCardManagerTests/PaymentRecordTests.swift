@@ -914,9 +914,121 @@ final class PaymentRecordTests: XCTestCase {
     }
 
     @MainActor
+    func testExportNamesTheBillWhoseLegacyNoteIsTooLong() throws {
+        let container = try makeContainer()
+        let context = container.mainContext
+        let due = Date(timeIntervalSince1970: 1_780_000_000)
+        context.insert(Bill(
+            billingMonth: due, amount: 10, dueDate: due,
+            note: String(repeating: "长", count: BillInputRules.maximumNoteLength + 1),
+            title: "老版本房租", category: .rent, card: nil
+        ))
+        try context.save()
+        XCTAssertThrowsError(try BillBackupService.exportData(modelContext: context, now: due)) { error in
+            guard case let .exportNoteTooLong(name, _) = error as? BackupError else {
+                return XCTFail("应指出具体账单，实际 \(error)")
+            }
+            XCTAssertEqual(name, "老版本房租")
+            XCTAssertTrue((error as? BackupError)?.errorDescription?.contains("老版本房租") == true)
+        }
+    }
+
+    @MainActor
+    func testQuickActionsMarkPaidFillAndUndo() async throws {
+        let container = try makeContainer()
+        let context = container.mainContext
+        let scheduler = NotificationScheduler(center: PaymentNotificationCenter())
+        let actions = BillQuickActions(modelContext: context, notificationScheduler: scheduler)
+        let due = Date().addingTimeInterval(86_400 * 3)
+
+        // 已有金额：一键还清，撤销后恢复未还。
+        let bill = Bill(billingMonth: due, amount: 3_200, dueDate: due, title: "招行", card: nil)
+        context.insert(bill)
+        try context.save()
+        try PaymentRecordCoordinator(modelContext: context).add(to: bill, amount: 1_000, paidAt: Date())
+        let paid = try await actions.markFullyPaid(bill)
+        XCTAssertEqual(bill.paidAmount, 3_200)
+        XCTAssertFalse(bill.isOpen)
+        let token = try XCTUnwrap(paid.undo)
+        XCTAssertEqual(BillQuickActions.UndoToken(encoded: token.encoded), token)
+        _ = try await actions.undo(token)
+        XCTAssertEqual(bill.paidAmount, 1_000)
+        do {
+            _ = try await actions.undo(token)
+            XCTFail("同一笔撤销不能做两次")
+        } catch {}
+
+        // 金额未填：一步填金额并还清；撤销只撤还款，金额保留。
+        let pending = Bill(billingMonth: due, amount: 0, dueDate: due, title: "工行", amountPending: true, card: nil)
+        context.insert(pending)
+        try context.save()
+        do {
+            _ = try await actions.markFullyPaid(pending)
+            XCTFail("金额未填时不能直接记已还清")
+        } catch {}
+        let filled = try await actions.fillAmountAndMarkPaid(pending, amount: 888)
+        XCTAssertEqual(pending.amount, 888)
+        XCTAssertFalse(pending.amountPending)
+        XCTAssertEqual(pending.paidAmount, 888)
+        _ = try await actions.undo(try XCTUnwrap(filled.undo))
+        XCTAssertEqual(pending.amount, 888)
+        XCTAssertEqual(pending.paidAmount, 0)
+
+        // 到期事项：已办 / 撤销。
+        let item = Bill(billingMonth: due, amount: 0, dueDate: due, title: "信用卡年费", category: .reminder, card: nil)
+        context.insert(item)
+        try context.save()
+        XCTAssertTrue(item.isOpen)
+        let done = try await actions.markDone(item)
+        XCTAssertNotNil(item.completedAt)
+        XCTAssertFalse(item.isOpen)
+        _ = try await actions.undo(try XCTUnwrap(done.undo))
+        XCTAssertNil(item.completedAt)
+        XCTAssertTrue(item.isOpen)
+    }
+
+    func testNotificationAmountInputNormalization() {
+        XCTAssertEqual(NotificationQuickActionPerformer.normalizedAmountText(" ¥3,200.50元 "), "3200.50")
+        XCTAssertEqual(NotificationQuickActionPerformer.normalizedAmountText("１２３．４"), "123.4")
+        XCTAssertEqual(NotificationQuickActionPerformer.normalizedAmountText("1,234"), "1234")
+        XCTAssertEqual(NotificationQuickActionPerformer.normalizedAmountText("12,50"), "12,50", "逗号小数点留给本地解析")
+    }
+
+    @MainActor
+    func testStaleFillNotificationCannotOverwriteFilledAmountAndOldDoneUndoIsRejected() async throws {
+        let container = try makeContainer()
+        let context = container.mainContext
+        let actions = BillQuickActions(modelContext: context, notificationScheduler: NotificationScheduler(center: PaymentNotificationCenter()))
+        let due = Date().addingTimeInterval(86_400 * 3)
+        let bill = Bill(billingMonth: due, amount: 3_000, dueDate: due, title: "招行", card: nil)
+        context.insert(bill)
+        try context.save()
+        do {
+            _ = try await actions.fillAmount(bill, amount: 300)
+            XCTFail("金额已填时旧的催填通知不能改金额")
+        } catch {
+            XCTAssertEqual(error as? BillQuickActions.QuickActionError, .amountAlreadyFilled)
+        }
+        XCTAssertEqual(bill.amount, 3_000)
+
+        let item = Bill(billingMonth: due, amount: 0, dueDate: due, title: "年检", category: .reminder, card: nil)
+        context.insert(item)
+        try context.save()
+        let first = try await actions.markDone(item)
+        _ = try await actions.undo(try XCTUnwrap(first.undo))
+        let second = try await actions.markDone(item)
+        do {
+            _ = try await actions.undo(try XCTUnwrap(first.undo))
+            XCTFail("旧通知上的撤销不能撤掉新的「已办」")
+        } catch {}
+        XCTAssertNotNil(item.completedAt)
+        _ = second
+    }
+
+    @MainActor
     private func makeContainer() throws -> ModelContainer {
         try ModelContainer(
-            for: Schema(versionedSchema: AppSchemaV4.self),
+            for: Schema(versionedSchema: AppSchemaV5.self),
             configurations: [ModelConfiguration(isStoredInMemoryOnly: true)]
         )
     }

@@ -21,7 +21,8 @@ enum SensitiveReferenceFormatter {
         case .rent, .property: "收款账户后四位"
         case .insurance: "保单号"
         case .mortgage, .carLoan: "贷款合同号"
-        case .custom: "参考信息"
+        case .utilities: "缴费户号"
+        case .custom, .buyNowPayLater, .socialInsurance, .tuition, .reminder: "参考信息"
         }
     }
 
@@ -33,7 +34,8 @@ enum SensitiveReferenceFormatter {
         case .rent, .property: "输入后四位"
         case .insurance: "输入保单号"
         case .mortgage, .carLoan: "输入贷款合同号"
-        case .custom: "输入参考信息"
+        case .utilities: "输入缴费户号"
+        case .custom, .buyNowPayLater, .socialInsurance, .tuition, .reminder: "输入参考信息"
         }
     }
 
@@ -61,7 +63,8 @@ enum SensitiveReferenceFormatter {
     static func isNumericInput(for category: BillCategory) -> Bool {
         switch category {
         case .creditCard, .phone, .rent, .property: true
-        case .broadband, .insurance, .mortgage, .carLoan, .custom: false
+        case .broadband, .insurance, .mortgage, .carLoan, .custom,
+             .utilities, .buyNowPayLater, .socialInsurance, .tuition, .reminder: false
         }
     }
 
@@ -69,7 +72,8 @@ enum SensitiveReferenceFormatter {
         switch category {
         case .creditCard, .rent, .property: 4
         case .phone: 20
-        case .broadband, .insurance, .mortgage, .carLoan, .custom: referenceMaxLength
+        case .broadband, .insurance, .mortgage, .carLoan, .custom,
+             .utilities, .buyNowPayLater, .socialInsurance, .tuition, .reminder: referenceMaxLength
         }
     }
 
@@ -126,7 +130,8 @@ enum SensitiveReferenceFormatter {
                 throw SensitiveReferenceError.phoneLength
             }
             return cleaned
-        case .broadband, .insurance, .mortgage, .carLoan, .custom:
+        case .broadband, .insurance, .mortgage, .carLoan, .custom,
+             .utilities, .buyNowPayLater, .socialInsurance, .tuition, .reminder:
             guard cleaned.count <= referenceMaxLength else {
                 throw SensitiveReferenceError.tooLong(
                     fieldLabel(for: category),
@@ -190,7 +195,9 @@ enum SensitiveReferenceFormatter {
             return "保单号 \(maskTrailing(value))"
         case .mortgage, .carLoan:
             return "贷款合同号 \(maskTrailing(value))"
-        case .custom:
+        case .utilities:
+            return "缴费户号 \(maskTrailing(value))"
+        case .custom, .buyNowPayLater, .socialInsurance, .tuition, .reminder:
             return "参考信息 \(maskTrailing(value))"
         }
     }
@@ -214,7 +221,9 @@ enum SensitiveReferenceFormatter {
             return "保单号已隐藏，显示为 \(maskTrailing(value))"
         case .mortgage, .carLoan:
             return "贷款合同号已隐藏，显示为 \(maskTrailing(value))"
-        case .custom:
+        case .utilities:
+            return "缴费户号已隐藏，显示为 \(maskTrailing(value))"
+        case .custom, .buyNowPayLater, .socialInsurance, .tuition, .reminder:
             return "参考信息已隐藏，显示为 \(maskTrailing(value))"
         }
     }

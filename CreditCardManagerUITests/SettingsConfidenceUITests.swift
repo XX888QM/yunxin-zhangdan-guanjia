@@ -374,6 +374,9 @@ final class SettingsConfidenceUITests: XCTestCase {
         wait(for: [reenabled], timeout: 5)
         XCTAssertTrue(reconcile.isEnabled)
         XCTAssertFalse(app.alerts.firstMatch.exists)
+        let learnMore = app.descendants(matching: .any)["notification.settings.learnMore"]
+        scrollUntilHittable(learnMore, in: app)
+        learnMore.tap()
         let explanation = app.staticTexts.matching(
             NSPredicate(format: "label CONTAINS %@", "周期计划最多提前生成 12 个未来账期")
         ).firstMatch

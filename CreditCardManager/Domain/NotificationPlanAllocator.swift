@@ -16,6 +16,10 @@ struct ReminderPlan: Sendable, Equatable {
     let body: String
     /// 该通知送达时应显示的桌面角标；由 reconcile 按全部账期统一计算。
     var badge: Int? = nil
+    /// 到期事项（无金额）：通知按钮是「已办」而不是「已还清」。
+    var isReminderItem: Bool = false
+    /// 金额待填：所有提醒都用「填写金额」按钮，「已还清」对它没意义。
+    var isAmountPending: Bool = false
 }
 
 /// 桌面角标 = 某时刻「已逾期 + 当天到期」且仍需处理的账期数。
@@ -33,17 +37,19 @@ enum NotificationPlanAllocator {
     /// - 第一轮：每笔账单保证最近一条（优先到期前，否则逾期）
     /// - 第二轮起：按账单轮询补到期前提醒
     /// - 最后：轮询补逾期提醒
-    /// 传入 `nearTermCutoff` 时，先跨所有账单保留一条，再优先安排截止时间前的重复提醒。
-    /// 这样近期催还不会挤掉另一笔账单唯一的到期提醒。
+    /// 传入 `nearTermCutoff` 时，先给每笔「当前」账单保留一条，再优先安排截止时间前的重复提醒，
+    /// 最后才轮到 `deferredBillIDs`（计划里第二期以后的纯净远期账期）。
+    /// 这样近期催还不会挤掉另一笔账单唯一的到期提醒，几个月后的账期也不会挤掉本期的提醒。
     static func select(
         plans: [ReminderPlan],
         limit: Int = defaultLimit,
-        nearTermCutoff: Date?
+        nearTermCutoff: Date?,
+        deferredBillIDs: Set<UUID> = []
     ) -> [ReminderPlan] {
         guard let nearTermCutoff else { return select(plans: plans, limit: limit) }
         guard limit > 0, !plans.isEmpty else { return [] }
 
-        let guaranteed = Dictionary(grouping: plans, by: \.billID)
+        let guaranteed = Dictionary(grouping: plans.filter { !deferredBillIDs.contains($0.billID) }, by: \.billID)
             .values
             .compactMap { candidates in
                 candidates.min {
@@ -65,11 +71,16 @@ enum NotificationPlanAllocator {
             plans: remaining.filter { $0.fireDate < nearTermCutoff },
             limit: limit - guaranteed.count
         )
-        let later = select(
-            plans: remaining.filter { $0.fireDate >= nearTermCutoff },
+        let laterPlans = remaining.filter { $0.fireDate >= nearTermCutoff }
+        let laterCurrent = select(
+            plans: laterPlans.filter { !deferredBillIDs.contains($0.billID) },
             limit: limit - guaranteed.count - nearTerm.count
         )
-        return guaranteed + nearTerm + later
+        let laterDeferred = select(
+            plans: laterPlans.filter { deferredBillIDs.contains($0.billID) },
+            limit: limit - guaranteed.count - nearTerm.count - laterCurrent.count
+        )
+        return guaranteed + nearTerm + laterCurrent + laterDeferred
     }
 
     static func select(plans: [ReminderPlan], limit: Int = defaultLimit) -> [ReminderPlan] {

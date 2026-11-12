@@ -180,7 +180,7 @@ struct CreditCardManagerApp: App {
                 throw CocoaError(.fileReadUnknown)
             }
             return try ModelContainer(
-                for: Schema(versionedSchema: AppSchemaV4.self),
+                for: Schema(versionedSchema: AppSchemaV5.self),
                 migrationPlan: AppSchemaMigrationPlan.self,
                 configurations: [configuration]
             )
@@ -229,6 +229,15 @@ struct CreditCardManagerApp: App {
         )
 #endif
         notificationScheduler.setNavigationModel(navigation)
+        notificationScheduler.setQuickActionPerformer { [weak notificationScheduler] action in
+            guard let notificationScheduler, let container = dataStore.container else {
+                return .init(title: "未能处理", body: "请打开 App 后再试。", undoToken: nil, billID: nil)
+            }
+            return await NotificationQuickActionPerformer.perform(
+                action,
+                actions: BillQuickActions(modelContext: container.mainContext, notificationScheduler: notificationScheduler)
+            )
+        }
         NotificationScheduler.installForegroundPresentation()
         requestsSystemPermission = !isUITesting
 
@@ -617,10 +626,29 @@ struct CreditCardManagerApp: App {
 }
 
 private struct DataStoreFailureView: View {
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var didEnterBackground = false
     let failure: DataStoreFailure?
     let retry: () -> Void
 
     var body: some View {
+        content
+            // 设备锁定等临时原因打不开时，用户从后台切回来自动再试一次，不必手动点重试。
+            // 回前台通常是 background → inactive → active，所以记住「进过后台」。
+            .onChange(of: scenePhase) { _, newPhase in
+                switch newPhase {
+                case .background:
+                    didEnterBackground = true
+                case .active where didEnterBackground:
+                    didEnterBackground = false
+                    retry()
+                default:
+                    break
+                }
+            }
+    }
+
+    private var content: some View {
         ContentUnavailableView {
             Label("无法打开本地数据", systemImage: "externaldrive.badge.exclamationmark")
                 .accessibilityIdentifier("store.failure.title")

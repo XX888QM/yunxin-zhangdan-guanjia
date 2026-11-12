@@ -9,9 +9,16 @@ enum BillStatus: Equatable {
 }
 
 struct RecurrenceRule: Equatable, Sendable {
+    /// 「账单日后第 N 天还款」：每期还款日 = 当期账单日（按月钳制）+ N 天。仅按月周期生效。
+    struct StatementOffset: Equatable, Sendable {
+        let statementDay: Int
+        let days: Int
+    }
+
     let startDate: Date
     let unit: RecurrenceUnit
     let interval: Int
+    var statementOffset: StatementOffset? = nil
 }
 
 struct RecurrenceOccurrence: Equatable, Sendable {
@@ -118,7 +125,12 @@ enum RecurrenceCalculator {
         case .none: date = index == 0 ? rule.startDate : nil
         case .day: date = calendar.date(byAdding: .day, value: step, to: rule.startDate)
         case .week: date = calendar.date(byAdding: .weekOfYear, value: step, to: rule.startDate)
-        case .month: date = clampedDate(from: rule.startDate, addingMonths: step, calendar: calendar)
+        case .month:
+            if let offset = rule.statementOffset {
+                date = statementOffsetDate(rule: rule, offset: offset, monthStep: step, calendar: calendar)
+            } else {
+                date = clampedDate(from: rule.startDate, addingMonths: step, calendar: calendar)
+            }
         case .year: date = clampedDate(from: rule.startDate, addingYears: step, calendar: calendar)
         }
         return date.map { RecurrenceOccurrence(index: index, scheduledDate: $0) }
@@ -160,6 +172,27 @@ enum RecurrenceCalculator {
             ).year ?? 0
         }
         return min(maximumIndex, max(0, distance / rule.interval))
+    }
+
+    /// 首期账单月 = 首次还款日往前推 N 天所在的月；第 k 期 = 该月后第 k 个月的账单日（钳到月末）+ N 天。
+    private static func statementOffsetDate(
+        rule: RecurrenceRule,
+        offset: RecurrenceRule.StatementOffset,
+        monthStep: Int,
+        calendar: Calendar
+    ) -> Date? {
+        guard (1...31).contains(offset.statementDay), (1...60).contains(offset.days),
+              let anchor = calendar.date(byAdding: .day, value: -offset.days, to: rule.startDate),
+              let month = calendar.date(byAdding: .month, value: monthStep, to: monthStart(anchor, calendar: calendar)),
+              let days = calendar.range(of: .day, in: .month, for: month),
+              let statement = calendar.date(
+                byAdding: .day, value: min(offset.statementDay, days.count) - 1, to: month
+              ) else { return nil }
+        let time = calendar.dateComponents([.hour, .minute, .second], from: rule.startDate)
+        guard let due = calendar.date(byAdding: .day, value: offset.days, to: statement) else { return nil }
+        return calendar.date(
+            bySettingHour: time.hour ?? 0, minute: time.minute ?? 0, second: time.second ?? 0, of: due
+        )
     }
 
     private static func monthStart(_ date: Date, calendar: Calendar) -> Date {

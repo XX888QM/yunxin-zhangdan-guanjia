@@ -12,6 +12,8 @@ enum PaymentRecordSource: String, Codable, Sendable {
 
 enum BillCategory: String, CaseIterable, Sendable {
     case creditCard, phone, broadband, rent, property, insurance, mortgage, carLoan, custom
+    /// 1.0.11 新增：水电燃气、先享后付（花呗/白条/月付等）、社保医保、学费、到期事项（无金额）。
+    case utilities, buyNowPayLater, socialInsurance, tuition, reminder
 }
 
 enum AppSchemaV1: VersionedSchema {
@@ -831,14 +833,251 @@ enum AppSchemaV4: VersionedSchema {
     }
 }
 
-typealias CreditCard = AppSchemaV4.CreditCard
-typealias BillPlan = AppSchemaV4.BillPlan
-typealias Bill = AppSchemaV4.Bill
-typealias PaymentRecord = AppSchemaV4.PaymentRecord
+/// 1.0.11：计划增加「账单日后第 N 天还款」、宽限天数、记账对象；账期增加最低还款额与到期事项完成时间。
+/// 全部为可选字段，V4 → V5 为轻量迁移，旧数据取 nil。
+enum AppSchemaV5: VersionedSchema {
+    static let versionIdentifier = Schema.Version(5, 0, 0)
+    static var models: [any PersistentModel.Type] {
+        [CreditCard.self, BillPlan.self, Bill.self, PaymentRecord.self]
+    }
+
+    @Model final class CreditCard {
+        @Attribute(.unique) var id: UUID
+        var bankName: String
+        var nickname: String
+        var lastFour: String?
+        var creditLimit: Decimal?
+        var statementDay: Int
+        var dueDay: Int
+        var colorName: String
+        @Relationship(deleteRule: .cascade, inverse: \Bill.card) var bills: [Bill] = []
+
+        init(
+            id: UUID = UUID(),
+            bankName: String,
+            nickname: String,
+            lastFour: String? = nil,
+            creditLimit: Decimal? = nil,
+            statementDay: Int,
+            dueDay: Int,
+            colorName: String = "blue"
+        ) {
+            self.id = id
+            self.bankName = bankName
+            self.nickname = nickname
+            self.lastFour = lastFour
+            self.creditLimit = creditLimit
+            self.statementDay = statementDay
+            self.dueDay = dueDay
+            self.colorName = colorName
+        }
+    }
+
+    @Model final class BillPlan {
+        @Attribute(.unique) var id: UUID
+        var title: String
+        var kindRaw: String
+        var categoryRaw: String
+        var amountModeRaw: String
+        var fixedAmount: Decimal?
+        var startDate: Date
+        var recurrenceUnitRaw: String
+        var recurrenceInterval: Int
+        var reminderOffsetsRaw: String
+        var reminderHour: Int
+        var reminderMinute: Int
+        var isActive: Bool
+        var note: String?
+        var bankCardNumber: String?
+        var payeeName: String?
+        var scheduleEffectiveDate: Date = Date.distantPast
+        var scheduleBaseIndex: Int = 0
+        /// 计划总期数（按 occurrenceIndex 0..<limit 计）；nil 表示不限期。
+        var occurrenceLimit: Int? = nil
+        /// 还款日 = 当期账单日 + N 天（部分银行的规则）；nil 时按首次还款日每月固定日期。
+        var dueDaysAfterStatement: Int? = nil
+        /// 宽限天数（各行 0–5 天不等，用户自填）；只影响提示文案，不推迟逾期提醒。
+        var graceDays: Int? = nil
+        /// 给谁记（我/爸妈/配偶…），仅本机分类用。
+        var ownerName: String? = nil
+        var card: CreditCard?
+        @Relationship(deleteRule: .nullify, inverse: \Bill.plan) var bills: [Bill] = []
+
+        init(
+            id: UUID = UUID(),
+            title: String,
+            kind: BillKind,
+            category: BillCategory,
+            amountMode: AmountMode,
+            fixedAmount: Decimal?,
+            startDate: Date,
+            recurrenceUnit: RecurrenceUnit,
+            recurrenceInterval: Int,
+            reminderOffsets: [Int] = [7, 3, 1, 0],
+            reminderHour: Int = 9,
+            reminderMinute: Int = 0,
+            isActive: Bool = true,
+            note: String? = nil,
+            bankCardNumber: String? = nil,
+            payeeName: String? = nil,
+            card: CreditCard? = nil,
+            scheduleEffectiveDate: Date? = nil,
+            scheduleBaseIndex: Int = 0,
+            occurrenceLimit: Int? = nil,
+            dueDaysAfterStatement: Int? = nil,
+            graceDays: Int? = nil,
+            ownerName: String? = nil
+        ) {
+            self.id = id
+            self.title = title
+            kindRaw = kind.rawValue
+            categoryRaw = category.rawValue
+            amountModeRaw = amountMode.rawValue
+            self.fixedAmount = fixedAmount
+            self.startDate = startDate
+            recurrenceUnitRaw = recurrenceUnit.rawValue
+            self.recurrenceInterval = recurrenceInterval
+            reminderOffsetsRaw = reminderOffsets.sorted(by: >).map(String.init).joined(separator: ",")
+            self.reminderHour = reminderHour
+            self.reminderMinute = reminderMinute
+            self.isActive = isActive
+            self.note = note
+            self.bankCardNumber = bankCardNumber
+            self.payeeName = payeeName
+            self.card = card
+            self.scheduleEffectiveDate = scheduleEffectiveDate ?? startDate
+            self.scheduleBaseIndex = scheduleBaseIndex
+            self.occurrenceLimit = occurrenceLimit
+            self.dueDaysAfterStatement = dueDaysAfterStatement
+            self.graceDays = graceDays
+            self.ownerName = ownerName
+        }
+    }
+
+    @Model final class Bill {
+        @Attribute(.unique) var id: UUID
+        var billingMonth: Date
+        var amount: Decimal
+        var paidAmount: Decimal
+        var dueDate: Date
+        var note: String?
+        var title: String?
+        var categoryRaw: String = BillCategory.creditCard.rawValue
+        var amountPending: Bool = false
+        var isEdited: Bool = false
+        var isSkipped: Bool = false
+        var occurrenceIndex: Int = -1
+        var scheduledDueDate: Date = Date.distantPast
+        @Attribute(.unique) var occurrenceKey: String = UUID().uuidString
+        var createdAt: Date = Date.distantPast
+        var updatedAt: Date = Date.distantPast
+        /// 银行账单上的最低还款额（用户抄录，可空）。
+        var minimumPayment: Decimal? = nil
+        /// 到期事项（无金额，如年费/年检）标记「已办」的时间。
+        var completedAt: Date? = nil
+        var plan: BillPlan?
+        var card: CreditCard?
+        @Relationship(deleteRule: .cascade, inverse: \PaymentRecord.bill)
+        var payments: [PaymentRecord] = []
+
+        init(
+            id: UUID = UUID(),
+            billingMonth: Date,
+            amount: Decimal,
+            paidAmount: Decimal = 0,
+            dueDate: Date,
+            note: String? = nil,
+            title: String? = nil,
+            category: BillCategory = .creditCard,
+            amountPending: Bool = false,
+            isEdited: Bool = false,
+            isSkipped: Bool = false,
+            occurrenceIndex: Int = -1,
+            scheduledDueDate: Date? = nil,
+            occurrenceKey: String? = nil,
+            createdAt: Date = Date(),
+            updatedAt: Date? = nil,
+            plan: BillPlan? = nil,
+            card: CreditCard?,
+            minimumPayment: Decimal? = nil,
+            completedAt: Date? = nil
+        ) {
+            self.id = id
+            self.billingMonth = billingMonth
+            self.amount = amount
+            self.paidAmount = paidAmount
+            self.dueDate = dueDate
+            self.note = note
+            self.title = title
+            categoryRaw = category.rawValue
+            self.amountPending = amountPending
+            self.isEdited = isEdited
+            self.isSkipped = isSkipped
+            self.occurrenceIndex = occurrenceIndex
+            self.scheduledDueDate = scheduledDueDate ?? dueDate
+            self.occurrenceKey = occurrenceKey ?? Self.legacyOccurrenceKey(id: id)
+            self.createdAt = createdAt
+            self.updatedAt = updatedAt ?? createdAt
+            self.plan = plan
+            self.card = card
+            self.minimumPayment = minimumPayment
+            self.completedAt = completedAt
+        }
+
+        static func legacyOccurrenceKey(id: UUID) -> String {
+            "legacy:\(id.uuidString)"
+        }
+
+        static func occurrenceKey(planID: UUID, index: Int) -> String {
+            "\(planID.uuidString):\(index)"
+        }
+    }
+
+    @Model final class PaymentRecord {
+        @Attribute(.unique) var id: UUID
+        var amount: Decimal
+        /// 旧版只存了累计已还，无法反推真实还款日；迁移记录因此为 nil。
+        var paidAt: Date?
+        var note: String?
+        var sourceRaw: String
+        /// 软撤销：保留历史，但不再计入 `Bill.paidAmount`。
+        var voidedAt: Date?
+        var createdAt: Date
+        var updatedAt: Date
+        var bill: Bill?
+
+        init(
+            id: UUID = UUID(),
+            amount: Decimal,
+            paidAt: Date?,
+            note: String? = nil,
+            source: PaymentRecordSource = .manual,
+            voidedAt: Date? = nil,
+            createdAt: Date = Date(),
+            updatedAt: Date? = nil,
+            bill: Bill?
+        ) {
+            self.id = id
+            self.amount = amount
+            self.paidAt = paidAt
+            self.note = note
+            sourceRaw = source.rawValue
+            self.voidedAt = voidedAt
+            self.createdAt = createdAt
+            self.updatedAt = updatedAt ?? createdAt
+            self.bill = bill
+        }
+    }
+}
+
+typealias CreditCard = AppSchemaV5.CreditCard
+typealias BillPlan = AppSchemaV5.BillPlan
+typealias Bill = AppSchemaV5.Bill
+typealias PaymentRecord = AppSchemaV5.PaymentRecord
 
 enum AppSchemaMigrationPlan: SchemaMigrationPlan {
     static var schemas: [any VersionedSchema.Type] {
-        [AppSchemaV1.self, AppSchemaV1_5.self, AppSchemaV2.self, AppSchemaV3.self, AppSchemaV4.self]
+        [AppSchemaV1.self, AppSchemaV1_5.self, AppSchemaV2.self, AppSchemaV3.self, AppSchemaV4.self, AppSchemaV5.self]
     }
 
     static let prepareV2OccurrenceIdentity = MigrationStage.custom(
@@ -869,8 +1108,13 @@ enum AppSchemaMigrationPlan: SchemaMigrationPlan {
         toVersion: AppSchemaV4.self
     )
 
+    static let addRepaymentRules = MigrationStage.lightweight(
+        fromVersion: AppSchemaV4.self,
+        toVersion: AppSchemaV5.self
+    )
+
     static var stages: [MigrationStage] {
-        [prepareV2OccurrenceIdentity, finalizeV2, addPaymentLedger, addOccurrenceLimit]
+        [prepareV2OccurrenceIdentity, finalizeV2, addPaymentLedger, addOccurrenceLimit, addRepaymentRules]
     }
 }
 
@@ -962,10 +1206,11 @@ extension BillPlan {
     }
 
     var reminderOffsets: [Int] {
-        reminderOffsetsRaw
+        // 去重：重复的提前天数会生成同一个通知标识，差量对账建字典时会崩溃。
+        Set(reminderOffsetsRaw
             .split(separator: ",")
             .compactMap { Int($0) }
-            .filter { (0...10).contains($0) }
+            .filter { (0...10).contains($0) })
             .sorted(by: >)
     }
 
@@ -979,12 +1224,32 @@ extension BillPlan {
         RecurrenceRule(
             startDate: startDate,
             unit: recurrenceUnit,
-            interval: max(1, recurrenceInterval)
+            interval: max(1, recurrenceInterval),
+            statementOffset: statementOffset
         )
+    }
+
+    /// 信用卡计划选了「账单日后第 N 天还款」且有账单日时才生效。
+    var statementOffset: RecurrenceRule.StatementOffset? {
+        guard recurrenceUnit == .month,
+              let days = dueDaysAfterStatement,
+              let statementDay = card?.statementDay,
+              (1...31).contains(statementDay) else { return nil }
+        return RecurrenceRule.StatementOffset(statementDay: statementDay, days: days)
     }
 }
 
 extension Bill {
+    /// 到期事项（无金额，年费/年检/证件等）。
+    var isReminderItem: Bool { category == .reminder }
+
+    /// 用户还需要处理：没跳过，且（到期事项未办 / 金额待填 / 还有欠款）。
+    var isOpen: Bool {
+        guard !isSkipped else { return false }
+        if isReminderItem { return completedAt == nil }
+        return amountPending || BillRules.remaining(amount: amount, paid: paidAmount) > 0
+    }
+
     var displayName: String {
         [title, plan?.title, card?.nickname, card?.bankName]
             .compactMap { value in
@@ -1011,7 +1276,8 @@ extension Bill {
         let month = calendar.date(
             from: calendar.dateComponents([.year, .month], from: occurrence.scheduledDate)
         ) ?? occurrence.scheduledDate
-        let pending = plan.amountMode == .perOccurrence
+        // 到期事项没有金额，不进入「待补金额」流程。
+        let pending = plan.amountMode == .perOccurrence && plan.category != .reminder
         return Bill(
             billingMonth: month,
             amount: pending ? 0 : (plan.fixedAmount ?? 0),

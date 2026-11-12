@@ -65,7 +65,7 @@ private struct WidgetView: View {
             if isLockScreen {
                 LockScreenWidgetView(family: family, date: date, snapshot: snapshot)
             } else if snapshot.bills.isEmpty {
-                EmptyWidgetView()
+                EmptyWidgetView(isStale: snapshot.isStale)
             } else if family == .systemSmall {
                 SmallWidgetView(
                     date: date,
@@ -101,29 +101,37 @@ private struct LockScreenWidgetView: View {
         let first = snapshot.bills.first
         switch family {
         case .accessoryInline:
-            if let first {
+            if snapshot.overdueCount > 0 {
+                Text("已逾期 \(snapshot.overdueCount) 笔，请尽快处理")
+                    .privacySensitive()
+            } else if let first {
                 Text("\(first.name ?? "账单") \(dueText(from: date, to: first.dueDate))到期")
                     .privacySensitive()
             } else {
-                Text("7 天内无待还账单")
+                Text(snapshot.isStale ? "请打开 App 更新账单" : "7 天内无待还账单")
             }
         case .accessoryCircular:
             ZStack {
                 AccessoryWidgetBackground()
                 VStack(spacing: 0) {
-                    Text("\(snapshot.sevenDayCount)")
+                    Text("\(snapshot.overdueCount > 0 ? snapshot.overdueCount : snapshot.sevenDayCount)")
                         .font(.title2.bold())
                         .privacySensitive()
-                    Text("待还")
+                    Text(snapshot.overdueCount > 0 ? "逾期" : "待还")
                         .font(.caption2)
                 }
             }
             .accessibilityElement(children: .combine)
-            .accessibilityLabel("未来七天待还\(snapshot.sevenDayCount)笔")
+            .accessibilityLabel(snapshot.overdueCount > 0
+                ? "已逾期\(snapshot.overdueCount)笔"
+                : "未来七天待还\(snapshot.sevenDayCount)笔")
             .widgetURL(first.map(billURL))
         default:
             VStack(alignment: .leading, spacing: 1) {
-                Label("7 天内 \(snapshot.sevenDayCount) 笔待还", systemImage: "creditcard.fill")
+                Label(snapshot.overdueCount > 0
+                      ? "已逾期 \(snapshot.overdueCount) 笔"
+                      : "7 天内 \(snapshot.sevenDayCount) 笔待还",
+                      systemImage: snapshot.overdueCount > 0 ? "exclamationmark.circle.fill" : "creditcard.fill")
                     .font(.headline)
                     .widgetAccentable()
                     .privacySensitive()
@@ -138,7 +146,7 @@ private struct LockScreenWidgetView: View {
                             .privacySensitive()
                     }
                 } else {
-                    Text("暂无待还账单")
+                    Text(snapshot.isStale ? "请打开 App 更新账单" : "暂无待还账单")
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -171,6 +179,7 @@ private struct WidgetBackground: View {
 private struct WidgetHeader: View {
     let count: Int
     let compact: Bool
+    var overdueCount = 0
 
     var body: some View {
         HStack(spacing: 8) {
@@ -185,9 +194,9 @@ private struct WidgetHeader: View {
                 VStack(alignment: .leading, spacing: 0) {
                     Text("未来 7 天")
                         .font(.caption.weight(.bold))
-                    Text("账单提醒")
-                        .font(.caption2)
-                        .foregroundStyle(.white.opacity(0.66))
+                    Text(overdueCount > 0 ? "已逾期 \(overdueCount) 笔" : "账单提醒")
+                        .font(.caption2.weight(overdueCount > 0 ? .bold : .regular))
+                        .foregroundStyle(overdueCount > 0 ? .red : .white.opacity(0.66))
                 }
             }
             Spacer(minLength: 4)
@@ -202,7 +211,9 @@ private struct WidgetHeader: View {
         }
         .foregroundStyle(.white)
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("未来七天账单提醒，共\(count)笔")
+        .accessibilityLabel(overdueCount > 0
+            ? "已逾期\(overdueCount)笔，未来七天共\(count)笔"
+            : "未来七天账单提醒，共\(count)笔")
         .privacySensitive()
     }
 }
@@ -216,7 +227,7 @@ private struct SmallWidgetView: View {
         let first = snapshot.bills[0]
         Link(destination: billURL(first)) {
             VStack(alignment: .leading, spacing: 7) {
-                WidgetHeader(count: snapshot.sevenDayCount, compact: compact)
+                WidgetHeader(count: snapshot.sevenDayCount, compact: compact, overdueCount: snapshot.overdueCount)
                 Spacer(minLength: 0)
                 Text(summaryTitle(snapshot))
                     .font(compact ? .headline : .title3.bold())
@@ -247,7 +258,7 @@ private struct MediumWidgetView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
-            WidgetHeader(count: snapshot.sevenDayCount, compact: compact)
+            WidgetHeader(count: snapshot.sevenDayCount, compact: compact, overdueCount: snapshot.overdueCount)
             ForEach(visibleBills) { bill in
                 BillRow(date: date, bill: bill)
             }
@@ -332,22 +343,24 @@ private struct Summary: View {
 }
 
 private struct EmptyWidgetView: View {
+    var isStale = false
+
     var body: some View {
         VStack(spacing: 8) {
-            Image(systemName: "checkmark.circle.fill")
+            Image(systemName: isStale ? "arrow.clockwise.circle.fill" : "checkmark.circle.fill")
                 .font(.system(size: 34, weight: .semibold))
-                .foregroundStyle(.green)
-                .shadow(color: .green.opacity(0.3), radius: 8)
-            Text("未来 7 天已清空")
+                .foregroundStyle(isStale ? .orange : .green)
+                .shadow(color: (isStale ? Color.orange : .green).opacity(0.3), radius: 8)
+            Text(isStale ? "账单可能已过期" : "未来 7 天已清空")
                 .font(.headline)
                 .foregroundStyle(.white)
-            Text("暂无待还账单")
+            Text(isStale ? "请打开 App 更新" : "暂无待还账单")
                 .font(.caption)
                 .foregroundStyle(.white.opacity(0.66))
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("未来七天没有待还账单")
+        .accessibilityLabel(isStale ? "账单数据较久未更新，请打开 App" : "未来七天没有待还账单")
     }
 }
 
@@ -359,12 +372,12 @@ private func summaryTitle(_ snapshot: WidgetDisplaySnapshot) -> String {
     if let total = snapshot.sevenDayTotal {
         return "待还 \(currency(total))"
     }
-    return "\(snapshot.sevenDayCount) 笔待处理"
+    return "\(snapshot.totalCount) 笔待处理"
 }
 
 private func summaryFooter(_ snapshot: WidgetDisplaySnapshot, shownCount: Int) -> String {
-    if snapshot.sevenDayCount > shownCount {
-        return "另有 \(snapshot.sevenDayCount - shownCount) 笔，打开 App 查看"
+    if snapshot.totalCount > shownCount {
+        return "另有 \(snapshot.totalCount - shownCount) 笔，打开 App 查看"
     }
     return snapshot.sevenDayTotal.map { "合计 \(currency($0))" } ?? "金额已按隐私设置隐藏"
 }
@@ -393,7 +406,8 @@ private func dueText(from date: Date, to dueDate: Date) -> String {
         to: calendar.startOfDay(for: dueDate)
     ).day ?? 0
     return switch days {
-    case ...0: "今天"
+    case ..<0: "逾期\(-days)天"
+    case 0: "今天"
     case 1: "明天"
     default: "\(days)天后"
     }
@@ -406,6 +420,7 @@ private func dueColor(from date: Date, to dueDate: Date) -> Color {
         from: calendar.startOfDay(for: date),
         to: calendar.startOfDay(for: dueDate)
     ).day ?? 0
+    if days < 0 { return .red }
     if days <= 1 { return .orange }
     if days <= 3 { return .yellow }
     return .cyan
@@ -414,7 +429,8 @@ private func dueColor(from date: Date, to dueDate: Date) -> Color {
 private func rowAccessibility(date: Date, bill: WidgetBillSnapshot) -> String {
     let name = bill.name ?? "账单"
     let amount = bill.amountPending ? "金额待补" : bill.remainingAmount.map(currency) ?? "金额已隐藏"
-    return "\(name)，\(dueText(from: date, to: bill.dueDate))到期，\(amount)"
+    let due = dueText(from: date, to: bill.dueDate)
+    return "\(name)，\(due.hasPrefix("逾期") ? due : due + "到期")，\(amount)"
 }
 
 private extension WidgetDisplaySnapshot {
@@ -436,6 +452,7 @@ private extension WidgetDisplaySnapshot {
             )
         ],
         sevenDayTotal: 7_780,
-        sevenDayCount: 2
+        sevenDayCount: 2,
+        totalCount: 2
     )
 }

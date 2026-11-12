@@ -9,6 +9,9 @@ struct BillHistoryView: View {
     @State private var searchText = ""
     @State private var filter: BillHistoryFilter = .all
     @State private var categoryFilter: BillHistoryCategoryFilter = .all
+    /// 给谁记：nil = 全部。
+    @State private var ownerFilter: String?
+    @Query(sort: \BillPlan.title) private var plans: [BillPlan]
     @State private var showsAddBill = false
     @State private var displayMode: BillHistoryDisplayMode = .list
     @State private var calendarMonth = Date()
@@ -24,7 +27,8 @@ struct BillHistoryView: View {
             let matchesSearch = searchText.isEmpty
                 || bill.displayName.localizedCaseInsensitiveContains(searchText)
                 || (bill.note?.localizedCaseInsensitiveContains(searchText) == true)
-            guard matchesSearch && filter.matches(bill) && categoryFilter.matches(bill) else {
+            let matchesOwner = ownerFilter == nil || bill.plan?.ownerName == ownerFilter
+            guard matchesSearch && matchesOwner && filter.matches(bill) && categoryFilter.matches(bill) else {
                 return nil
             }
             return (
@@ -33,8 +37,9 @@ struct BillHistoryView: View {
                     amount: bill.amount,
                     paid: bill.paidAmount,
                     dueDate: bill.dueDate,
-                    amountPending: bill.amountPending,
-                    skipped: bill.isSkipped,
+                    // 到期事项金额为 0：按「是否已办」排，未办的当作待处理。
+                    amountPending: bill.amountPending || (bill.isReminderItem && bill.isOpen),
+                    skipped: bill.isSkipped || (bill.isReminderItem && !bill.isOpen),
                     now: now,
                     calendar: calendar
                 )
@@ -51,6 +56,8 @@ struct BillHistoryView: View {
     }
 
     var body: some View {
+        // 每次刷新只筛选排序一次；以前列表/月历每格都重新算全部账单，数据多了会卡。
+        let visibleBills = filteredBills
         NavigationStack {
             List {
                 Section {
@@ -70,6 +77,15 @@ struct BillHistoryView: View {
                     .pickerStyle(.menu)
                     .accessibilityIdentifier("bills.categoryFilter")
 
+                    if !owners.isEmpty {
+                        Picker("给谁记", selection: $ownerFilter) {
+                            Text("所有人").tag(String?.none)
+                            ForEach(owners, id: \.self) { Text($0).tag(String?.some($0)) }
+                        }
+                        .pickerStyle(.menu)
+                        .accessibilityIdentifier("bills.ownerFilter")
+                    }
+
                     Picker("显示方式", selection: $displayMode) {
                         ForEach(BillHistoryDisplayMode.allCases) { mode in
                             Label(mode.title, systemImage: mode.symbol).tag(mode)
@@ -79,15 +95,17 @@ struct BillHistoryView: View {
                     .accessibilityIdentifier("bills.displayMode")
                 }
 
-                if filteredBills.isEmpty {
+                if visibleBills.isEmpty {
                     Section {
                         emptyState
                     }
                 } else if displayMode == .calendar {
-                    calendarSection
+                    calendarSection(visibleBills)
+                } else if displayMode == .plans {
+                    plansSection(visibleBills)
                 } else {
-                    Section("共 \(filteredBills.count) 个账期") {
-                        ForEach(filteredBills) { bill in
+                    Section("共 \(visibleBills.count) 个账期") {
+                        ForEach(visibleBills) { bill in
                             NavigationLink {
                                 BillOccurrenceDetailView(
                                     bill: bill,
@@ -109,7 +127,8 @@ struct BillHistoryView: View {
             }
             .sheet(item: $selectedDay) { selection in
                 NavigationStack {
-                    List(selection.bills) { bill in
+                    // 每次按日期现算：从这里进详情删掉账单/计划后，列表不能再引用已删除的对象。
+                    List(bills(on: selection.date)) { bill in
                         NavigationLink {
                             BillOccurrenceDetailView(
                                 bill: bill,
@@ -220,8 +239,71 @@ struct BillHistoryView: View {
         }
     }
 
-    private var calendarSection: some View {
-        Section {
+    private var owners: [String] {
+        Array(Set(plans.compactMap(\.ownerName))).sorted()
+    }
+
+    /// 按账单（计划）汇总：每个计划一行，显示下一笔要处理的账期；点进去是计划详情。
+    private func plansSection(_ visibleBills: [Bill]) -> some View {
+        let byPlan = Dictionary(grouping: visibleBills.filter { $0.plan != nil }) { $0.plan!.id }
+        let rows = plans.filter { byPlan[$0.id] != nil }
+        let looseCount = visibleBills.filter { $0.plan == nil }.count
+        return Section("共 \(rows.count) 个账单") {
+            ForEach(rows) { plan in
+                let bills = byPlan[plan.id] ?? []
+                let next = bills.filter(\.isOpen).min { $0.dueDate < $1.dueDate }
+                NavigationLink {
+                    BillPlanDetailView(plan: plan, notificationScheduler: notificationScheduler)
+                } label: {
+                    HStack(spacing: 12) {
+                        BillCategoryIcon(category: plan.category, size: 36)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(plan.title).font(.headline).lineLimit(1)
+                            Text(planSubtitle(plan, next: next))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        Spacer()
+                        Text(next.map(\.historyStatusTitle) ?? (plan.isActive ? "已结清" : "已停止"))
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(next == nil ? Color.secondary : Color.orange)
+                    }
+                }
+                .accessibilityIdentifier("bills.plan.row")
+            }
+            if looseCount > 0 {
+                Text("另有 \(looseCount) 笔单独账单，可在「全部」里查看")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func planSubtitle(_ plan: BillPlan, next: Bill?) -> String {
+        var parts: [String] = []
+        if let next {
+            parts.append("下次 " + next.dueDate.formatted(.dateTime.month().day().locale(Locale(identifier: "zh-Hans-CN"))))
+            if !next.isReminderItem, !next.amountPending {
+                parts.append(historyCurrency(BillRules.remaining(amount: next.amount, paid: next.paidAmount)))
+            }
+        }
+        if plan.category == .creditCard, let reference = plan.bankCardNumber, !reference.isEmpty {
+            parts.append("尾号 " + SensitiveReferenceFormatter.lastFourDigits(from: reference))
+        }
+        if let owner = plan.ownerName { parts.append(owner) }
+        return parts.isEmpty ? "暂无待处理" : parts.joined(separator: " · ")
+    }
+
+    private func bills(on date: Date) -> [Bill] {
+        let calendar = gridCalendar
+        return filteredBills.filter { !$0.isDeleted && calendar.isDate($0.dueDate, inSameDayAs: date) }
+    }
+
+    private func calendarSection(_ visibleBills: [Bill]) -> some View {
+        let calendar = gridCalendar
+        let billsByDay = Dictionary(grouping: visibleBills) { calendar.startOfDay(for: $0.dueDate) }
+        return Section {
             HStack {
                 Button { calendarMonth = Calendar.current.date(byAdding: .month, value: -1, to: calendarMonth) ?? calendarMonth } label: {
                     Image(systemName: "chevron.left")
@@ -240,7 +322,7 @@ struct BillHistoryView: View {
                     Text($0).font(.caption).foregroundStyle(.secondary)
                 }
                 ForEach(calendarDays, id: \.self) { date in
-                    calendarDay(date)
+                    calendarDay(date, bills: billsByDay[calendar.startOfDay(for: date)] ?? [])
                 }
             }
         } header: {
@@ -261,24 +343,41 @@ struct BillHistoryView: View {
         }
     }
 
-    private func calendarDay(_ date: Date) -> some View {
+    private func calendarDay(_ date: Date, bills: [Bill]) -> some View {
         let calendar = gridCalendar
-        let bills = filteredBills.filter { calendar.isDate($0.dueDate, inSameDayAs: date) }
+        let isToday = calendar.isDateInToday(date)
+        let dotColor = calendarDotColor(bills, on: date)
         return Button {
-            selectedDay = SelectedCalendarDay(date: date, bills: bills)
+            selectedDay = SelectedCalendarDay(date: date)
         } label: {
             VStack(spacing: 2) {
                 Text("\(calendar.component(.day, from: date))")
-                    .font(.subheadline.weight(bills.isEmpty ? .regular : .bold))
-                Circle().fill(bills.isEmpty ? .clear : .blue).frame(width: 5, height: 5)
+                    .font(.subheadline.weight(bills.isEmpty && !isToday ? .regular : .bold))
+                Circle().fill(dotColor).frame(width: 5, height: 5)
             }
             .frame(maxWidth: .infinity, minHeight: 34)
-            .background(bills.isEmpty ? Color.clear : Color.blue.opacity(0.12), in: RoundedRectangle(cornerRadius: 7))
+            .background(bills.isEmpty ? Color.clear : dotColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 7))
+            .overlay {
+                if isToday {
+                    RoundedRectangle(cornerRadius: 7).stroke(Color.accentColor, lineWidth: 1.5)
+                }
+            }
         }
         .buttonStyle(.plain)
         .disabled(bills.isEmpty)
         .accessibilityLabel("\(date.formatted(.dateTime.month().day()))，\(bills.isEmpty ? "无账单" : "\(bills.count) 笔账单")")
         .accessibilityIdentifier(bills.isEmpty ? "bills.calendar.emptyDay" : "bills.calendar.day")
+    }
+
+    /// 有未还且已过期的账期 → 红；全部已还/跳过 → 灰；其余 → 蓝。
+    private func calendarDotColor(_ bills: [Bill], on date: Date) -> Color {
+        guard !bills.isEmpty else { return .clear }
+        let open = bills.filter {
+            $0.isOpen
+        }
+        if open.isEmpty { return .gray }
+        if Calendar.current.startOfDay(for: date) < Calendar.current.startOfDay(for: Date()) { return .red }
+        return .blue
     }
 
     private var gridCalendar: Calendar {
@@ -290,15 +389,26 @@ struct BillHistoryView: View {
 
 private struct SelectedCalendarDay: Identifiable {
     let date: Date
-    let bills: [Bill]
     var id: Date { date }
 }
 
 private enum BillHistoryDisplayMode: String, CaseIterable, Identifiable {
-    case list, calendar
+    case list, plans, calendar
     var id: Self { self }
-    var title: String { self == .list ? "列表" : "月历" }
-    var symbol: String { self == .list ? "list.bullet" : "calendar" }
+    var title: String {
+        switch self {
+        case .list: "全部"
+        case .plans: "按账单"
+        case .calendar: "月历"
+        }
+    }
+    var symbol: String {
+        switch self {
+        case .list: "list.bullet"
+        case .plans: "rectangle.stack"
+        case .calendar: "calendar"
+        }
+    }
 }
 
 private enum BillHistoryFilter: String, CaseIterable, Identifiable {
@@ -317,22 +427,22 @@ private enum BillHistoryFilter: String, CaseIterable, Identifiable {
     }
 
     func matches(_ bill: Bill) -> Bool {
-        let remaining = BillRules.remaining(amount: bill.amount, paid: bill.paidAmount)
-        let overdue = !bill.amountPending
+        // 到期事项没有金额：未办算待处理，已办算完成（用 isOpen 统一判断）。
+        let overdue = bill.isOpen && (!bill.amountPending || bill.isReminderItem)
             && Calendar.current.startOfDay(for: bill.dueDate) < Calendar.current.startOfDay(for: Date())
-            && remaining > 0
         return switch self {
         case .all: true
-        case .unpaid: !bill.isSkipped && (bill.amountPending || remaining > 0)
-        case .overdue: !bill.isSkipped && overdue
-        case .paid: !bill.isSkipped && !bill.amountPending && remaining == 0
+        case .unpaid: bill.isOpen
+        case .overdue: overdue
+        case .paid: !bill.isSkipped && !bill.isOpen
         case .skipped: bill.isSkipped
         }
     }
 }
 
 private enum BillHistoryCategoryFilter: String, CaseIterable, Identifiable {
-    case all, creditCard, phone, broadband, rent, property, insurance, mortgage, carLoan, custom
+    case all, creditCard, phone, broadband, rent, property, insurance, mortgage, carLoan
+    case utilities, buyNowPayLater, socialInsurance, tuition, reminder, custom
 
     var id: Self { self }
 
@@ -357,21 +467,36 @@ private struct BillHistoryRow: View {
             BillCategoryIcon(category: bill.category, size: 36)
             VStack(alignment: .leading, spacing: 4) {
                 Text(bill.displayName).font(.headline)
-                Text(bill.dueDate.formatted(.dateTime.year().month().day().locale(Locale(identifier: "zh-Hans-CN"))))
+                Text(subtitle)
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
             Spacer()
             VStack(alignment: .trailing, spacing: 4) {
-                Text(bill.amountPending ? "待补金额" : historyCurrency(bill.amount))
-                    .font(.subheadline.weight(.semibold))
+                if !bill.isReminderItem {
+                    Text(bill.amountPending ? "--" : historyCurrency(bill.amount))
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
+                }
                 Text(bill.historyStatusTitle)
                     .font(.caption.weight(.medium))
                     .foregroundStyle(bill.historyStatusColor)
             }
         }
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(bill.displayName)，\(bill.amountPending ? "待补金额" : "本期金额 \(historySpokenCurrency(bill.amount))")，\(bill.historyStatusTitle)，到期日 \(bill.dueDate.formatted(date: .numeric, time: .omitted))")
+        .accessibilityLabel("\(bill.displayName)，\(bill.isReminderItem ? "到期事项" : bill.amountPending ? "金额待填" : "本期金额 \(historySpokenCurrency(bill.amount))")，\(bill.historyStatusTitle)，到期日 \(bill.dueDate.formatted(date: .numeric, time: .omitted))")
+    }
+
+    /// 同名账单靠「几月账单 · 尾号 · 给谁记」区分。
+    private var subtitle: String {
+        var parts = [bill.dueDate.formatted(.dateTime.year().month().day().locale(Locale(identifier: "zh-Hans-CN")))]
+        if bill.category == .creditCard, let reference = bill.plan?.bankCardNumber, !reference.isEmpty {
+            parts.append("尾号 " + SensitiveReferenceFormatter.lastFourDigits(from: reference))
+        }
+        if let owner = bill.plan?.ownerName { parts.append(owner) }
+        return parts.joined(separator: " · ")
     }
 }
 
@@ -390,6 +515,9 @@ struct BillOccurrenceDetailView: View {
     @State private var voidPayment: PaymentRecord?
     @State private var message: String?
     @State private var isUpdating = false
+    @State private var toast: UndoToastItem?
+    @State private var showsQuickPayAmount = false
+    @Environment(\.requestReview) private var requestReview
 
     init(bill: Bill, notificationScheduler: NotificationScheduler) {
         self.bill = bill
@@ -424,16 +552,103 @@ struct BillOccurrenceDetailView: View {
         }
     }
 
+    private var quickActions: BillQuickActions {
+        BillQuickActions(modelContext: modelContext, notificationScheduler: notificationScheduler)
+    }
+
+    /// 宽限期内：已过还款日但还没过银行给的容时天数。
+    private var graceUntil: Date? {
+        guard let days = bill.plan?.graceDays, days > 0, !bill.amountPending, remaining > 0 else { return nil }
+        let calendar = Calendar.current
+        guard let end = calendar.date(byAdding: .day, value: days, to: calendar.startOfDay(for: bill.dueDate)),
+              calendar.startOfDay(for: Date()) > calendar.startOfDay(for: bill.dueDate),
+              calendar.startOfDay(for: Date()) <= end else { return nil }
+        return end
+    }
+
+    @ViewBuilder
+    private var primaryActionSection: some View {
+        if !bill.isSkipped && bill.isOpen {
+            Section {
+                Button {
+                    if bill.isReminderItem {
+                        run { try await quickActions.markDone(bill) }
+                    } else if bill.amountPending {
+                        showsQuickPayAmount = true
+                    } else {
+                        run { try await quickActions.markFullyPaid(bill) }
+                    }
+                } label: {
+                    Text(bill.isReminderItem ? "已办"
+                         : bill.amountPending ? "我已还款" : "我已还清 \(historyCurrency(remaining))")
+                        .font(.headline)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(isUpdating)
+                .listRowBackground(Color.clear)
+                .listRowInsets(EdgeInsets())
+                .accessibilityIdentifier("bill.occurrence.quickPay")
+            }
+        } else if bill.isReminderItem, let completedAt = bill.completedAt {
+            Section {
+                Button("撤销「已办」") {
+                    run { try await quickActions.undo(.completion(billID: bill.id, at: completedAt.timeIntervalSince1970)) }
+                }
+                    .accessibilityIdentifier("bill.occurrence.undoDone")
+            }
+        }
+    }
+
+    private func run(_ operation: @escaping () async throws -> BillQuickActions.Outcome) {
+        guard !isUpdating else { return }
+        isUpdating = true
+        Task {
+            defer { isUpdating = false }
+            do {
+                let outcome = try await operation()
+                Haptics.success()
+                toast = UndoToastItem(message: outcome.message, undo: outcome.undo)
+                if outcome.undo != nil, !bill.isReminderItem, RatingPromptPolicy.recordFullyPaid() {
+                    requestReview()
+                }
+            } catch {
+                Haptics.failure()
+                message = (error as? LocalizedError)?.errorDescription ?? "操作失败，请稍后重试。"
+            }
+        }
+    }
+
     private var occurrenceContent: some View {
         List {
+            primaryActionSection
             Section {
                 LabeledContent("状态", value: bill.historyStatusTitle)
-                LabeledContent("本期金额", value: bill.amountPending ? "待补充" : historyCurrency(bill.amount))
-                LabeledContent("已还", value: historyCurrency(bill.paidAmount))
-                LabeledContent("待还", value: bill.amountPending ? "--" : historyCurrency(remaining))
+                if let graceUntil {
+                    LabeledContent("宽限期至", value: graceUntil.formatted(.dateTime.month().day().locale(Locale(identifier: "zh-Hans-CN"))))
+                        .foregroundStyle(.orange)
+                        .accessibilityIdentifier("bill.occurrence.grace")
+                }
+                if !bill.isReminderItem {
+                    LabeledContent("本期金额", value: bill.amountPending ? "金额待填" : historyCurrency(bill.amount))
+                    if let minimum = bill.minimumPayment {
+                        LabeledContent("最低还款", value: historyCurrency(minimum))
+                            .accessibilityIdentifier("bill.occurrence.minimum")
+                    }
+                    LabeledContent("已还", value: historyCurrency(bill.paidAmount))
+                    LabeledContent("待还", value: bill.amountPending ? "--" : historyCurrency(remaining))
+                }
                 LabeledContent("到期日", value: bill.dueDate.formatted(.dateTime.year().month().day().locale(Locale(identifier: "zh-Hans-CN"))))
+                if let owner = bill.plan?.ownerName {
+                    LabeledContent("给谁记", value: owner)
+                }
             } header: {
                 Text("本期概览")
+            } footer: {
+                if let minimum = bill.minimumPayment, bill.paidAmount >= minimum, remaining > 0 {
+                    Text("已还够最低还款，未还部分可能按银行规则计息。")
+                }
             }
 
             Section("本期操作") {
@@ -458,7 +673,7 @@ struct BillOccurrenceDetailView: View {
                         Button {
                             showsRepayment = true
                         } label: {
-                            Label("记录还款", systemImage: "yensign.circle")
+                            Label("记一笔部分还款", systemImage: "yensign.circle")
                         }
                         .accessibilityIdentifier("bill.occurrence.repay")
                     }
@@ -531,6 +746,15 @@ struct BillOccurrenceDetailView: View {
             NavigationStack {
                 RepaymentSheet(bill: bill, notificationScheduler: notificationScheduler)
             }
+        }
+        .sheet(isPresented: $showsQuickPayAmount) {
+            QuickPayAmountSheet(billName: bill.displayName) { amount in
+                showsQuickPayAmount = false
+                run { try await quickActions.fillAmountAndMarkPaid(bill, amount: amount) }
+            }
+        }
+        .undoToast($toast) { token in
+            run { try await quickActions.undo(token) }
         }
         .sheet(isPresented: $showsEditBill) {
             BillAmountEditSheet(bill: bill, notificationScheduler: notificationScheduler)
@@ -743,9 +967,13 @@ private struct PaymentRecordEditSheet: View {
     }
 }
 
-private extension Bill {
+extension Bill {
     var historyStatusTitle: String {
         if isSkipped { return "已跳过" }
+        if isReminderItem {
+            if completedAt != nil { return "已办" }
+            return Calendar.current.startOfDay(for: dueDate) < Calendar.current.startOfDay(for: Date()) ? "已过期" : "待办"
+        }
         return switch BillRules.status(
             amount: amount,
             paid: paidAmount,
@@ -754,7 +982,7 @@ private extension Bill {
             calendar: .current,
             amountPending: amountPending
         ) {
-        case .pendingAmount: "待补金额"
+        case .pendingAmount: "金额待填"
         case .unpaid: "待还"
         case .partial: "部分已还"
         case .paid: "已还清"
@@ -790,4 +1018,50 @@ private func historyCurrency(_ amount: Decimal) -> String {
 
 private func historySpokenCurrency(_ amount: Decimal) -> String {
     "人民币 \(amount.formatted(.number.precision(.fractionLength(0...BillInputRules.displayFractionDigits(for: amount))))) 元"
+}
+
+/// 金额还没填时一步记「已还」：只问一句这期还了多少，同时写入本期金额和一笔全额还款。
+struct QuickPayAmountSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let billName: String
+    let onSave: (Decimal) -> Void
+    @State private var amountText = ""
+    @State private var errorMessage: String?
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("这期还了多少？", text: $amountText)
+                        .keyboardType(.decimalPad)
+                        .focused($focused)
+                        .accessibilityIdentifier("quickPay.amount")
+                } header: {
+                    Text(billName)
+                } footer: {
+                    Text(errorMessage ?? "会同时记下本期金额和一笔全额还款，之后可以撤销。")
+                        .foregroundStyle(errorMessage == nil ? Color.secondary : Color.red)
+                }
+            }
+            .navigationTitle("我已还款")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存") {
+                        guard let amount = BillInputRules.decimal(from: amountText), amount > 0,
+                              BillInputRules.isAllowedNewAmount(amount) else {
+                            errorMessage = "请输入大于 0 的金额，最多保留两位小数"
+                            return
+                        }
+                        onSave(amount)
+                    }
+                    .accessibilityIdentifier("quickPay.save")
+                }
+            }
+        }
+        .onAppear { focused = true }
+        .presentationDetents([.medium])
+    }
 }

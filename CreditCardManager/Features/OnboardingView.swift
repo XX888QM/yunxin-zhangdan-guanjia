@@ -6,6 +6,7 @@ struct OnboardingView: View {
     let requestsSystemPermission: Bool
 
     @State private var isStarting = false
+    @State private var showsQuickCard = false
 
     var body: some View {
         VStack(spacing: 24) {
@@ -43,6 +44,10 @@ struct OnboardingView: View {
             .disabled(isStarting)
             .accessibilityIdentifier("onboarding.start")
 
+            Button("先加一张最常还的信用卡") { showsQuickCard = true }
+                .disabled(isStarting)
+                .accessibilityIdentifier("onboarding.quickCard")
+
             Text("如需应用锁，可随时在「我的」中开启系统设备身份验证（Face ID、Touch ID 或设备密码）。")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
@@ -51,6 +56,15 @@ struct OnboardingView: View {
             Spacer()
         }
         .padding(32)
+        .sheet(isPresented: $showsQuickCard) {
+            OnboardingQuickCardSheet(
+                notificationScheduler: notificationScheduler,
+                requestsSystemPermission: requestsSystemPermission
+            ) {
+                showsQuickCard = false
+                session.completeOnboarding()
+            }
+        }
     }
 
     private func start() {

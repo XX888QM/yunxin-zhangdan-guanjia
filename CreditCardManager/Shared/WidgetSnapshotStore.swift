@@ -15,8 +15,13 @@ struct WidgetBillSnapshot: Codable, Equatable, Identifiable {
 struct WidgetSnapshot: Codable, Equatable {
     let bills: [WidgetBillSnapshot]
     let showsAmounts: Bool
+    /// App 写入快照的时间；旧快照没有该字段。超过 `staleDays` 天未更新时小组件提示打开 App。
+    var generatedAt: Date? = nil
+    /// 生成快照时超出 16 笔上限、未写入的逾期账单数，展示时补进笔数。
+    var omittedOverdueCount: Int? = nil
 
     static let empty = WidgetSnapshot(bills: [], showsAmounts: false)
+    static let staleDays = 3
 
     func display(
         at date: Date,
@@ -26,17 +31,30 @@ struct WidgetSnapshot: Codable, Equatable {
         guard let deadline = calendar.date(byAdding: .day, value: 7, to: today) else {
             return .empty
         }
+        // 逾期账单不能从小组件上消失，否则用户会以为已经没有要还的。
+        let overdue = bills.filter { calendar.startOfDay(for: $0.dueDate) < today }
         let visible = bills.filter {
             let due = calendar.startOfDay(for: $0.dueDate)
             return due >= today && due <= deadline
         }
-        let total = visible.reduce(Decimal.zero) {
+        // 合计包含逾期：只有逾期时不能显示「待还 ¥0」。
+        let counted = overdue + visible
+        let total = counted.reduce(Decimal.zero) {
             $0 + ($1.remainingAmount ?? 0)
         }
+        // 与 App 一致：没填金额的账单算「待补金额」，不算逾期。
+        let overdueCount = overdue.filter { !$0.amountPending }.count + (omittedOverdueCount ?? 0)
+        let isStale = generatedAt.map {
+            (calendar.dateComponents([.day], from: calendar.startOfDay(for: $0), to: today).day ?? 0)
+                >= Self.staleDays
+        } ?? false
         return WidgetDisplaySnapshot(
-            bills: Array(visible.prefix(3)),
-            sevenDayTotal: showsAmounts && !visible.contains(where: \.amountPending) ? total : nil,
-            sevenDayCount: visible.count
+            bills: Array(counted.prefix(3)),
+            sevenDayTotal: showsAmounts && !counted.contains(where: \.amountPending) ? total : nil,
+            sevenDayCount: visible.count,
+            overdueCount: overdueCount,
+            isStale: isStale,
+            totalCount: counted.count + (omittedOverdueCount ?? 0)
         )
     }
 }
@@ -45,6 +63,12 @@ struct WidgetDisplaySnapshot: Equatable {
     let bills: [WidgetBillSnapshot]
     let sevenDayTotal: Decimal?
     let sevenDayCount: Int
+    var overdueCount: Int = 0
+    var isStale: Bool = false
+    /// 逾期 + 未来 7 天的总笔数。
+    var totalCount: Int = 0
+
+    var isEmpty: Bool { bills.isEmpty && overdueCount == 0 }
 
     static let empty = WidgetDisplaySnapshot(bills: [], sevenDayTotal: nil, sevenDayCount: 0)
 }
@@ -77,11 +101,19 @@ enum WidgetSnapshotStore {
     ) -> WidgetSnapshot {
         let today = calendar.startOfDay(for: now)
         let candidateDeadline = calendar.date(byAdding: .day, value: 35, to: today) ?? .distantFuture
-        let visible = bills.filter {
+        let open = bills.filter {
+            $0.isOpen
+        }
+        // 逾期账单（最多 16 笔，最近逾期的优先）+ 未来 35 天候选（最多 32 笔）。
+        let allOverdue = open.filter { calendar.startOfDay(for: $0.dueDate) < today }
+        let overdue = allOverdue.sorted { $0.dueDate > $1.dueDate }.prefix(16).reversed()
+        let omittedOverdue = allOverdue.filter { !$0.amountPending }.count
+            - overdue.filter { !$0.amountPending }.count
+        let upcoming = open.filter {
             let due = calendar.startOfDay(for: $0.dueDate)
-            return !$0.isSkipped && ($0.amountPending || BillRules.remaining(amount: $0.amount, paid: $0.paidAmount) > 0)
-                && due >= today && due <= candidateDeadline
+            return due >= today && due <= candidateDeadline
         }.sorted { $0.dueDate < $1.dueDate }.prefix(32)
+        let visible = Array(overdue) + Array(upcoming)
 
         let amountVisible = preferences.privacyMode == .full
         let nameVisible = preferences.privacyMode != .hideNameAndAmount
@@ -97,7 +129,9 @@ enum WidgetSnapshotStore {
         }
         return WidgetSnapshot(
             bills: Array(candidates),
-            showsAmounts: amountVisible
+            showsAmounts: amountVisible,
+            generatedAt: now,
+            omittedOverdueCount: omittedOverdue
         )
     }
 

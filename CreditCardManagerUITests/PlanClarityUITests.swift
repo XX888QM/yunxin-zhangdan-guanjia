@@ -26,8 +26,8 @@ final class PlanClarityUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["共 13 个账期"].waitForExistence(timeout: 5),
                       "应提前生成当前期和 12 个未来账期")
         XCTAssertTrue(rows.firstMatch.label.contains("3,000"), "当前首期应排在未来待补账期前")
-        XCTAssertFalse(rows.firstMatch.label.contains("待补金额"), "列表首项不能是未来待补账期")
-        XCTAssertTrue(rows.element(boundBy: 1).label.contains("待补金额"), "当前期后应紧接最近未来账期")
+        XCTAssertFalse(rows.firstMatch.label.contains("金额待填"), "列表首项不能是未来待补账期")
+        XCTAssertTrue(rows.element(boundBy: 1).label.contains("金额待填"), "当前期后应紧接最近未来账期")
         assertFuturePendingAndInitialAmountAreReachable(in: app)
         capture("credit-card-independent-periods", in: app)
     }
@@ -263,7 +263,7 @@ final class PlanClarityUITests: XCTestCase {
         for _ in 0..<8 {
             for row in rows.allElementsBoundByIndex {
                 let label = row.label
-                sawPendingFuture = sawPendingFuture || label.contains("待补金额")
+                sawPendingFuture = sawPendingFuture || label.contains("金额待填")
                 sawInitialAmount = sawInitialAmount || label.contains("3,000")
             }
             if sawPendingFuture && sawInitialAmount { break }

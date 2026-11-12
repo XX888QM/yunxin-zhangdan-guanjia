@@ -188,8 +188,30 @@ final class WidgetSnapshotStoreTests: XCTestCase {
             ["今天", "第七天"]
         )
         let nextDay = archive.display(at: date(21), calendar: calendar)
-        XCTAssertEqual(nextDay.bills.map(\.name), ["第七天", "明天进入范围"])
-        XCTAssertEqual(nextDay.sevenDayTotal, 50)
+        // 昨天到期、App 没打开过的账单按逾期排在最前，不能从小组件上消失。
+        XCTAssertEqual(nextDay.bills.map(\.name), ["今天", "第七天", "明天进入范围"])
+        XCTAssertEqual(nextDay.overdueCount, 1)
+        XCTAssertEqual(nextDay.sevenDayCount, 2)
+        XCTAssertEqual(nextDay.sevenDayTotal, 60, "合计含逾期的 10")
+        XCTAssertEqual(nextDay.totalCount, 3)
+        XCTAssertFalse(nextDay.isStale)
+        XCTAssertTrue(archive.display(at: date(23), calendar: calendar).isStale, "3 天没打开 App 提示更新")
+    }
+
+    @MainActor
+    func testSnapshotKeepsOverdueBillsSoWidgetIsNotFalselyEmpty() {
+        let archive = WidgetSnapshotStore.makeSnapshot(
+            bills: [bill("上周逾期", due: date(13), amount: 10), bill("已还", due: date(14), amount: 5, paid: 5)],
+            preferences: .init(overdueFrequency: .dailyOnce, privacyMode: .full),
+            now: date(20),
+            calendar: calendar
+        )
+        let display = archive.display(at: date(20), calendar: calendar)
+        XCTAssertEqual(display.overdueCount, 1)
+        XCTAssertEqual(display.bills.map(\.name), ["上周逾期"])
+        XCTAssertFalse(display.isEmpty)
+        XCTAssertEqual(display.sevenDayTotal, 10, "只有逾期时合计不能是 0")
+        XCTAssertEqual(display.totalCount, 1)
     }
 
     private func bill(_ title: String, due: Date, amount: Decimal, paid: Decimal = 0, pending: Bool = false) -> Bill {

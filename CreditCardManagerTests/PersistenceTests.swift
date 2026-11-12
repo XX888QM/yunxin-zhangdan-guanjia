@@ -363,7 +363,7 @@ final class PersistenceTests: XCTestCase {
 
         do {
             let container = try ModelContainer(
-            for: Schema(versionedSchema: AppSchemaV4.self),
+            for: Schema(versionedSchema: AppSchemaV5.self),
                 configurations: [ModelConfiguration(url: storeURL)]
             )
             let context = container.mainContext
@@ -385,7 +385,7 @@ final class PersistenceTests: XCTestCase {
         }
 
         let container = try ModelContainer(
-            for: Schema(versionedSchema: AppSchemaV4.self),
+            for: Schema(versionedSchema: AppSchemaV5.self),
             configurations: [ModelConfiguration(url: storeURL)]
         )
         let context = container.mainContext
@@ -430,7 +430,7 @@ final class PersistenceTests: XCTestCase {
         // 回滚后的内存对象也必须干净，后续正常保存不能把失败编辑写回磁盘。
         try context.save()
         let reopened = try ModelContainer(
-            for: Schema(versionedSchema: AppSchemaV4.self),
+            for: Schema(versionedSchema: AppSchemaV5.self),
             configurations: [ModelConfiguration(url: storeURL)]
         )
         let rc = reopened.mainContext
@@ -505,7 +505,7 @@ final class PersistenceTests: XCTestCase {
         )
 
         let container = try ModelContainer(
-            for: Schema(versionedSchema: AppSchemaV4.self),
+            for: Schema(versionedSchema: AppSchemaV5.self),
             configurations: [ModelConfiguration(url: storeURL)]
         )
         let context = container.mainContext
@@ -536,7 +536,7 @@ final class PersistenceTests: XCTestCase {
         XCTAssertEqual(Set(afterReconcile.map(\.occurrenceKey)).count, afterReconcile.count, "occurrenceKey 全局唯一")
 
         let reopened = try ModelContainer(
-                for: Schema(versionedSchema: AppSchemaV4.self),
+                for: Schema(versionedSchema: AppSchemaV5.self),
             configurations: [ModelConfiguration(url: storeURL)]
         )
         let reopenedBills = try reopened.mainContext.fetch(FetchDescriptor<Bill>())
