@@ -1250,6 +1250,13 @@ extension Bill {
         return amountPending || BillRules.remaining(amount: amount, paid: paidAmount) > 0
     }
 
+    /// 「已逾期」统一口径（首页状态卡、本月明细、账单页筛选共用；小组件快照同口径）：
+    /// 未结清、应还日早于今天、金额已填。金额待填的算「待补金额」，不算逾期；到期事项未办算逾期。
+    func isOverdue(now: Date = Date(), calendar: Calendar = .current) -> Bool {
+        isOpen && (isReminderItem || !amountPending)
+            && calendar.startOfDay(for: dueDate) < calendar.startOfDay(for: now)
+    }
+
     var displayName: String {
         [title, plan?.title, card?.nickname, card?.bankName]
             .compactMap { value in

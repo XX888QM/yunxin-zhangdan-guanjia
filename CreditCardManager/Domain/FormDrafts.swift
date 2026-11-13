@@ -51,6 +51,14 @@ enum BillInputRules {
 /// 计划总期数（分期/贷款）。空 = 不限期；仅对重复计划有效。
 enum PlanOccurrenceLimit {
     static let allowedRange = 1...600
+
+    /// 表单显示的期数不含从未生成的跳过期（`offset`）：先校验显示值，再加偏移，存储值仍须在 `allowedRange` 内。
+    /// 不合法返回 nil；此时显示值可填的上限为 `allowedRange.upperBound - offset`。
+    static func storedLimit(shown: Int, offset: Int) -> Int? {
+        // 先比上限再相加：超长输入直接相加会整数溢出。
+        guard shown >= allowedRange.lowerBound, offset >= 0, shown <= allowedRange.upperBound - offset else { return nil }
+        return shown + offset
+    }
 }
 
 /// 1.0.11 还款规则字段的取值边界（表单与备份共用）。

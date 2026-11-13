@@ -20,7 +20,7 @@ final class PendingAmountFillTests: XCTestCase {
             _ = container
             XCTAssertNil(
                 PendingAmountFillSheet.sameAsLastAmount(for: bills[1]),
-                "\(category) 每期金额不一样，不能给「和上期一样」"
+                "\(category) 每期金额不一样，不能给「同上期」"
             )
         }
         for category in PendingAmountFillSheet.sameAsLastCategories {

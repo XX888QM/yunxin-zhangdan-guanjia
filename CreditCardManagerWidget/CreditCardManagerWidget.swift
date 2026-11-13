@@ -485,11 +485,6 @@ private func rowAccessibility(date: Date, bill: WidgetBillSnapshot) -> String {
 }
 
 private extension WidgetDisplaySnapshot {
-    /// 只剩到期事项（金额已知为 0）：圆形组件写「待办」而不是「待还」。金额被隐私隐藏时分不出，仍写「待还」。
-    var hasOnlyReminderItems: Bool {
-        !bills.isEmpty && bills.allSatisfy { !$0.amountPending && $0.remainingAmount == 0 }
-    }
-
     static let preview = WidgetDisplaySnapshot(
         bills: [
             WidgetBillSnapshot(

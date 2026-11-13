@@ -214,6 +214,22 @@ final class WidgetSnapshotStoreTests: XCTestCase {
         XCTAssertEqual(display.totalCount, 1)
     }
 
+    func testReminderOnlyLabelConsidersAllCountedBillsNotJustFirstThree() {
+        func item(_ day: Int, _ remaining: Decimal) -> WidgetBillSnapshot {
+            WidgetBillSnapshot(id: UUID(), name: nil, dueDate: date(day), remainingAmount: remaining, amountPending: false)
+        }
+        let reminders = [item(21, 0), item(22, 0), item(23, 0)]
+        let mixed = WidgetSnapshot(bills: reminders + [item(24, 3_000)], showsAmounts: true)
+            .display(at: date(20), calendar: calendar)
+        XCTAssertEqual(mixed.bills.count, 3)
+        XCTAssertEqual(mixed.totalCount, 4)
+        XCTAssertFalse(mixed.hasOnlyReminderItems, "第 4 笔还要还钱，不能显示「待办」")
+
+        let onlyReminders = WidgetSnapshot(bills: reminders, showsAmounts: true)
+            .display(at: date(20), calendar: calendar)
+        XCTAssertTrue(onlyReminders.hasOnlyReminderItems)
+    }
+
     private func bill(_ title: String, due: Date, amount: Decimal, paid: Decimal = 0, pending: Bool = false) -> Bill {
         Bill(billingMonth: due, amount: amount, paidAmount: paid, dueDate: due, title: title, amountPending: pending, card: nil)
     }

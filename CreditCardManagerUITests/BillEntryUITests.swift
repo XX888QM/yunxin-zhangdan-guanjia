@@ -257,7 +257,7 @@ final class BillEntryUITests: XCTestCase {
         return app
     }
 
-    /// 「筛选」菜单里每项是一个子菜单（状态 / 分类 / 帮谁记）。
+    /// 「筛选」菜单里每项是一个子菜单（状态 / 分类）。
     @MainActor
     private func chooseFilter(_ group: String, option: String, in app: XCUIApplication) {
         app.buttons["bills.filterMenu"].tap()

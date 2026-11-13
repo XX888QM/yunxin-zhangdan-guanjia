@@ -17,12 +17,12 @@ struct PendingAmountFillSheet: View {
     @State private var minimumText = ""
     @State private var errorMessage: String?
     @State private var isSaving = false
-    /// 金额已经存进去了（弹层因提示没关）：不能再点「已经还了」，那条路径要求金额还没填，必然失败。
+    /// 金额已经存进去了（弹层因提示没关）：不能再点「保存并记为已还清」，那条路径要求金额还没填，必然失败。
     @State private var amountSaved = false
     @FocusState private var amountFocused: Bool
 
-    /// 每期金额基本不变的分类才给「和上期一样」。信用卡、先享后付每期差得多，
-    /// 顺手点了再点「已经还了」会按错金额记成还清，这期提醒也停了。
+    /// 每期金额基本不变的分类才给「同上期」。信用卡、先享后付每期差得多，
+    /// 顺手点了再点「保存并记为已还清」会按错金额记成还清，这期提醒也停了。
     static let sameAsLastCategories: Set<BillCategory> = [.phone, .broadband, .utilities, .rent, .property]
 
     /// 同一计划里序号更小、金额已填且大于 0 的最近一期金额；没有就不显示按钮。

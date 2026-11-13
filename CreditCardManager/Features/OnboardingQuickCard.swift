@@ -17,8 +17,20 @@ struct OnboardingQuickCardSheet: View {
     @State private var statementDay = 0
     @State private var errorMessage: String?
     @State private var isSaving = false
-    /// 保存成功后的完成页内容：第一次提醒的说法；通知没开时为 nil，改说不会提醒。
-    @State private var saved: (reminderText: String?, notificationsOff: Bool)?
+    /// 保存成功后的完成页内容：提醒结果和第一次提醒的说法（只有 `.scheduled` 才有）。
+    @State private var saved: (outcome: ReminderOutcome, reminderText: String?)?
+
+    enum ReminderOutcome: Equatable {
+        case notificationsOff
+        case failed
+        case scheduled
+    }
+
+    /// 完成页只在提醒真的排上时写「首次提醒」；通知没开或已授权但对账失败都要如实说明。
+    static func reminderOutcome(_ report: NotificationReconcileReport, isAuthorized: Bool) -> ReminderOutcome {
+        if report.failedOnlyForAuthorization || !isAuthorized { return .notificationsOff }
+        return report.isSuccessful ? .scheduled : .failed
+    }
     @FocusState private var isTyping: Bool
 
     var body: some View {
@@ -28,7 +40,7 @@ struct OnboardingQuickCardSheet: View {
                     Section {
                         Label("已添加 \(cardTitle)", systemImage: "checkmark.circle.fill")
                             .foregroundStyle(AppStatusColor.paid)
-                        if saved.notificationsOff {
+                        if saved.outcome == .notificationsOff {
                             // 点了「不允许」：一条都不会发，不能再写「第一次提醒」。
                             Text("通知未开启，到期时无法提醒；可在「我的」→「通知」打开")
                                 .foregroundStyle(AppStatusColor.overdue)
@@ -38,6 +50,11 @@ struct OnboardingQuickCardSheet: View {
                                 openURL(url)
                             }
                             .accessibilityIdentifier("onboarding.quick.openSystemSettings")
+                        } else if saved.outcome == .failed {
+                            // 已授权但对账失败：系统里没有待发提醒，不能再写「首次提醒」。
+                            Text("提醒未能安排，请稍后在「我的」→「通知」中点「重新安排提醒」。")
+                                .foregroundStyle(AppStatusColor.overdue)
+                                .accessibilityIdentifier("onboarding.quick.reminderFailed")
                         } else {
                             if let reminderText = saved.reminderText {
                                 Text(reminderText)
@@ -105,7 +122,8 @@ struct OnboardingQuickCardSheet: View {
                 if !isTyping { bottomBar }
             }
         }
-        .interactiveDismissDisabled(isSaving)
+        // 加完卡后只能点「进入首页」完成引导；下滑关掉会回到引导页，再点加卡就会重复建一张。
+        .interactiveDismissDisabled(isSaving || saved != nil)
     }
 
     private var bottomBar: some View {
@@ -190,14 +208,15 @@ struct OnboardingQuickCardSheet: View {
             }
             let report = await NotificationCoordinator(modelContext: modelContext, scheduler: notificationScheduler).reconcile()
             let isAuthorized = await notificationScheduler.authorizationStatus().isAuthorized
-            if report.failedOnlyForAuthorization || !isAuthorized {
-                saved = (nil, true)
+            let outcome = Self.reminderOutcome(report, isAuthorized: isAuthorized)
+            guard outcome == .scheduled else {
+                saved = (outcome, nil)
                 return
             }
             let reminderText = notificationScheduler.firstReminderDate(for: plan).map { first in
                 NotificationScheduler.firstReminderText(first, due: plan.bills.map(\.dueDate).min() ?? firstDue)
             }
-            saved = (reminderText, false)
+            saved = (.scheduled, reminderText)
         }
     }
 }

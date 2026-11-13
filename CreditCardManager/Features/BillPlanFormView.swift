@@ -184,6 +184,8 @@ struct BillPlanFormView: View {
     @State private var showsMore: Bool
     /// 总期数；空 = 不限期。
     @State private var occurrenceLimitText: String
+    /// 编辑时预填的期数文本；保存时没改就原样存回。
+    private let initialOccurrenceLimitText: String
     @FocusState private var focusedField: Field?
     @State private var showsLimitReductionConfirm = false
     @State private var showsPastPeriodConfirm = false
@@ -226,6 +228,7 @@ struct BillPlanFormView: View {
         _recurrenceInterval = State(initialValue: source.map { max(1, $0.recurrenceInterval) } ?? 1)
         // 跳过的前几期（「从下一期开始记」或 29–31 号锚点）从未生成，表单只显示、只接收用户看得到的期数。
         _occurrenceLimitText = State(initialValue: source?.displayedOccurrenceLimit.map(String.init) ?? "")
+        initialOccurrenceLimitText = source?.displayedOccurrenceLimit.map(String.init) ?? ""
         _reminderOffset = State(initialValue: source?.reminderOffsets.first ?? ReminderDefaults.offset)
         _laterReminderOffsets = State(initialValue: Set(source?.reminderOffsets.dropFirst() ?? []))
         _reminderTime = State(initialValue: calendar.date(
@@ -930,6 +933,22 @@ struct BillPlanFormView: View {
         // 首期被钳到月末时，规则从锚点算起、跳过锚点那几期；「还剩几期」也要加上跳过的期数。
         let anchor = clampedAnchor
         let limitText = occurrenceLimitText.trimmingCharacters(in: .whitespacesAndNewlines)
+        // 先校验用户看到的期数，再加跳过期数；否则填 0 加上偏移也能通过 1–600 校验。
+        let limitOffset = anchor?.skipped ?? editingLimitOffset
+        var storedLimitText = occurrenceLimitText
+        if let plan, anchor == nil, limitText == initialOccurrenceLimitText, let unchanged = plan.occurrenceLimit {
+            // 期数没改：原样存回，不重新校验（跳过期全部已过、显示为 0 的计划也要能改其他设置）。
+            storedLimitText = String(unchanged)
+        } else if recurrenceUnit != .none, let shownLimit = Int(limitText) {
+            guard let stored = PlanOccurrenceLimit.storedLimit(shown: shownLimit, offset: limitOffset) else {
+                let upper = PlanOccurrenceLimit.allowedRange.upperBound - limitOffset
+                errorMessage = upper >= 1
+                    ? "总期数请填 1 到 \(upper)，不限期请留空"
+                    : "此账单已跳过的期数过多，无法设置总期数，请留空"
+                return
+            }
+            storedLimitText = String(stored)
+        }
         do {
             let values = try BillPlanDraft(
                 title: title,
@@ -947,9 +966,7 @@ struct BillPlanFormView: View {
                 reminderMinute: components.minute ?? 0,
                 cardID: selectedCardID,
                 note: note,
-                occurrenceLimitText: anchor.flatMap { anchor in
-                    Int(limitText).map { String($0 + anchor.skipped) }
-                } ?? Int(limitText).map { String($0 + editingLimitOffset) } ?? occurrenceLimitText,
+                occurrenceLimitText: storedLimitText,
                 legacyFixedAmount: isCopy ? nil : plan?.fixedAmount
             ).validated()
 

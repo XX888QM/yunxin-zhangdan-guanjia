@@ -145,6 +145,40 @@ final class ReviewRegressionTests: XCTestCase {
         XCTAssertTrue(center.delivered.isEmpty)
     }
 
+    /// 首页、本月明细、账单页筛选共用的「已逾期」口径：金额待填不算逾期。
+    @MainActor
+    func testOverdueExcludesAmountPendingAndSettledBills() {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        let now = calendar.date(from: DateComponents(year: 2026, month: 8, day: 20, hour: 10))!
+        let yesterday = calendar.date(byAdding: .day, value: -1, to: now)!
+        func bill(_ amount: Decimal, paid: Decimal = 0, pending: Bool = false, due: Date,
+                  category: BillCategory = .creditCard) -> Bill {
+            Bill(billingMonth: due, amount: amount, paidAmount: paid, dueDate: due,
+                 category: category, amountPending: pending, card: nil)
+        }
+        XCTAssertTrue(bill(500, due: yesterday).isOverdue(now: now, calendar: calendar))
+        XCTAssertFalse(bill(0, pending: true, due: yesterday).isOverdue(now: now, calendar: calendar))
+        XCTAssertFalse(bill(500, paid: 500, due: yesterday).isOverdue(now: now, calendar: calendar))
+        XCTAssertFalse(bill(500, due: now).isOverdue(now: now, calendar: calendar), "今天到期不算逾期")
+        XCTAssertTrue(bill(0, due: yesterday, category: .reminder).isOverdue(now: now, calendar: calendar))
+    }
+
+    /// 逾期提醒关闭时，已到/已过还款日的账单没有待发提醒属正常，不提示「没排上」。
+    func testOverdueOffExpectsNoReminderOnlyFromDueDay() {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        let now = calendar.date(from: DateComponents(year: 2026, month: 8, day: 20, hour: 22))!
+        let yesterday = calendar.date(byAdding: .day, value: -1, to: now)!
+        let tomorrow = calendar.date(byAdding: .day, value: 1, to: now)!
+        let off = OverdueReminderFrequency.off
+        XCTAssertTrue(off.expectsNoReminder(dueDate: yesterday, reminderHour: 9, reminderMinute: 0, now: now, calendar: calendar))
+        XCTAssertTrue(off.expectsNoReminder(dueDate: now, reminderHour: 9, reminderMinute: 0, now: now, calendar: calendar), "今天到期、当天提醒已过")
+        XCTAssertFalse(off.expectsNoReminder(dueDate: now, reminderHour: 23, reminderMinute: 0, now: now, calendar: calendar), "今天到期、当天提醒未到：查不到就是真没排上")
+        XCTAssertFalse(off.expectsNoReminder(dueDate: tomorrow, reminderHour: 9, reminderMinute: 0, now: now, calendar: calendar))
+        XCTAssertFalse(OverdueReminderFrequency.dailyOnce.expectsNoReminder(dueDate: yesterday, reminderHour: 9, reminderMinute: 0, now: now, calendar: calendar))
+    }
+
     @MainActor
     private func memoryContainer() throws -> ModelContainer {
         try ModelContainer(for: Schema(versionedSchema: AppSchemaV5.self),

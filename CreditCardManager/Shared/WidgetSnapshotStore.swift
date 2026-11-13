@@ -54,7 +54,10 @@ struct WidgetSnapshot: Codable, Equatable {
             sevenDayCount: visible.count,
             overdueCount: overdueCount,
             isStale: isStale,
-            totalCount: counted.count + (omittedOverdueCount ?? 0)
+            totalCount: counted.count + (omittedOverdueCount ?? 0),
+            // 看全部计入的账单，不能只看展示的前 3 笔。
+            hasOnlyReminderItems: !counted.isEmpty
+                && counted.allSatisfy { !$0.amountPending && $0.remainingAmount == 0 }
         )
     }
 }
@@ -67,6 +70,8 @@ struct WidgetDisplaySnapshot: Equatable {
     var isStale: Bool = false
     /// 逾期 + 未来 7 天的总笔数。
     var totalCount: Int = 0
+    /// 计入的账单全是到期事项（金额已知为 0）：圆形组件写「待办」而不是「待还」。金额被隐私隐藏时分不出，为 false。
+    var hasOnlyReminderItems: Bool = false
 
     var isEmpty: Bool { bills.isEmpty && overdueCount == 0 }
 

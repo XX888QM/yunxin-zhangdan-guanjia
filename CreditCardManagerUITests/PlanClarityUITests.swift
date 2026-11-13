@@ -81,7 +81,7 @@ final class PlanClarityUITests: XCTestCase {
         let confirmation = app.alerts["不再继续这笔账单？"]
         XCTAssertTrue(confirmation.waitForExistence(timeout: 3))
         XCTAssertTrue(confirmation.staticTexts.matching(
-            NSPredicate(format: "label CONTAINS %@", "未还清的账单均保留，并继续提醒")
+            NSPredicate(format: "label CONTAINS %@", "移除尚未到期且未处理的以后各期及其提醒")
         ).firstMatch.exists)
         capture("stop-plan-confirmation", in: app)
         confirmation.buttons["取消"].tap()

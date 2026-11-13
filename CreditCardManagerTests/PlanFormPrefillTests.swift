@@ -82,6 +82,103 @@ final class PlanFormPrefillTests: XCTestCase {
         XCTAssertEqual(installmentProgressText(plan, now: today, calendar: calendar), "共 3 期 · 已全部还清")
     }
 
+    /// 锚点计划还了第一期后再「修改设置」：编辑会抬高 scheduleBaseIndex，总期数、进度和还清判断不能跟着变。
+    @MainActor
+    func testAnchoredPlanKeepsDisplayedLimitAfterEdit() throws {
+        let container = try ModelContainer(
+            for: CreditCard.self, Bill.self, BillPlan.self, PaymentRecord.self,
+            configurations: ModelConfiguration(isStoredInMemoryOnly: true)
+        )
+        let context = container.mainContext
+        let created = date(2026, 11, 12, hour: 10)
+        let anchor = try XCTUnwrap(DayOfMonth.ruleAnchor(day: 31, firstDue: date(2026, 11, 30), intervalMonths: 1, calendar: calendar))
+        let plan = BillPlan(
+            title: "车贷",
+            kind: .life,
+            category: .carLoan,
+            amountMode: .fixed,
+            fixedAmount: 2_000,
+            startDate: anchor.date,
+            recurrenceUnit: .month,
+            recurrenceInterval: 1,
+            occurrenceLimit: 3 + anchor.skipped
+        )
+        context.insert(plan)
+        try BillPlanCoordinator(modelContext: context, calendar: calendar, now: { created })
+            .installNewPlan(plan, asOf: created, skipPastPeriods: true)
+        let first = try XCTUnwrap(plan.bills.min { $0.occurrenceIndex < $1.occurrenceIndex })
+        let paidDay = date(2026, 11, 30, hour: 12)
+        try PaymentRecordCoordinator(modelContext: context, calendar: calendar, now: { paidDay })
+            .add(to: first, amount: first.amount, paidAt: paidDay)
+
+        let editDay = date(2026, 12, 1, hour: 9)
+        try BillPlanCoordinator(modelContext: context, calendar: calendar, now: { editDay })
+            .replaceFutureInstances(for: plan, from: editDay) { $0.reminderHour = 20 }
+        XCTAssertGreaterThan(plan.scheduleBaseIndex, anchor.skipped, "前提：编辑把 scheduleBaseIndex 抬到已还那期之后")
+
+        XCTAssertEqual(plan.displayedOccurrenceLimit, 3, "编辑表单仍显示 3 期，存回去不会少一期")
+        XCTAssertEqual(installmentProgressText(plan, now: editDay, calendar: calendar), "第 2/3 期 · 进行中")
+        let payments = PaymentRecordCoordinator(modelContext: context, calendar: calendar, now: { editDay })
+        for bill in plan.bills where bill.isOpen {
+            try payments.add(to: bill, amount: bill.amount, paidAt: editDay)
+        }
+        XCTAssertEqual(installmentProgressText(plan, now: editDay, calendar: calendar), "共 3 期 · 已全部还清")
+    }
+
+    /// 普通计划：先动了第 2 期（改金额），再修改设置会删掉还没到期、没动过的第 1 期；这不算「跳过期」，总期数仍是 12。
+    @MainActor
+    func testEditDeletingEarlierCleanPeriodDoesNotShrinkDisplayedLimit() throws {
+        let container = try ModelContainer(
+            for: CreditCard.self, Bill.self, BillPlan.self, PaymentRecord.self,
+            configurations: ModelConfiguration(isStoredInMemoryOnly: true)
+        )
+        let context = container.mainContext
+        let cal = Calendar.current
+        let now = Date()
+        let start = cal.date(byAdding: .day, value: 10, to: cal.startOfDay(for: now))!
+        let plan = BillPlan(
+            title: "车贷", kind: .life, category: .carLoan, amountMode: .fixed, fixedAmount: 1_000,
+            startDate: start, recurrenceUnit: .month, recurrenceInterval: 1, occurrenceLimit: 12
+        )
+        context.insert(plan)
+        let coordinator = BillPlanCoordinator(modelContext: context, calendar: cal, now: { now })
+        try coordinator.installNewPlan(plan, asOf: now)
+        let second = try XCTUnwrap(plan.bills.first { $0.occurrenceIndex == 1 })
+        second.amount = 1_200
+        second.isEdited = true
+        try context.save()
+        try coordinator.replaceFutureInstances(for: plan, from: now) { $0.reminderHour = 20 }
+        XCTAssertFalse(plan.bills.contains { $0.occurrenceIndex == 0 }, "前提：编辑删掉了第 1 期")
+        XCTAssertGreaterThan(plan.scheduleBaseIndex, 0)
+        XCTAssertEqual(plan.installmentCountingBase, 0)
+        XCTAssertEqual(plan.displayedOccurrenceLimit, 12)
+    }
+
+    /// 总期数先校验用户看到的值，再加跳过期数：填 0 不能因加了偏移而通过，存储值也不能超过 600。
+    func testStoredLimitValidatesShownValueBeforeOffset() {
+        XCTAssertNil(PlanOccurrenceLimit.storedLimit(shown: 0, offset: 1))
+        XCTAssertNil(PlanOccurrenceLimit.storedLimit(shown: 0, offset: 10))
+        XCTAssertNil(PlanOccurrenceLimit.storedLimit(shown: -3, offset: 10))
+        XCTAssertNil(PlanOccurrenceLimit.storedLimit(shown: Int.max, offset: 10), "超长输入不能溢出崩溃")
+        XCTAssertNil(PlanOccurrenceLimit.storedLimit(shown: 595, offset: 10))
+        XCTAssertEqual(PlanOccurrenceLimit.storedLimit(shown: 590, offset: 10), 600)
+        XCTAssertEqual(PlanOccurrenceLimit.storedLimit(shown: 24, offset: 1), 25)
+        XCTAssertEqual(PlanOccurrenceLimit.storedLimit(shown: 1, offset: 0), 1)
+        XCTAssertNil(PlanOccurrenceLimit.storedLimit(shown: 601, offset: 0))
+    }
+
+    /// 引导页加卡：已授权但对账失败时不能写「首次提醒」。
+    @MainActor
+    func testOnboardingQuickCardReportsReconcileFailure() {
+        let authFailure = NotificationReconcileFailure(billID: nil, identifier: nil, stage: .authorization, message: "denied")
+        let addFailure = NotificationReconcileFailure(billID: UUID(), identifier: nil, stage: .add, message: "add failed")
+        typealias Sheet = OnboardingQuickCardSheet
+        XCTAssertEqual(Sheet.reminderOutcome(NotificationReconcileReport(), isAuthorized: true), .scheduled)
+        XCTAssertEqual(Sheet.reminderOutcome(NotificationReconcileReport(failures: [addFailure]), isAuthorized: true), .failed)
+        XCTAssertEqual(Sheet.reminderOutcome(NotificationReconcileReport(failures: [authFailure]), isAuthorized: true), .notificationsOff)
+        XCTAssertEqual(Sheet.reminderOutcome(NotificationReconcileReport(), isAuthorized: false), .notificationsOff)
+    }
+
     func testResolvedStartDateOnlyRecomputesForNewDueDayEntry() {
         let today = date(2026, 11, 12, hour: 9)
         let picked = date(2026, 12, 3)

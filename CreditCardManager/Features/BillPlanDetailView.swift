@@ -5,12 +5,26 @@ import SwiftUI
 // MARK: - 账单详情（一个计划的全部期数和设置）
 
 extension BillPlan {
-    /// 序号从 `scheduleBaseIndex` 起才真正生成的计划（新建时「从下一期开始记」，或 29–31 号的锚点期）：
-    /// 跳过的前几期从未生成，进度和总期数都从第一期真实账单算起。
+    /// 新建时「从下一期开始记」或 29–31 号锚点期的计划，前几期从未生成，进度和总期数从第一期真实账单算起。
+    /// 不能直接用 `scheduleBaseIndex`（修改设置会把它抬到保留账期之后），也不能直接用最早一期的序号
+    /// （修改设置会删掉排在已操作账期之前的纯净未来账期）。真正跳过的期，原定日期都早于计划建立当天，
+    /// 而计划建立当天就是最早一笔账单的创建日；所以只数「原定日期早于最早创建日」的前导序号。
     var installmentCountingBase: Int {
-        guard scheduleBaseIndex > 0,
-              !bills.contains(where: { $0.occurrenceIndex < scheduleBaseIndex }) else { return 0 }
-        return scheduleBaseIndex
+        guard scheduleBaseIndex > 0, recurrenceUnit != .none else { return 0 }
+        let indexes = bills.map(\.occurrenceIndex).filter { $0 >= 0 }
+        guard let firstIndex = indexes.min(),
+              let createdAt = bills.map(\.createdAt).filter({ $0 > .distantPast }).min() else {
+            return bills.isEmpty ? scheduleBaseIndex : 0
+        }
+        let calendar = Calendar.current
+        let createdDay = calendar.startOfDay(for: createdAt)
+        var skipped = 0
+        while skipped < min(firstIndex, scheduleBaseIndex),
+              let date = RecurrenceCalculator.occurrence(rule: recurrenceRule, index: skipped, calendar: calendar)?.scheduledDate,
+              calendar.startOfDay(for: date) < createdDay {
+            skipped += 1
+        }
+        return skipped
     }
 
     /// 给用户看的总期数（不含从未生成的跳过期）。
@@ -170,7 +184,7 @@ struct BillPlanDetailView: View {
             Button("不再继续", role: .destructive) { stopPlan() }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("以后不再生成新账单。已有记录和未还清的账单均保留，并继续提醒。")
+            Text("以后不再生成新账单，并移除尚未到期且未处理的以后各期及其提醒。已到期、已还款、已修改或已跳过的账单保留，未还清的继续提醒。")
         }
         // 撤销条挂在列表上，底部操作栏在它外面，撤销条不会盖住操作栏。
         .undoToast($toast) { token in
@@ -202,7 +216,7 @@ struct BillPlanDetailView: View {
                     .font(.headline)
                     .accessibilityIdentifier("plan.detail.summary")
                 if !plan.isActive {
-                    Text("已不再继续 · 已有记录和未还清的账单均保留")
+                    Text("已不再继续 · 已到期和有操作的账单保留")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .accessibilityIdentifier("plan.detail.stopped")

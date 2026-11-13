@@ -83,7 +83,7 @@ struct OnboardingView: View {
                 requestsSystemPermission: requestsSystemPermission
             ) {
                 showsQuickCard = false
-                // 加卡页点「跳过」时还没问过通知权限：和「先不加，直接进入」一样先问再进。已问过的不会再弹。
+                // 加卡页点「跳过」时还没问过通知权限：和「暂不添加」一样先问再进。已问过的不会再弹。
                 start()
             }
         }
@@ -93,7 +93,7 @@ struct OnboardingView: View {
         guard !isStarting else { return }
         isStarting = true
         Task {
-            // 用户读过用途说明、主动点「先不加，直接进入」后，才请求系统通知权限
+            // 用户读过用途说明、主动点「暂不添加」后，才请求系统通知权限
             if requestsSystemPermission {
                 _ = try? await notificationScheduler.requestPermission()
             }

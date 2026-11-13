@@ -71,6 +71,9 @@ final class CreditCardManagerUITests: XCTestCase {
 
         XCTAssertTrue(app.staticTexts["onboarding.quick.firstReminder"].waitForExistence(timeout: 5))
         let done = app.buttons["onboarding.quick.done"]
+        // 加完卡后下滑不能关掉弹层：否则回到引导页再点加卡会重复建一张。
+        app.navigationBars["添加完成"].swipeDown(velocity: .fast)
+        XCTAssertTrue(done.waitForExistence(timeout: 2))
         XCTAssertTrue(done.isHittable)
         done.tap()
         XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "招商银行信用卡"))
@@ -576,7 +579,7 @@ final class CreditCardManagerUITests: XCTestCase {
         XCTAssertTrue(app.textFields["bill.fill.amount"].waitForExistence(timeout: 3))
         XCTAssertTrue(app.buttons["bill.fill.save"].exists)
         XCTAssertTrue(app.buttons["bill.fill.saveAndPay"].exists)
-        XCTAssertFalse(app.buttons["bill.fill.sameAsLast"].exists, "信用卡不给「和上期一样」")
+        XCTAssertFalse(app.buttons["bill.fill.sameAsLast"].exists, "信用卡不给「同上期」")
         XCTAssertFalse(app.textFields["bill.edit.dueDate"].exists)
         XCTAssertFalse(app.datePickers["bill.edit.dueDate"].exists)
     }

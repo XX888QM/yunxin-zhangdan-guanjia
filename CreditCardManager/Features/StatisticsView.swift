@@ -364,12 +364,8 @@ private struct StatisticsData {
             .map { (category: $0.key, amount: $0.value.reduce(Decimal.zero) { $0 + $1.amount }) }
             .filter { $0.amount > 0 }
             .sorted { $0.amount > $1.amount }
-        let today = calendar.startOfDay(for: now)
-        let overdue = bills.filter {
-            !$0.isSkipped && !$0.amountPending
-                && calendar.startOfDay(for: $0.dueDate) < today
-                && BillRules.remaining(amount: $0.amount, paid: $0.paidAmount) > 0
-        }
+        // 金额口径：不含到期事项（无金额）。
+        let overdue = bills.filter { !$0.isReminderItem && $0.isOverdue(now: now, calendar: calendar) }
         overdueCount = overdue.count
         overdueOutstanding = overdue.reduce(Decimal.zero) {
             $0 + BillRules.remaining(amount: $1.amount, paid: $1.paidAmount)

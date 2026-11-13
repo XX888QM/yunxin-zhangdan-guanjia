@@ -12,7 +12,6 @@ struct BillHistoryView: View {
     @State private var searchText = ""
     @State private var filter: BillHistoryFilter = .all
     @State private var categoryFilter: BillHistoryCategoryFilter = .all
-    /// 帮谁记：nil = 所有人。
     @State private var showsAddBill = false
     @State private var displayMode: BillHistoryDisplayMode = .plans
     @State private var calendarMonth = Date()
@@ -210,7 +209,7 @@ struct BillHistoryView: View {
         .accessibilityIdentifier(identifier)
     }
 
-    /// 状态、分类、帮谁记都收在这一个菜单里；有筛选生效时图标变实心。
+    /// 状态、分类都收在这一个菜单里；有筛选生效时图标变实心。
     private var filterMenu: some View {
         Menu {
             Picker("状态", selection: $filter) {
@@ -474,8 +473,7 @@ private enum BillHistoryFilter: String, CaseIterable, Identifiable {
 
     func matches(_ bill: Bill) -> Bool {
         // 到期事项没有金额：未办算待处理，已办算完成（用 isOpen 统一判断）。
-        let overdue = bill.isOpen && (!bill.amountPending || bill.isReminderItem)
-            && Calendar.current.startOfDay(for: bill.dueDate) < Calendar.current.startOfDay(for: Date())
+        let overdue = bill.isOverdue()
         return switch self {
         case .all: true
         case .overdue: overdue
@@ -614,7 +612,7 @@ private struct BillHistoryRow: View {
         .accessibilityLabel("\(bill.displayName)，\(bill.isReminderItem ? "到期事项" : bill.amountPending ? "金额待填" : "本期金额 \(historySpokenCurrency(bill.amount))")，\(status.title)，\(bill.isReminderItem ? "到期日" : "还款日") \(AppFormat.dueDate(bill.dueDate))")
     }
 
-    /// 同名账单靠「还款日 · 尾号 · 帮谁记」区分。
+    /// 同名账单靠「还款日 · 尾号」区分。
     private var subtitle: String {
         var parts = [AppFormat.dueDate(bill.dueDate)]
         if bill.category == .creditCard, let reference = bill.plan?.bankCardNumber, !reference.isEmpty {
@@ -666,6 +664,7 @@ struct BillOccurrenceDetailView: View {
     @State private var toast: UndoToastItem?
     @State private var nextReminder: UpcomingBillReminder?
     @State private var didLoadReminder = false
+    @State private var overdueRemindersOff = false
     /// 通知没开（未询问/被拒）或横幅被关：系统里留着的待发提醒不会弹出，不能再说「下次提醒」。
     @State private var notificationsOffText: String?
 
@@ -879,6 +878,17 @@ struct BillOccurrenceDetailView: View {
                                 "下次提醒",
                                 value: ReminderSettingsView.timeText(nextReminder.fireDate) + " · " + nextReminder.kind.title
                             )
+                        } else if overdueRemindersOff {
+                            // 按设置本来就不再提醒，用中性灰字，不用橙色提示。
+                            NavigationLink {
+                                ReminderSettingsView(notificationScheduler: notificationScheduler)
+                            } label: {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("逾期提醒已关闭，本笔账单不再提醒")
+                                    Text("可在「我的」→「通知」中开启")
+                                }
+                                .foregroundStyle(.secondary)
+                            }
                         } else if isFarFutureOccurrence {
                             // 60 条名额最后才给远期账期：没排上是正常的，不用橙色吓人。
                             Text("离还款日还早，快到时会自动排上提醒")
@@ -978,6 +988,12 @@ struct BillOccurrenceDetailView: View {
             }
             let upcoming = await notificationScheduler.upcomingBillReminders(limit: 200)
             nextReminder = upcoming.first { $0.billID == billID }
+            overdueRemindersOff = notificationScheduler.currentPreferences().overdueFrequency
+                .expectsNoReminder(
+                    dueDate: bill.dueDate,
+                    reminderHour: bill.plan?.reminderHour ?? ReminderDefaults.hour,
+                    reminderMinute: bill.plan?.reminderMinute ?? ReminderDefaults.minute
+                )
             didLoadReminder = true
         }
         .sheet(isPresented: $showsRepayment) {

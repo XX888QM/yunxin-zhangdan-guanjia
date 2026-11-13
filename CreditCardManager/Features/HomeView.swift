@@ -23,8 +23,10 @@ private struct HomeDashboard {
     var later: [Item] = []
     /// 本月及逾期、金额已填的剩余待还合计。
     var outstanding: Decimal = 0
-    /// 过了还款日还没结清的期数（含金额待填，它们不计入金额；不含到期事项）。
+    /// 已逾期期数（`Bill.isOverdue` 口径，与本月明细一致：金额已填、不含到期事项）。
     var overdueCount = 0
+    /// 已过还款日但金额待填的期数：不算逾期，但状态卡同样变红提示。
+    var overduePendingCount = 0
     var overdueOutstanding: Decimal = 0
     /// 今天到期、金额已填的剩余待还合计。
     var todayDueOutstanding: Decimal = 0
@@ -35,6 +37,7 @@ private struct HomeDashboard {
     /// 今天及以后最早的一笔未结清账单（可能在下个月）。
     var nextOpenBill: Bill?
 
+    var hasPastDue: Bool { overdueCount + overduePendingCount > 0 }
     var hasOpenItems: Bool { !(today.isEmpty && week.isEmpty && later.isEmpty) }
     var openItemCount: Int { today.count + week.count + later.count }
 
@@ -67,8 +70,12 @@ private struct HomeDashboard {
             guard inThisMonth || due < weekEnd else { continue }
 
             if !bill.isReminderItem {
-                // 金额待填但已过还款日最危险：算进逾期笔数，只是没有金额可加。
-                if due < todayStart { overdueCount += 1 }
+                if bill.isOverdue(now: now, calendar: calendar) {
+                    overdueCount += 1
+                } else if due < todayStart {
+                    // 金额待填但已过还款日：单独计数，不混进「已逾期 N 笔 ¥X」。
+                    overduePendingCount += 1
+                }
                 if !bill.amountPending {
                     if inThisMonth { outstanding += remaining } else { crossMonthWeekOutstanding += remaining }
                     if due < todayStart { overdueOutstanding += remaining }
@@ -620,7 +627,7 @@ private struct HomeSummaryHeader: View {
                     .accessibilityIdentifier("dashboard.progress")
             }
 
-            if dashboard.overdueCount > 0 {
+            if dashboard.hasPastDue {
                 // 用单个 Text（图标内嵌）而不是 Label：读屏和 UI 测试都把它当一段文字。
                 Text("\(Image(systemName: "exclamationmark.circle.fill")) \(overdueText.text)")
                     .font(.subheadline.weight(.semibold))
@@ -656,7 +663,7 @@ private struct HomeSummaryHeader: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
             LinearGradient(
-                colors: dashboard.overdueCount > 0
+                colors: dashboard.hasPastDue
                     // 逾期红：#B0000F → #D70015，白字对比度 ≥ 5:1，深浅色都一样。
                     ? [Color(red: 0.69, green: 0, blue: 0.06), Color(red: 0.84, green: 0, blue: 0.08)]
                     : [Color(red: 0.11, green: 0.13, blue: 0.26), Color(red: 0.18, green: 0.21, blue: 0.40)],
@@ -693,12 +700,15 @@ private struct HomeSummaryHeader: View {
 
     private var overdueText: (text: String, spoken: String) {
         let count = dashboard.overdueCount
-        guard dashboard.overdueOutstanding > 0 else {
-            return ("其中 \(count) 笔已过还款日，金额待填", "其中 \(count) 笔已过还款日，金额待填")
+        let pending = dashboard.overduePendingCount
+        guard count > 0 else {
+            let text = "其中 \(pending) 笔已过还款日，金额待填"
+            return (text, text)
         }
+        let suffix = pending > 0 ? "；另有 \(pending) 笔已过还款日，金额待填" : ""
         return (
-            "其中已逾期 \(count) 笔 \(AppFormat.currency(dashboard.overdueOutstanding))",
-            "其中已逾期 \(count) 笔，\(spokenCurrency(dashboard.overdueOutstanding))"
+            "其中已逾期 \(count) 笔 \(AppFormat.currency(dashboard.overdueOutstanding))" + suffix,
+            "其中已逾期 \(count) 笔，\(spokenCurrency(dashboard.overdueOutstanding))" + suffix
         )
     }
 }
