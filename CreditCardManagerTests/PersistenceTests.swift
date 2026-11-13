@@ -1974,7 +1974,32 @@ final class PersistenceTests: XCTestCase {
             scheduler: NotificationScheduler(center: center)
         )
 
-        XCTAssertEqual(prompt, "部分提醒未同步，请在「我的」→「提醒设置」中重新同步。")
+        XCTAssertEqual(prompt, "部分提醒未能安排，请前往「我的」→「通知」，点击「重新安排提醒」。")
+    }
+
+    /// 通知没开时首页已有提示，通知页也没有「重新安排提醒」：回前台不能每次都弹「部分提醒未能安排」。
+    @MainActor
+    func testNotificationLifecycleDoesNotPromptWhenNotificationsAreOff() async throws {
+        let container = try ModelContainer(
+            for: CreditCard.self, Bill.self, BillPlan.self, PaymentRecord.self,
+            configurations: ModelConfiguration(isStoredInMemoryOnly: true)
+        )
+        let context = container.mainContext
+        let dueDate = Date().addingTimeInterval(86_400)
+        context.insert(Bill(
+            billingMonth: dueDate, amount: 1_000, dueDate: dueDate,
+            title: "房租", category: .rent, card: nil
+        ))
+        try context.save()
+
+        for status in [UNAuthorizationStatus.denied, .notDetermined] {
+            let prompt = await NotificationLifecycle.reconcileIfActive(
+                .active,
+                modelContext: context,
+                scheduler: NotificationScheduler(center: PersistenceNotificationCenter(status: status))
+            )
+            XCTAssertNil(prompt, "status \(status.rawValue)")
+        }
     }
 
     @MainActor
@@ -2001,7 +2026,7 @@ final class PersistenceTests: XCTestCase {
             modelContext: context,
             scheduler: scheduler
         )
-        XCTAssertTrue(prompt?.contains("未安排任何近期提醒") ?? false)
+        XCTAssertTrue(prompt?.contains("笔账单暂未安排提醒") ?? false)
     }
 }
 

@@ -27,6 +27,57 @@ final class CreditCardManagerUITests: XCTestCase {
     }
 
     @MainActor
+    func testOnboardingElderModeToggle() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-ui-testing"]
+        app.launch()
+        let elder = app.switches["onboarding.elderMode"]
+        XCTAssertTrue(elder.waitForExistence(timeout: 5))
+        XCTAssertEqual(elder.value as? String, "0")
+        elder.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5)).tap()
+        wait(for: elder, value: "1")
+        let screenshot = XCTAttachment(screenshot: app.screenshot())
+        screenshot.name = "引导页大字模式"
+        screenshot.lifetime = .keepAlways
+        add(screenshot)
+
+        let start = app.buttons["onboarding.start"]
+        for _ in 0..<4 where !start.isHittable { app.swipeUp() }
+        start.tap()
+        app.tabBars.buttons["我的"].tap()
+        let settingsElder = app.switches["settings.elderMode"]
+        scrollUntilVisible(settingsElder, in: app)
+        XCTAssertEqual(settingsElder.value as? String, "1", "引导页打开的大字模式到「我的」里也是开着的")
+    }
+
+    @MainActor
+    func testOnboardingQuickCardSavesAndShowsFirstReminder() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-ui-testing", "-ui-notifications-authorized"]
+        app.launch()
+        let quickCard = app.buttons["onboarding.quickCard"]
+        XCTAssertTrue(quickCard.waitForExistence(timeout: 5))
+        quickCard.tap()
+
+        let save = app.buttons["onboarding.quick.save"]
+        XCTAssertTrue(save.waitForExistence(timeout: 5))
+        save.tap()
+        XCTAssertTrue(app.staticTexts["onboarding.quick.error"].waitForExistence(timeout: 3), "没选银行不能保存")
+
+        app.buttons["招商银行"].tap()
+        XCTAssertEqual(app.textFields["onboarding.quick.bank"].value as? String, "招商银行")
+        pickDay(Calendar.current.component(.day, from: Date()), from: app.buttons["onboarding.quick.dueDay"], in: app)
+        save.tap()
+
+        XCTAssertTrue(app.staticTexts["onboarding.quick.firstReminder"].waitForExistence(timeout: 5))
+        let done = app.buttons["onboarding.quick.done"]
+        XCTAssertTrue(done.isHittable)
+        done.tap()
+        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "招商银行信用卡"))
+            .firstMatch.waitForExistence(timeout: 5), "今天到期的卡应出现在待办")
+    }
+
+    @MainActor
     func testCanAddPlanAndRecordPartialThenFullRepayment() {
         executionTimeAllowance = 120
         let app = launchCompletedApp(arguments: ["-ui-testing"])
@@ -37,8 +88,13 @@ final class CreditCardManagerUITests: XCTestCase {
         XCTAssertTrue(app.buttons["bill.category.carLoan"].exists)
         app.buttons["bill.category.rent"].tap()
         type("1000", into: app.textFields["plan.form.amount"])
-        app.buttons["plan.form.recurrence"].tap()
+        chooseDueDay(in: app)
+        openMoreSettings(in: app)
+        let recurrence = app.buttons["plan.form.recurrence"]
+        revealInForm(recurrence, in: app)
+        recurrence.tap()
         app.buttons["仅一次"].tap()
+        XCTAssertTrue(recurrence.label.contains("仅一次"))
         app.buttons["plan.form.save"].tap()
 
         // 首页卡片进详情记部分还款；「我已还清」一步还清并可撤销。
@@ -56,7 +112,7 @@ final class CreditCardManagerUITests: XCTestCase {
         type("首笔", into: app.textFields["bill.repayment.note"])
         app.buttons["bill.repayment.save"].tap()
 
-        // 部分还款后，详情页的一步还清按钮显示剩余金额。
+        // 记了一部分后，详情页的一步还清按钮显示剩下的金额。
         XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "600")).firstMatch.waitForExistence(timeout: 5))
 
         partialRepay.tap()
@@ -86,6 +142,7 @@ final class CreditCardManagerUITests: XCTestCase {
         app.buttons["bill.add"].tap()
         app.buttons["bill.category.rent"].tap()
         type("6500", into: app.textFields["plan.form.amount"])
+        chooseDueDay(in: app)
         app.buttons["plan.form.save"].tap()
 
         XCTAssertTrue(app.staticTexts["房租"].waitForExistence(timeout: 5))
@@ -97,6 +154,7 @@ final class CreditCardManagerUITests: XCTestCase {
         app.buttons["bill.add"].tap()
         app.buttons["bill.category.rent"].tap()
         type("1.005", into: app.textFields["plan.form.amount"])
+        chooseDueDay(in: app)
         app.buttons["plan.form.save"].tap()
         let error = app.staticTexts["plan.form.error"]
         XCTAssertTrue(error.waitForExistence(timeout: 5))
@@ -111,6 +169,7 @@ final class CreditCardManagerUITests: XCTestCase {
         app.buttons["bill.add"].tap()
         app.buttons["bill.category.creditCard"].tap()
         type("招行信用卡", into: app.textFields["plan.form.title"])
+        chooseDueDay(in: app)
         app.buttons["plan.form.save"].tap()
 
         let card = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "招行信用卡")).firstMatch
@@ -126,16 +185,14 @@ final class CreditCardManagerUITests: XCTestCase {
         app.launch()
         completeOnboarding(in: app)
 
-        XCTAssertEqual(app.tabBars.buttons.count, 4)
+        XCTAssertEqual(app.tabBars.buttons.count, 3)
         XCTAssertTrue(app.tabBars.buttons["待办"].exists)
         XCTAssertTrue(app.tabBars.buttons["账单"].exists)
-        XCTAssertTrue(app.tabBars.buttons["统计"].exists)
         XCTAssertTrue(app.tabBars.buttons["我的"].exists)
 
         let outstanding = app.staticTexts["dashboard.outstanding"]
         XCTAssertTrue(outstanding.waitForExistence(timeout: 5))
         XCTAssertTrue(outstanding.label.contains("人民币 7,500 元"))
-        XCTAssertTrue(app.descendants(matching: .any)["dashboard.nextSevenDays"].waitForExistence(timeout: 2))
         XCTAssertTrue(app.buttons["dashboard.bill.fillAndPay"].firstMatch.waitForExistence(timeout: 5))
         XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "招行信用卡")).firstMatch.waitForExistence(timeout: 5))
         // 8 天后的房租在默认收起的「本月稍后」里。
@@ -151,6 +208,8 @@ final class CreditCardManagerUITests: XCTestCase {
         app.launchArguments = [
             "-ui-testing",
             "-ui-seed-dashboard",
+            // 通知被拒时每次回前台都会弹「部分提醒没排上」，会挡住下面的可点判断。
+            "-ui-notifications-authorized",
             "-UIPreferredContentSizeCategoryName",
             "UICTContentSizeCategoryAccessibilityXXXL"
         ]
@@ -164,6 +223,16 @@ final class CreditCardManagerUITests: XCTestCase {
         let outstanding = app.staticTexts["dashboard.outstanding"]
         XCTAssertTrue(outstanding.waitForExistence(timeout: 5))
         XCTAssertTrue(outstanding.label.contains("人民币 7,500 元"))
+        XCTAssertTrue(outstanding.isHittable, "最大字号下本月还要还仍要看得到")
+        // 最大字号时卡片竖排，按钮占满一行，仍能滚到并点到。
+        let fill = app.buttons["dashboard.bill.fillAndPay"].firstMatch
+        scrollUntilVisible(fill, in: app)
+        XCTAssertGreaterThanOrEqual(fill.frame.height, 44)
+        XCTAssertGreaterThan(fill.frame.width, app.frame.width * 0.6, "竖排时按钮应占满一行")
+        let screenshot = XCTAttachment(screenshot: app.screenshot())
+        screenshot.name = "首页最大字号"
+        screenshot.lifetime = .keepAlways
+        add(screenshot)
     }
 
     @MainActor
@@ -208,6 +277,9 @@ final class CreditCardManagerUITests: XCTestCase {
         completeOnboarding(in: app)
 
         app.tabBars.buttons["我的"].tap()
+        let entry = app.buttons["settings.defaultReminder"]
+        XCTAssertTrue(entry.waitForExistence(timeout: 5))
+        entry.tap()
 
         XCTAssertTrue(app.staticTexts["settings.notification.denied"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.buttons["settings.notification.openSystemSettings"].exists)
@@ -221,7 +293,7 @@ final class CreditCardManagerUITests: XCTestCase {
         completeOnboarding(in: app)
 
         XCTAssertTrue(app.staticTexts["home.notification.denied"].waitForExistence(timeout: 5))
-        XCTAssertEqual(app.staticTexts["home.notification.denied"].label, "通知未开启")
+        XCTAssertEqual(app.staticTexts["home.notification.denied"].label, "通知已关闭")
         XCTAssertTrue(app.buttons["home.notification.openSystemSettings"].exists)
         XCTAssertTrue(app.tabBars.buttons["tab.bills"].isEnabled)
         XCTAssertTrue(app.tabBars.buttons["tab.profile"].isEnabled)
@@ -235,6 +307,9 @@ final class CreditCardManagerUITests: XCTestCase {
         completeOnboarding(in: app)
 
         app.tabBars.buttons["我的"].tap()
+        let entry = app.buttons["settings.defaultReminder"]
+        XCTAssertTrue(entry.waitForExistence(timeout: 5))
+        entry.tap()
         XCTAssertTrue(app.staticTexts["settings.notification.status"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.buttons["settings.notification.test"].exists)
     }
@@ -250,25 +325,25 @@ final class CreditCardManagerUITests: XCTestCase {
         let reminderEntry = app.descendants(matching: .any)["settings.defaultReminder"]
         XCTAssertTrue(reminderEntry.waitForExistence(timeout: 5))
         reminderEntry.tap()
-        XCTAssertTrue(app.navigationBars["提醒设置"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.navigationBars["通知"].waitForExistence(timeout: 5))
 
-        // 新启动 suite 清空后默认每天一次 + 隐藏金额（accessibilityValue + 预览）
+        // 新启动 suite 清空后默认每天一次 + 仅显示名称（accessibilityValue + 预览）
         let overdue = app.descendants(matching: .any)["notification.settings.overdueFrequency"]
-        XCTAssertTrue(overdue.waitForExistence(timeout: 5))
+        scrollUntilVisible(overdue, in: app)
         let overdueValue = overdue.value as? String ?? ""
         XCTAssertTrue(
             overdueValue.contains("每天一次") || overdue.label.contains("每天一次"),
             "默认逾期频率应为每天一次，value=\(overdueValue) label=\(overdue.label)"
         )
         let privacy = app.descendants(matching: .any)["notification.settings.privacyMode"]
-        XCTAssertTrue(privacy.waitForExistence(timeout: 5))
+        scrollUntilVisible(privacy, in: app)
         let privacyValue = privacy.value as? String ?? ""
         XCTAssertTrue(
-            privacyValue.contains("隐藏金额") || privacy.label.contains("隐藏金额"),
-            "默认隐私应为隐藏金额，value=\(privacyValue) label=\(privacy.label)"
+            privacyValue.contains("仅显示名称") || privacy.label.contains("仅显示名称"),
+            "默认隐私应为仅显示名称，value=\(privacyValue) label=\(privacy.label)"
         )
         let preview = app.descendants(matching: .any)["notification.settings.preview"]
-        XCTAssertTrue(preview.waitForExistence(timeout: 5))
+        scrollUntilVisible(preview, in: app)
         XCTAssertTrue(preview.label.contains("房租"), "默认隐藏金额预览应含账单名")
         XCTAssertFalse(preview.label.contains("¥"), "默认隐藏金额预览不应含金额符号")
         XCTAssertFalse(preview.label.contains("6500"))
@@ -287,27 +362,35 @@ final class CreditCardManagerUITests: XCTestCase {
         XCTAssertTrue(reminderEntry.waitForExistence(timeout: 5))
         reminderEntry.tap()
 
-        XCTAssertTrue(app.navigationBars["提醒设置"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.navigationBars["通知"].waitForExistence(timeout: 5))
 
-        // navigationLink Picker：点入列表选一项
+        // 菜单 Picker：点开菜单选一项，不进子页。
+        selectNavigationPickerOption(
+            identifier: "notification.settings.overdueFrequency",
+            option: "关闭",
+            in: app
+        )
+        let overdueOff = app.staticTexts["notification.settings.overdueOffWarning"]
+        XCTAssertTrue(overdueOff.waitForExistence(timeout: 5), "关闭逾期提醒要显示警告")
         selectNavigationPickerOption(
             identifier: "notification.settings.overdueFrequency",
             option: "每天一次",
             in: app
         )
+        XCTAssertTrue(overdueOff.waitForNonExistence(timeout: 5))
         selectNavigationPickerOption(
             identifier: "notification.settings.privacyMode",
-            option: "隐藏名称和金额",
+            option: "不显示名称和金额",
             in: app
         )
 
         let preview = app.descendants(matching: .any)["notification.settings.preview"]
-        XCTAssertTrue(preview.waitForExistence(timeout: 5))
+        scrollUntilVisible(preview, in: app)
         assertFullyPrivatePreview(preview.label)
 
         let countLabel = app.descendants(matching: .any)["notification.settings.scheduledCount"]
-        XCTAssertTrue(countLabel.waitForExistence(timeout: 5))
-        XCTAssertTrue(countLabel.label.contains("最多 60 条"))
+        scrollUntilVisible(countLabel, in: app)
+        XCTAssertTrue(countLabel.label.contains("系统上限 60 条"))
 
         // 快速连续切换隐私模式，最终以最后一次为准
         selectNavigationPickerOption(
@@ -317,12 +400,12 @@ final class CreditCardManagerUITests: XCTestCase {
         )
         selectNavigationPickerOption(
             identifier: "notification.settings.privacyMode",
-            option: "显示名称，隐藏金额",
+            option: "仅显示名称",
             in: app
         )
         selectNavigationPickerOption(
             identifier: "notification.settings.privacyMode",
-            option: "隐藏名称和金额",
+            option: "不显示名称和金额",
             in: app
         )
         assertFullyPrivatePreview(
@@ -333,13 +416,13 @@ final class CreditCardManagerUITests: XCTestCase {
         app.navigationBars.buttons.firstMatch.tap()
         XCTAssertTrue(reminderEntry.waitForExistence(timeout: 5))
         reminderEntry.tap()
-        XCTAssertTrue(app.navigationBars["提醒设置"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.navigationBars["通知"].waitForExistence(timeout: 5))
         let previewAgain = app.descendants(matching: .any)["notification.settings.preview"]
-        XCTAssertTrue(previewAgain.waitForExistence(timeout: 5))
+        scrollUntilVisible(previewAgain, in: app)
         assertFullyPrivatePreview(previewAgain.label)
 
         app.navigationBars.buttons.firstMatch.tap()
-        XCTAssertTrue(app.staticTexts["settings.notification.status"].waitForExistence(timeout: 5))
+        XCTAssertTrue(reminderEntry.waitForExistence(timeout: 5))
     }
 
     @MainActor
@@ -349,33 +432,18 @@ final class CreditCardManagerUITests: XCTestCase {
         in app: XCUIApplication
     ) {
         let picker = app.descendants(matching: .any)[identifier]
-        XCTAssertTrue(picker.waitForExistence(timeout: 5), "找不到 \(identifier)")
-        // 可能需要滚动才能看到下方 Picker
-        if !picker.isHittable {
-            app.swipeUp()
-        }
+        scrollUntilVisible(picker, in: app)
         picker.tap()
-        let choice = app.buttons[option].firstMatch.exists
-            ? app.buttons[option].firstMatch
-            : app.staticTexts[option].firstMatch
-        XCTAssertTrue(choice.waitForExistence(timeout: 5), "找不到选项 \(option)")
+        let choice = app.buttons[option].firstMatch
+        XCTAssertTrue(choice.waitForExistence(timeout: 5), "菜单里找不到选项 \(option)")
         choice.tap()
-        // navigationLink Picker 选中后有时仍停在选项页，手动返回
-        if !app.navigationBars["提醒设置"].waitForExistence(timeout: 2) {
-            let back = app.navigationBars.buttons.firstMatch
-            if back.waitForExistence(timeout: 2) {
-                back.tap()
-            }
-        }
-        XCTAssertTrue(
-            app.navigationBars["提醒设置"].waitForExistence(timeout: 5),
-            "选择 \(option) 后应回到提醒设置"
-        )
+        XCTAssertTrue(choice.waitForNonExistence(timeout: 5), "选完 \(option) 菜单应收起")
+        XCTAssertTrue(app.navigationBars["通知"].exists, "菜单选择不应离开通知页")
     }
 
     private func assertFullyPrivatePreview(_ label: String, file: StaticString = #filePath, line: UInt = #line) {
         XCTAssertTrue(
-            label.contains("你有一笔账单即将到期") || label.contains("请打开 App 查看"),
+            label.contains("您有一笔账单即将到期") || label.contains("请打开 App 查看"),
             "完全隐藏模式预览应显示通用文案，实际=\(label)",
             file: file,
             line: line
@@ -411,10 +479,15 @@ final class CreditCardManagerUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "设备本地")).firstMatch.exists)
         app.navigationBars.buttons.firstMatch.tap()
 
+        let backupEntry = app.buttons["settings.backup"]
+        app.swipeDown()
+        scrollToExistence(of: backupEntry, in: app)
+        backupEntry.tap()
         let clearButton = app.buttons["settings.clearData"]
         scrollToExistence(of: clearButton, in: app)
         clearButton.tap()
         XCTAssertTrue(app.staticTexts["确定清空全部本地数据？"].waitForExistence(timeout: 2))
+        XCTAssertTrue(app.alerts.buttons["先导出备份"].exists, "从没备份过时，清空前先给导出备份的机会")
         app.buttons["取消"].tap()
 
         app.tabBars.buttons["待办"].tap()
@@ -496,13 +569,45 @@ final class CreditCardManagerUITests: XCTestCase {
         app.launch()
         completeOnboarding(in: app)
 
-        let fill = app.buttons["dashboard.bill.completeAmount"].firstMatch
+        let fill = app.buttons["dashboard.bill.fillAndPay"].firstMatch
         XCTAssertTrue(fill.waitForExistence(timeout: 5))
         fill.tap()
         XCTAssertTrue(app.descendants(matching: .any)["amount.fill.sheet"].firstMatch.waitForExistence(timeout: 5))
         XCTAssertTrue(app.textFields["bill.fill.amount"].waitForExistence(timeout: 3))
+        XCTAssertTrue(app.buttons["bill.fill.save"].exists)
+        XCTAssertTrue(app.buttons["bill.fill.saveAndPay"].exists)
+        XCTAssertFalse(app.buttons["bill.fill.sameAsLast"].exists, "信用卡不给「和上期一样」")
         XCTAssertFalse(app.textFields["bill.edit.dueDate"].exists)
         XCTAssertFalse(app.datePickers["bill.edit.dueDate"].exists)
+    }
+
+    @MainActor
+    func testFillAndPayFromHomeIsUndoable() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-ui-testing", "-ui-seed-dashboard", "-ui-notifications-authorized"]
+        app.launch()
+        completeOnboarding(in: app)
+
+        let fill = app.buttons["dashboard.bill.fillAndPay"].firstMatch
+        XCTAssertTrue(fill.waitForExistence(timeout: 5))
+        fill.tap()
+        let amount = app.textFields["bill.fill.amount"]
+        XCTAssertTrue(amount.waitForExistence(timeout: 5))
+        // 长辈常带「¥」和千分位输入，要能直接认。
+        amount.typeText("¥3,280")
+        app.buttons["bill.fill.saveAndPay"].tap()
+
+        let toast = app.descendants(matching: .any)["toast"]
+        XCTAssertTrue(toast.waitForExistence(timeout: 5))
+        XCTAssertTrue(toast.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "3,280")).firstMatch.exists)
+        XCTAssertTrue(fill.waitForNonExistence(timeout: 5), "填好并还清后不再是金额待填")
+        app.buttons["toast.undo"].tap()
+
+        // 撤销只撤还款、金额保留：卡片变回「我已还款」。
+        let repay = app.buttons.matching(identifier: "dashboard.bill.repay")
+            .matching(NSPredicate(format: "label CONTAINS %@", "招行信用卡")).firstMatch
+        XCTAssertTrue(repay.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["dashboard.bill.fillAndPay"].exists)
     }
 
     @MainActor
@@ -512,7 +617,8 @@ final class CreditCardManagerUITests: XCTestCase {
         app.launch()
         completeOnboarding(in: app)
         app.tabBars.buttons["账单"].tap()
-        app.buttons.matching(identifier: "bills.row").firstMatch.tap()
+        app.buttons.matching(identifier: "bills.plan.row").firstMatch.tap()
+        app.buttons.matching(identifier: "plan.detail.instance").firstMatch.tap()
         app.buttons["bill.occurrence.edit"].tap()
         let note = app.descendants(matching: .any)["bill.edit.note"].firstMatch
         type(String(repeating: "x", count: 1001), into: note)
@@ -611,13 +717,15 @@ final class CreditCardManagerUITests: XCTestCase {
         completeOnboarding(in: app)
 
         app.tabBars.buttons["账单"].tap()
-        let plansEntry = app.descendants(matching: .any)["bills.plans"].firstMatch
-        XCTAssertTrue(plansEntry.waitForExistence(timeout: 5))
-        plansEntry.tap()
+        func planRow(_ title: String) -> XCUIElement {
+            app.buttons.matching(identifier: "bills.plan.row")
+                .matching(NSPredicate(format: "label BEGINSWITH %@", title)).firstMatch
+        }
 
         // 手机计划详情
-        let phone = app.staticTexts["手机话费"].firstMatch
+        let phone = planRow("手机话费")
         XCTAssertTrue(phone.waitForExistence(timeout: 8))
+        XCTAssertFalse(phone.label.contains("13812348000"), "账单行不能露出完整手机号")
         phone.tap()
 
         let phoneRef = app.descendants(matching: .any)["plan.detail.reference"].firstMatch
@@ -630,7 +738,7 @@ final class CreditCardManagerUITests: XCTestCase {
         app.navigationBars.buttons.firstMatch.tap()
 
         // 保险计划详情
-        let policy = app.staticTexts["保险费"].firstMatch
+        let policy = planRow("保险费")
         XCTAssertTrue(policy.waitForExistence(timeout: 5))
         policy.tap()
         let policyRef = app.descendants(matching: .any)["plan.detail.reference"].firstMatch
@@ -642,19 +750,26 @@ final class CreditCardManagerUITests: XCTestCase {
     }
 
     @MainActor
-    func testFourTabsHistorySearchAndStatisticsConclusion() {
+    func testThreeTabsHistorySearchAndMonthlyDetail() {
         let app = XCUIApplication()
         app.launchArguments = ["-ui-testing", "-ui-seed-dashboard"]
         app.launch()
         completeOnboarding(in: app)
 
-        XCTAssertEqual(app.tabBars.buttons.count, 4)
+        XCTAssertEqual(app.tabBars.buttons.count, 3)
         XCTAssertTrue(app.tabBars.buttons["待办"].exists)
         XCTAssertTrue(app.buttons["dashboard.bill.fillAndPay"].firstMatch.waitForExistence(timeout: 5))
         XCTAssertTrue(app.descendants(matching: .any)["home.section.today"].firstMatch.exists)
 
-        app.tabBars.buttons["统计"].tap()
+        app.buttons["home.statistics"].tap()
+        XCTAssertTrue(app.navigationBars["本月明细"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.descendants(matching: .any)["statistics.conclusion"].waitForExistence(timeout: 5))
+        let screenshot = XCTAttachment(screenshot: app.screenshot())
+        screenshot.name = "本月明细"
+        screenshot.lifetime = .keepAlways
+        add(screenshot)
+        app.navigationBars.buttons.firstMatch.tap()
+        XCTAssertTrue(app.staticTexts["dashboard.outstanding"].waitForExistence(timeout: 5))
 
         app.tabBars.buttons["账单"].tap()
         XCTAssertTrue(app.descendants(matching: .any)["bills.history"].waitForExistence(timeout: 5))
@@ -685,27 +800,27 @@ final class CreditCardManagerUITests: XCTestCase {
 
         let rows = app.buttons.matching(identifier: "bills.row")
         let currentRow = rows.matching(
-            NSPredicate(format: "label CONTAINS %@", "待还")
+            NSPredicate(format: "label CONTAINS %@", "今天到期")
         ).firstMatch
         XCTAssertTrue(currentRow.waitForExistence(timeout: 5))
         currentRow.tap()
 
+        // 「跳过本期」先确认；做完只给一条结果提示，不再弹「好」。
         let skip = app.buttons["bill.occurrence.skip"]
         XCTAssertTrue(skip.waitForExistence(timeout: 5))
         skip.tap()
-        XCTAssertTrue(app.buttons["bill.occurrence.restore"].waitForExistence(timeout: 5))
-        let confirmationAlert = app.alerts["提示"]
-        XCTAssertTrue(confirmationAlert.waitForExistence(timeout: 5))
-        confirmationAlert.buttons["好"].tap()
-        XCTAssertTrue(confirmationAlert.waitForNonExistence(timeout: 5))
-
+        let skipConfirm = app.alerts["跳过本期？"]
+        XCTAssertTrue(skipConfirm.waitForExistence(timeout: 5))
+        XCTAssertTrue(skipConfirm.staticTexts["跳过后本期不再提醒，可在账单详情中恢复。"].exists)
+        skipConfirm.buttons["跳过本期"].tap()
         let restore = app.buttons["bill.occurrence.restore"]
         XCTAssertTrue(restore.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.descendants(matching: .any)["toast"].firstMatch.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.alerts.firstMatch.exists)
+
         restore.tap()
         XCTAssertTrue(app.buttons["bill.occurrence.skip"].waitForExistence(timeout: 5))
-        XCTAssertTrue(confirmationAlert.waitForExistence(timeout: 5))
-        confirmationAlert.buttons["好"].tap()
-        XCTAssertTrue(confirmationAlert.waitForNonExistence(timeout: 5))
+        XCTAssertFalse(app.alerts.firstMatch.exists, "恢复本期不用再点「好」")
 
         let editOccurrence = app.buttons["bill.occurrence.edit"]
         XCTAssertTrue(editOccurrence.waitForExistence(timeout: 5))
@@ -714,14 +829,15 @@ final class CreditCardManagerUITests: XCTestCase {
         app.buttons["取消"].tap()
 
         app.navigationBars.buttons.firstMatch.tap()
-        // 种子的第 2 期是逾期但有还款流水；逾期在列表中优先显示为“已逾期”。
+        // 种子的第 2 期是逾期但有还款记录；逾期在列表中排在前面。
         let paidRow = rows.element(boundBy: 1)
         scrollToExistence(of: paidRow, in: app)
         paidRow.tap()
         let payment = app.descendants(matching: .any)["payment.row"].firstMatch
         scrollToExistence(of: payment, in: app)
-        payment.swipeLeft()
-        let editPayment = app.buttons["编辑"]
+        // 点一下还款记录就能改，左滑仍保留作快捷方式。
+        payment.tap()
+        let editPayment = app.buttons["修改这笔"]
         XCTAssertTrue(editPayment.waitForExistence(timeout: 5))
         editPayment.tap()
         let paymentAmount = app.textFields["payment.edit.amount"]
@@ -739,13 +855,13 @@ final class CreditCardManagerUITests: XCTestCase {
         add(errorScreenshot)
         app.buttons["取消"].tap()
         payment.swipeLeft()
-        app.buttons["编辑"].tap()
+        app.buttons["修改"].tap()
         XCTAssertEqual(paymentAmount.value as? String, originalAmount, "无效金额及取消不能修改还款")
         paymentAmount.tap()
         paymentAmount.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: originalAmount.count) + "2100.25")
         app.buttons["payment.edit.save"].tap()
         XCTAssertTrue(paymentAmount.waitForNonExistence(timeout: 5))
-        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "已还、¥2,100.25")).firstMatch.exists)
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "已还 ¥2,100.25")).firstMatch.exists)
         let savedScreenshot = XCTAttachment(screenshot: app.screenshot())
         savedScreenshot.lifetime = .keepAlways
         add(savedScreenshot)
@@ -768,50 +884,87 @@ final class CreditCardManagerUITests: XCTestCase {
     }
 
     @MainActor
-    func testEmptyStatisticsOffersAddBill() {
+    func testEmptyHomeAddStaysOnTodo() {
         let app = launchCompletedApp(arguments: ["-ui-testing"])
-        app.tabBars.buttons["统计"].tap()
-        XCTAssertTrue(app.descendants(matching: .any)["statistics.empty"].waitForExistence(timeout: 5))
-        let add = app.buttons["添加账单"]
+        XCTAssertTrue(app.descendants(matching: .any)["home.empty"].firstMatch.waitForExistence(timeout: 5))
+        let add = app.buttons["添加第一笔账单"]
         XCTAssertTrue(add.exists)
         add.tap()
         XCTAssertTrue(app.buttons["bill.category.creditCard"].waitForExistence(timeout: 5))
+        app.buttons["bill.add.cancel"].tap()
+        XCTAssertTrue(app.buttons["添加第一笔账单"].waitForExistence(timeout: 5), "取消后仍留在待办")
+        XCTAssertTrue(app.tabBars.buttons["待办"].isSelected)
+    }
+
+    @MainActor
+    func testElderModeKeepsOverdueAndLaterSection() {
+        let app = launchCompletedApp(arguments: [
+            "-ui-testing",
+            "-ui-notifications-authorized",
+            "-ui-seed-dashboard",
+            "-ui-seed-multiple-occurrences"
+        ])
+        app.tabBars.buttons["我的"].tap()
+        let elder = app.switches["settings.elderMode"]
+        scrollUntilVisible(elder, in: app)
+        elder.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5)).tap()
+        wait(for: elder, value: "1")
+
+        app.tabBars.buttons["待办"].tap()
+        // 大字模式只放大不删内容：逾期、7 天内、本月稍后都还在。
+        XCTAssertTrue(app.staticTexts["dashboard.overdue"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["dashboard.overdue"].label.contains("17,500"))
+        let repay = app.buttons["dashboard.bill.repay"].firstMatch
+        XCTAssertTrue(repay.waitForExistence(timeout: 5))
+        XCTAssertGreaterThan(repay.frame.width, app.frame.width * 0.6, "大字模式卡片按钮占满一行")
+        let screenshot = XCTAttachment(screenshot: app.screenshot())
+        screenshot.name = "大字模式首页"
+        screenshot.lifetime = .keepAlways
+        add(screenshot)
+        let later = app.buttons["home.section.later"]
+        // 「本月稍后」是最后一行，贴着标签栏，不能用要求离底部 140pt 的 scrollUntilVisible。
+        for _ in 0..<6 where !(later.exists && later.isHittable) { app.swipeUp() }
+        XCTAssertTrue(later.isHittable)
+        XCTAssertEqual(later.value as? String, "已收起")
+        later.tap()
+        XCTAssertEqual(later.value as? String, "已展开")
     }
 
     @MainActor
     func testCopyPlanOnlyCreatesAfterSaving() {
         let app = launchCompletedApp(arguments: ["-ui-testing", "-ui-seed-multiple-occurrences"])
         app.tabBars.buttons["账单"].tap()
-        app.buttons["bills.plans"].tap()
-        XCTAssertEqual(app.buttons.matching(identifier: "plan.list.row").count, 1)
-        app.buttons.matching(identifier: "plan.list.row").firstMatch.tap()
+        let planRows = app.buttons.matching(identifier: "bills.plan.row")
+        XCTAssertTrue(planRows.firstMatch.waitForExistence(timeout: 5))
+        XCTAssertEqual(planRows.count, 1)
+        planRows.firstMatch.tap()
 
         app.buttons["plan.detail.menu"].tap()
-        app.buttons["复制计划"].tap()
+        app.buttons["复制"].tap()
         let title = app.textFields["plan.form.title"]
         XCTAssertTrue(title.waitForExistence(timeout: 5))
         XCTAssertTrue((title.value as? String)?.contains("副本") == true)
 
         app.navigationBars.buttons.firstMatch.tap()
         app.navigationBars.buttons.firstMatch.tap()
-        XCTAssertEqual(app.buttons.matching(identifier: "plan.list.row").count, 1, "取消复制不得新增计划")
+        XCTAssertTrue(planRows.firstMatch.waitForExistence(timeout: 5))
+        XCTAssertEqual(planRows.count, 1, "取消复制不得新增账单")
 
-        app.buttons.matching(identifier: "plan.list.row").firstMatch.tap()
+        planRows.firstMatch.tap()
         app.buttons["plan.detail.menu"].tap()
-        app.buttons["复制计划"].tap()
+        app.buttons["复制"].tap()
         XCTAssertTrue(app.buttons["plan.form.save"].waitForExistence(timeout: 5))
         app.buttons["plan.form.save"].tap()
         app.navigationBars.buttons.firstMatch.tap()
-        XCTAssertTrue(app.buttons.matching(identifier: "plan.list.row").element(boundBy: 1).waitForExistence(timeout: 8))
+        XCTAssertTrue(planRows.element(boundBy: 1).waitForExistence(timeout: 8))
     }
 
     @MainActor
     func testEmptyPlanListCanStartAddingPlan() {
         let app = launchCompletedApp(arguments: ["-ui-testing"])
         app.tabBars.buttons["账单"].tap()
-        app.buttons["bills.plans"].tap()
-        XCTAssertTrue(app.descendants(matching: .any)["plan.list.empty"].waitForExistence(timeout: 5))
-        app.buttons["添加计划"].tap()
+        XCTAssertTrue(app.descendants(matching: .any)["bills.empty"].firstMatch.waitForExistence(timeout: 5))
+        app.buttons["bills.empty.add"].tap()
         XCTAssertTrue(app.buttons["bill.category.creditCard"].waitForExistence(timeout: 5))
     }
 
@@ -836,6 +989,24 @@ final class CreditCardManagerUITests: XCTestCase {
         let predicate = NSPredicate(format: "value == %@", value)
         let expectation = XCTNSPredicateExpectation(predicate: predicate, object: element)
         XCTAssertEqual(XCTWaiter.wait(for: [expectation], timeout: 5), .completed)
+    }
+
+    /// 表单懒加载：屏幕外的行还没生成。先往下找，找不到再往回找；贴着底部标签栏的行也要滚上来再点。
+    @MainActor
+    private func scrollUntilVisible(_ element: XCUIElement, in app: XCUIApplication) {
+        func visible() -> Bool {
+            element.exists && element.isHittable && element.frame.maxY < app.frame.maxY - 140
+        }
+        var swipes = 0
+        while !visible(), swipes < 4 {
+            app.swipeUp()
+            swipes += 1
+        }
+        while !visible(), swipes < 10 {
+            app.swipeDown()
+            swipes += 1
+        }
+        XCTAssertTrue(element.exists && element.isHittable, "滚动后仍找不到 \(element.identifier)")
     }
 
     @MainActor

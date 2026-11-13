@@ -5,64 +5,86 @@ struct OnboardingView: View {
     let notificationScheduler: NotificationScheduler
     let requestsSystemPermission: Bool
 
+    @AppStorage(ElderMode.key) private var elderMode = false
     @State private var isStarting = false
     @State private var showsQuickCard = false
 
     var body: some View {
-        VStack(spacing: 24) {
-            Spacer()
+        // 开大字后内容会超过一屏，必须能滚，否则小屏手机上按钮被挤出去、进不了 App。
+        GeometryReader { proxy in
+            ScrollView {
+                VStack(spacing: 24) {
+                    Image("AppLogo")
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 80, height: 80)
+                        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                        .shadow(color: .black.opacity(0.14), radius: 10, y: 4)
+                        .accessibilityHidden(true)
 
-            Image("AppLogo")
-                .resizable()
-                .scaledToFit()
-                .frame(width: 96, height: 96)
-                .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
-                .shadow(color: .black.opacity(0.14), radius: 10, y: 4)
-                .accessibilityHidden(true)
+                    VStack(spacing: 8) {
+                        Text(AppIdentity.displayName)
+                            .font(.largeTitle.bold())
+                        Text("账单到期提醒 · 数据仅保存在本机")
+                            .foregroundStyle(.secondary)
+                    }
+                    .multilineTextAlignment(.center)
 
-            Text(AppIdentity.displayName)
-                .font(.largeTitle.bold())
+                    Toggle(isOn: $elderMode) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("大字模式")
+                                .font(.headline)
+                            Text("放大文字和按钮")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(16)
+                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16))
+                    .accessibilityIdentifier("onboarding.elderMode")
 
-            Text("手动记录账单与还款日。数据只保存在这台设备，不会上传。")
-                .multilineTextAlignment(.center)
-                .foregroundStyle(.secondary)
+                    VStack(spacing: 12) {
+                        Label("系统将请求通知权限，请选择「允许」以接收还款提醒", systemImage: "bell.badge")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
 
-            Label(
-                "开启通知后，App 会在还款日前和逾期时提醒你，避免忘还。点「开始使用」后系统会询问是否允许通知。",
-                systemImage: "bell.badge"
-            )
-            .font(.footnote)
-            .foregroundStyle(.secondary)
-            .multilineTextAlignment(.leading)
-            .padding(.horizontal, 8)
+                        Button("添加第一张信用卡") { showsQuickCard = true }
+                            .buttonStyle(PrimaryButtonStyle())
+                            .disabled(isStarting)
+                            .accessibilityIdentifier("onboarding.quickCard")
 
-            Button("开始使用") {
-                start()
+                        Button {
+                            start()
+                        } label: {
+                            Text("暂不添加")
+                                .font(.headline)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.5)
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(isStarting)
+                        .accessibilityIdentifier("onboarding.start")
+                    }
+                }
+                .padding(.horizontal, 24)
+                .padding(.vertical, 32)
+                .frame(maxWidth: 560)
+                .frame(maxWidth: .infinity, minHeight: proxy.size.height)
             }
-            .buttonStyle(.borderedProminent)
-            .frame(minHeight: 44)
-            .disabled(isStarting)
-            .accessibilityIdentifier("onboarding.start")
-
-            Button("先加一张最常还的信用卡") { showsQuickCard = true }
-                .disabled(isStarting)
-                .accessibilityIdentifier("onboarding.quickCard")
-
-            Text("如需应用锁，可随时在「我的」中开启系统设备身份验证（Face ID、Touch ID 或设备密码）。")
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-
-            Spacer()
+            .scrollBounceBehavior(.basedOnSize)
         }
-        .padding(32)
+        .background(Color(.systemGroupedBackground))
         .sheet(isPresented: $showsQuickCard) {
             OnboardingQuickCardSheet(
                 notificationScheduler: notificationScheduler,
                 requestsSystemPermission: requestsSystemPermission
             ) {
                 showsQuickCard = false
-                session.completeOnboarding()
+                // 加卡页点「跳过」时还没问过通知权限：和「先不加，直接进入」一样先问再进。已问过的不会再弹。
+                start()
             }
         }
     }
@@ -71,7 +93,7 @@ struct OnboardingView: View {
         guard !isStarting else { return }
         isStarting = true
         Task {
-            // 用户读过用途说明、主动点「开始使用」后，才请求系统通知权限
+            // 用户读过用途说明、主动点「先不加，直接进入」后，才请求系统通知权限
             if requestsSystemPermission {
                 _ = try? await notificationScheduler.requestPermission()
             }

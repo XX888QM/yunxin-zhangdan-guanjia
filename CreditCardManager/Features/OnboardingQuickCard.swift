@@ -1,14 +1,15 @@
 import SwiftData
 import SwiftUI
+import UIKit
+import UserNotifications
 
-/// 引导页「先加一张最常还的卡」：只问银行、尾号、每月几号还款、每月几号出账，加完告诉用户第一次提醒在什么时候。
+/// 引导页「添加第一张信用卡」：只问银行、尾号、每月几号还款、每月几号出账，加完告诉用户第一次提醒在什么时候。
 struct OnboardingQuickCardSheet: View {
     @Environment(\.modelContext) private var modelContext
+    @Environment(\.openURL) private var openURL
     let notificationScheduler: NotificationScheduler
     let requestsSystemPermission: Bool
     let onFinish: () -> Void
-
-    private static let banks = ["招商银行", "工商银行", "建设银行", "农业银行", "中国银行", "交通银行", "浦发银行", "中信银行"]
 
     @State private var bankName = ""
     @State private var lastFour = ""
@@ -16,78 +17,117 @@ struct OnboardingQuickCardSheet: View {
     @State private var statementDay = 0
     @State private var errorMessage: String?
     @State private var isSaving = false
-    @State private var firstReminder: Date?
+    /// 保存成功后的完成页内容：第一次提醒的说法；通知没开时为 nil，改说不会提醒。
+    @State private var saved: (reminderText: String?, notificationsOff: Bool)?
+    @FocusState private var isTyping: Bool
 
     var body: some View {
         NavigationStack {
             Form {
-                if let firstReminder {
+                if let saved {
                     Section {
                         Label("已添加 \(cardTitle)", systemImage: "checkmark.circle.fill")
-                            .foregroundStyle(.green)
-                        Text("第一次提醒：\(firstReminder.formatted(.dateTime.month().day().weekday().hour().minute().locale(Locale(identifier: "zh-Hans-CN"))))")
-                            .accessibilityIdentifier("onboarding.quick.firstReminder")
-                        Text("还款日当天还会再提醒一次。其他账单可以在「账单」里继续添加。")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(AppStatusColor.paid)
+                        if saved.notificationsOff {
+                            // 点了「不允许」：一条都不会发，不能再写「第一次提醒」。
+                            Text("通知未开启，到期时无法提醒；可在「我的」→「通知」打开")
+                                .foregroundStyle(AppStatusColor.overdue)
+                                .accessibilityIdentifier("onboarding.quick.notificationsOff")
+                            Button("前往设置开启通知") {
+                                guard let url = URL(string: UIApplication.openNotificationSettingsURLString) else { return }
+                                openURL(url)
+                            }
+                            .accessibilityIdentifier("onboarding.quick.openSystemSettings")
+                        } else {
+                            if let reminderText = saved.reminderText {
+                                Text(reminderText)
+                                    .accessibilityIdentifier("onboarding.quick.firstReminder")
+                            }
+                            Text("还款日当天将再次提醒。其他账单可在「账单」中添加。")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
                     }
                 } else {
-                    Section("哪家银行的卡？") {
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack {
-                                ForEach(Self.banks, id: \.self) { bank in
-                                    Button(bank) { bankName = bank }
-                                        .buttonStyle(.bordered)
-                                        .tint(bankName == bank ? .accentColor : .secondary)
-                                }
-                            }
-                        }
-                        TextField("或输入名称，如 招行白金卡", text: $bankName)
+                    Section("发卡银行") {
+                        QuickChoiceGrid(options: QuickChoiceGrid.banks, selected: bankName) { bankName = $0 }
+                        TextField("其他银行", text: $bankName)
+                            .focused($isTyping)
                             .accessibilityIdentifier("onboarding.quick.bank")
                         TextField("卡号后四位（选填）", text: $lastFour)
                             .keyboardType(.numberPad)
+                            .focused($isTyping)
                             .accessibilityIdentifier("onboarding.quick.lastFour")
                     }
                     Section {
-                        Picker("每月几号还款", selection: $dueDay) {
-                            Text("请选择").tag(0)
-                            ForEach(1...31, id: \.self) { Text("\($0) 日").tag($0) }
-                        }
-                        .accessibilityIdentifier("onboarding.quick.dueDay")
-                        Picker("每月几号出账（账单日）", selection: $statementDay) {
-                            Text("不知道，先跳过").tag(0)
-                            ForEach(1...31, id: \.self) { Text("\($0) 日").tag($0) }
-                        }
-                        .accessibilityIdentifier("onboarding.quick.statementDay")
+                        DayOfMonthPicker(title: "还款日", noneLabel: "请选择", day: $dueDay)
+                            .accessibilityIdentifier("onboarding.quick.dueDay")
+                        DayOfMonthPicker(title: "账单日", noneLabel: "未设置", day: $statementDay)
+                            .accessibilityIdentifier("onboarding.quick.statementDay")
                     } footer: {
-                        Text("填了账单日，出账当天会提醒你填本期金额。都能以后再改。")
+                        // 没填出账日就不会有「填金额」提醒，页脚不能许诺。
+                        Text(statementDay > 0
+                             ? "账单日当天将提醒填写本期金额。以上设置可随时修改。"
+                             : "还款日前将按时提醒，金额可稍后填写。以上设置可随时修改。")
                     }
                     if let errorMessage {
-                        Text(errorMessage).foregroundStyle(.red).font(.footnote)
+                        Text(errorMessage)
+                            .foregroundStyle(AppStatusColor.overdue)
+                            .font(.footnote)
+                            .accessibilityIdentifier("onboarding.quick.error")
                     }
                 }
             }
-            .navigationTitle(firstReminder == nil ? "先加一张卡" : "设置好了")
+            .navigationTitle(saved == nil ? "添加信用卡" : "添加完成")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                if firstReminder == nil {
+                if saved == nil {
                     ToolbarItem(placement: .cancellationAction) {
-                        Button("跳过") { onFinish() }.disabled(isSaving)
+                        Button("跳过") { onFinish() }
+                            .disabled(isSaving)
+                            .accessibilityIdentifier("onboarding.quick.skip")
                     }
-                    ToolbarItem(placement: .confirmationAction) {
-                        Button("好了") { save() }
+                }
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("完成") { isTyping = false }
+                    // 打字时底部按钮会被键盘挡住，这里同一个标识的保存按钮顶上。
+                    if saved == nil {
+                        Button(isSaving ? "正在保存…" : "保存") { save() }
+                            .fontWeight(.semibold)
                             .disabled(isSaving)
                             .accessibilityIdentifier("onboarding.quick.save")
                     }
-                } else {
-                    ToolbarItem(placement: .confirmationAction) {
-                        Button("开始使用") { onFinish() }
-                            .accessibilityIdentifier("onboarding.quick.done")
-                    }
                 }
+            }
+            // 真机键盘上方浮着「完成」，会压住底部按钮：打字时改用键盘上方的保存按钮。
+            .safeAreaInset(edge: .bottom) {
+                if !isTyping { bottomBar }
             }
         }
         .interactiveDismissDisabled(isSaving)
+    }
+
+    private var bottomBar: some View {
+        VStack(spacing: 8) {
+            if saved == nil {
+                Text("保存后系统将请求通知权限，请选择「允许」，否则无法收到提醒")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                Button(isSaving ? "正在保存…" : "保存") { save() }
+                    .buttonStyle(PrimaryButtonStyle())
+                    .disabled(isSaving)
+                    .accessibilityIdentifier("onboarding.quick.save")
+            } else {
+                Button("进入首页") { onFinish() }
+                    .buttonStyle(PrimaryButtonStyle())
+                    .accessibilityIdentifier("onboarding.quick.done")
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .background(Color(.systemGroupedBackground))
     }
 
     private var cardTitle: String {
@@ -98,11 +138,11 @@ struct OnboardingQuickCardSheet: View {
     private func save() {
         errorMessage = nil
         guard !bankName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            errorMessage = "请选择或输入银行"
+            errorMessage = "请选择或填写发卡银行"
             return
         }
         guard dueDay > 0 else {
-            errorMessage = "请选择每月几号还款"
+            errorMessage = "请选择还款日"
             return
         }
         let reference: String?
@@ -113,9 +153,11 @@ struct OnboardingQuickCardSheet: View {
             errorMessage = (error as? LocalizedError)?.errorDescription ?? "请检查输入"
             return
         }
-        let calendar = Calendar.current
-        let today = calendar.startOfDay(for: Date())
-        let startDate = Self.nextDate(day: dueDay, onOrAfter: today, calendar: calendar)
+        isTyping = false
+        let firstDue = DayOfMonth.nextDate(day: dueDay, onOrAfter: Date(), calendar: .current)
+        // 本月没有这一天（11 月选 31 号）：首期是月底，规则锚点放到上一个有 31 号的月份并跳过它。
+        let anchor = DayOfMonth.ruleAnchor(day: dueDay, firstDue: firstDue, intervalMonths: 1, calendar: .current)
+        let startDate = anchor?.date ?? firstDue
         let plan = BillPlan(
             title: cardTitle,
             kind: .creditCard,
@@ -137,7 +179,8 @@ struct OnboardingQuickCardSheet: View {
         Task {
             defer { isSaving = false }
             do {
-                try BillPlanCoordinator(modelContext: modelContext).installNewPlan(plan, asOf: Date())
+                try BillPlanCoordinator(modelContext: modelContext)
+                    .installNewPlan(plan, asOf: Date(), skipPastPeriods: anchor != nil)
             } catch {
                 errorMessage = "保存失败，请稍后重试。"
                 return
@@ -145,26 +188,16 @@ struct OnboardingQuickCardSheet: View {
             if requestsSystemPermission {
                 _ = try? await notificationScheduler.requestPermission()
             }
-            _ = await NotificationCoordinator(modelContext: modelContext, scheduler: notificationScheduler).reconcile()
-            let first = plan.bills.filter(\.isOpen).min { $0.dueDate < $1.dueDate }
-            firstReminder = first.flatMap { bill in
-                notificationScheduler.plans(for: BillReminderSnapshot(bill: bill)).map(\.fireDate).min()
-            } ?? first?.dueDate
+            let report = await NotificationCoordinator(modelContext: modelContext, scheduler: notificationScheduler).reconcile()
+            let isAuthorized = await notificationScheduler.authorizationStatus().isAuthorized
+            if report.failedOnlyForAuthorization || !isAuthorized {
+                saved = (nil, true)
+                return
+            }
+            let reminderText = notificationScheduler.firstReminderDate(for: plan).map { first in
+                NotificationScheduler.firstReminderText(first, due: plan.bills.map(\.dueDate).min() ?? firstDue)
+            }
+            saved = (reminderText, false)
         }
-    }
-
-    /// 今天或以后第一个真正有「day 号」的日期：首期日期决定以后每月按几号生成，
-    /// 不能把 31 号压成 2 月 28 日，否则以后每月都提前。
-    static func nextDate(day: Int, onOrAfter today: Date, calendar: Calendar) -> Date {
-        for monthOffset in 0...12 {
-            guard let month = calendar.date(byAdding: .month, value: monthOffset, to: today),
-                  let start = calendar.date(from: calendar.dateComponents([.year, .month], from: month)),
-                  let length = calendar.range(of: .day, in: .month, for: start)?.count,
-                  day <= length,
-                  let date = calendar.date(byAdding: .day, value: day - 1, to: start),
-                  date >= today else { continue }
-            return date
-        }
-        return today
     }
 }

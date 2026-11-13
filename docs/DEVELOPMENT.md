@@ -11,7 +11,7 @@
 | UI / 数据 | SwiftUI / SwiftData |
 | 系统能力 | UserNotifications / LocalAuthentication / WidgetKit / App Groups |
 | Bundle ID | `com.yunxin.creditcardmanager` |
-| 版本 | `1.0.11 (17)` |
+| 版本 | `1.0.12 (18)` |
 | 设备方向 | iPhone 竖屏 |
 
 除 Apple 系统框架外，项目没有第三方运行时或测试依赖。`project.yml` 是工程配置的事实来源，显式固定 Xcode 版本、工程格式和中文产品名，避免不同 XcodeGen 默认值产生无关工程差异；生成的 `CreditCardManager.xcodeproj` 一并纳入 Git，方便直接打开。
@@ -76,7 +76,7 @@ bash Scripts/ci.sh --static-only  # 只跑不依赖 xcodebuild 的静态检查
 bash Scripts/ci.sh --self-test    # 只跑脚本级自测（pbxproj 规范化与目录比对组件）
 ```
 
-模拟器选择：设 `SIM_UDID` 可显式指定某台模拟器；未设置时自动选中最新可用 iOS Runtime 上的 iPhone。用 `XCODEGEN` 指定 xcodegen 可执行文件、`DIFF_BASE` 指定 `git diff --check` 的基线 commit。GitHub Actions（`.github/workflows/ci.yml`）固定使用 GitHub 托管 `macos-26` 与 `/Applications/Xcode_26.6.app`，每次都跑完整脚本，不依赖自托管 runner 或仓库变量。工作流成功才表示完整构建与测试通过；`--smoke`、`--static-only` 只用于本地快速反馈，不能代替完整结果。
+模拟器选择：设 `SIM_UDID` 可显式指定某台模拟器；未设置时自动选中最新可用 iOS Runtime 上的 iPhone。用 `XCODEGEN` 指定 xcodegen 可执行文件、`DIFF_BASE` 指定 `git diff --check` 的基线 commit。GitHub Actions（`.github/workflows/ci.yml`）固定使用 GitHub 托管 `macos-26` 与 `/Applications/Xcode_26.6.app`，每次都跑完整脚本，不依赖自托管 runner 或仓库变量。该工作流已于 2026-10-22 手动停用（账户付款问题，恢复用 `gh workflow enable CI`），停用期间以本机 iOS 27 模拟器全量单元 + UI 测试和 YunXin 真机全量单元测试作为发版门槛；`--smoke`、`--static-only` 只用于本地快速反馈，不能代替完整结果。
 
 日常调试推荐在 Xcode 中选择 `CreditCardManager` scheme 后运行。首次启动会请求通知权限；Face ID 仅在用户选择开启时触发身份验证。模拟器可测试界面和数据流程，Face ID、锁屏通知和后台交付应在真机复核。
 
@@ -168,9 +168,9 @@ sips -g pixelWidth -g pixelHeight -g format -g hasAlpha -g space \
 
 ```text
 CreditCardManager/
-  App/          App 入口、首次引导/锁定状态和三标签根界面
+  App/          App 入口、首次引导/锁定状态和三标签根界面（待办 / 账单 / 我的）
   Domain/       金额、状态、日期和表单校验规则
-  Features/     账单仪表盘、统计、账单表单/计划、我的与隐私界面
+  Features/     待办、本月明细、账单列表/账单详情/单期详情、账单表单、我的（通知 / 备份与恢复）与隐私界面
   Models/       SwiftData 模型
   Resources/    App Icon、AccentColor 和 PrivacyInfo.xcprivacy
   Services/     本地通知调度和 Face ID 应用锁
@@ -185,21 +185,21 @@ project.yml                XcodeGen 工程定义
 ## 8. 数据、通知和权限约定
 
 - 金额统一使用 `Decimal`，首版仅按人民币汇总。
-- SwiftData 当前使用 `AppSchemaV4`，通过 `AppSchemaMigrationPlan` 从 V1 经 V1.5 / V2 / V3 迁移到 V4；禁止删除旧 Store、失败后新建空库或要求用户重录。
+- SwiftData 当前使用 `AppSchemaV5`，通过 `AppSchemaMigrationPlan` 从 V1 经 V1.5 / V2 / V3 / V4 迁移到 V5（1.0.12 未改 Schema）；禁止删除旧 Store、失败后新建空库或要求用户重录。
 - `Bill` 表示独立账期实例。计划账期唯一键为 `<plan UUID>:<occurrenceIndex>`；无计划旧账单为 `legacy:<bill UUID>`。`scheduledDueDate` 是规则原始日期，`dueDate` 是用户可编辑的实际日期。
 - 周期对账会补齐规则生效日起至今天的全部账期，并保留最近一个未来账期。计划编辑只替换纯净未来账期，不改历史、逾期、已还款、已编辑或跳过账期。
 - 账单状态由金额和日期实时计算；首页所有待还金额统一使用 `BillRules.remaining(amount:paid:)`。
-- 到期提醒标识遵循 `ccm.bill.<UUID>.day.<offset>`。待补催填为 `fill.0`/`fill.1`/`fill.3`（需 `CreditCard.statementDay`）。逾期提醒按全局频率使用稳定 token：`od1`（每天一次）、`od2`（每两天一次）、`od3`（每天三次）；关闭逾期则不产生逾期标识。
-- 延后提醒使用 `ccm.snooze.<UUID>`，不参与账单提醒的公平排序，但会占用待发容量；账单还清或删除时必须一并精确清理。
+- 到期提醒标识遵循 `ccm.bill.<UUID>.day.<offset>`。待补催填为 `fill.0`/`fill.1`/`fill.3`（需 `CreditCard.statementDay`）。逾期提醒按全局频率使用稳定 token：`od1`（每天一次）、`od2`（每两天一次）、`od3`（每天三次）；选「关闭」则不产生逾期标识。
+- 延后提醒使用 `ccm.snooze.<UUID>`，1.0.12 起是写死送达时刻的日历触发器（「通知」页可列出准确时间）；不参与账单提醒的公平排序，但会占用待发容量；账单还清或删除时必须一并精确清理。
 - 主 App 与 Widget 都必须带 `group.com.yunxin.creditcardmanager` entitlement；新增机器或发版前用 `-allowProvisioningUpdates` 刷新两个 target 的 profile，并核对签名 entitlements。Widget 不得直接读取或迁移生产 SwiftData Store，只读未来 35 天候选快照并按日筛选 7 天窗口。
 - 本地通知采用差量对账：`NotificationScheduler.reconcile` 只处理 `ccm.bill.` 前缀，比较 identifier/标题/正文/触发时间后分类 unchanged / new / changed / stale；通常先 add/upsert，再删 stale；容量不足时先确认腾位，新增失败或未入队时恢复被腾位和覆盖的旧请求并报告。普通 reconcile **禁止** `removeAllPending`。
 - 待发上限 60 条，由 `NotificationPlanAllocator` 公平分配：先每账单一条，再轮询到期前提醒，最后轮询逾期；输入相同结果稳定。
 - 全局偏好 `NotificationPreferences`（UserDefaults）：默认逾期「每天一次」、隐私「显示名称隐藏金额」。设置变更后立即差量重排。
 - 通知权限请求提醒、声音和角标；角标只显示逾期与今天到期的笔数。
-- 通知拒绝不影响记账；用户可在设置页跳转系统设置。
+- 通知拒绝不影响记账；待办页提示条和「我的 → 通知」页都可跳转系统设置。只因未授权导致的对账失败（`failedOnlyForAuthorization`）不弹「提醒未生效」。
 - 单测重点：`CreditCardManagerTests/NotificationSchedulerTests`（频率、隐私、公平分配、差量同步、并发 cancel）。
 - Face ID 是可选应用锁，不用于支付或登录。
-- 删除账单时先成功保存数据库变更，再取消对应本地通知；清空全部数据成功后清 Widget 缓存和本 App 全部待发/已投递通知。保存失败不提前删除提醒。
+- 删除账单（`BillDeletion`）或整个计划（`BillPlanDeletion`）时先成功保存数据库变更，再取消对应本地通知；清空全部数据成功后清 Widget 缓存和本 App 全部待发/已投递通知。保存失败不提前删除提醒。
 
 ## 9. 常见问题
 
@@ -221,4 +221,4 @@ UI 测试每次启动都会重置专用 UserDefaults suite，并使用内存数�
 
 ### 本地通知没有按预期显示
 
-先在设置页确认通知权限和提醒设置，再创建一笔临近到期的测试账单验证。专注模式、通知摘要、系统通知设置和用户修改系统时间都可能影响显示；本地通知属于 iOS 尽力交付，不应承诺绝对准时。
+先在「我的 → 通知」确认通知权限、横幅设置和「待发送的提醒」，再创建一笔临近到期的测试账单验证。专注模式、通知摘要、系统通知设置和用户修改系统时间都可能影响显示；本地通知属于 iOS 尽力交付，不应承诺绝对准时。

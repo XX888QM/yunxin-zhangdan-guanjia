@@ -715,13 +715,36 @@ enum NotificationLifecycle {
             modelContext: modelContext,
             scheduler: scheduler
         ).reconcile()
-        if !report.isSuccessful, userMessage == nil {
-            userMessage = "部分提醒未同步，请在「我的」→「提醒设置」中重新同步。"
+        // 只是通知没开：首页已有「通知已关闭/未开启」提示条，通知页这时也没有「重新安排提醒」，不再每次回前台都弹。
+        if !report.isSuccessful, !report.failedOnlyForAuthorization, userMessage == nil {
+            userMessage = "部分提醒未能安排，请前往「我的」→「通知」，点击「重新安排提醒」。"
         } else if userMessage == nil,
                   shouldShowCapacityWarning?(report) ?? scheduler.shouldPresentCapacityWarning(for: report) {
             userMessage = report.capacityDescription
         }
         return userMessage
+    }
+
+    /// 单期改完金额后：账期补齐失败也照样对账通知（否则「请填金额」的催填还留在待发队列里），
+    /// 返回给弹层显示的提示；nil = 都好了，或者只是通知没开（首页已有提示），可以直接关掉弹层。
+    static func reconcileAfterBillSave(
+        modelContext: ModelContext,
+        scheduler: NotificationScheduler
+    ) async -> String? {
+        var planFailed = false
+        do {
+            try BillPlanCoordinator(modelContext: modelContext).reconcile()
+        } catch {
+            Logger.persistence.error(
+                "保存后周期账期对账失败: \(String(describing: error), privacy: .public)"
+            )
+            planFailed = true
+        }
+        let report = await NotificationCoordinator(modelContext: modelContext, scheduler: scheduler).reconcile()
+        if planFailed { return "已保存，但账单更新失败，请重开 App 后再试。" }
+        if scheduler.shouldPresentCapacityWarning(for: report) { return "已保存，但\(report.capacityDescription)" }
+        if report.isSuccessful || report.failedOnlyForAuthorization { return nil }
+        return "已保存，但提醒未生效，请稍后重试。"
     }
 }
 
@@ -730,6 +753,58 @@ private extension Logger {
         subsystem: "com.yunxin.creditcardmanager",
         category: "Persistence"
     )
+}
+
+/// 「通知」页把新的默认提醒套到已有账单：只改在用计划的提前天数和提醒时间，一次保存；
+/// 失败先 rollback 再把内存里的值改回去（rollback 不还原属性编辑），成功后由调用方只做通知对账。
+@MainActor
+enum PlanReminderBulkUpdate {
+    static func plansNeedingUpdate(_ plans: [BillPlan], offset: Int, hour: Int, minute: Int) -> [BillPlan] {
+        plans.filter { plan in
+            plan.isActive
+                && (plan.reminderOffsets != mergedOffsets(plan.reminderOffsets, offset: offset)
+                    || plan.reminderHour != hour || plan.reminderMinute != minute)
+        }
+    }
+
+    /// 和账单表单同一条规则：最早一次改成新的提前天数，原来更晚的几次（如提前 3 天、1 天）保留，不把多次提醒压成一次。
+    static func mergedOffsets(_ old: [Int], offset: Int) -> [Int] {
+        Set([offset]).union(old.sorted(by: >).dropFirst().filter { $0 < offset }).sorted(by: >)
+    }
+
+    /// 返回实际改动的计划数。
+    @discardableResult
+    static func apply(
+        offset: Int,
+        hour: Int,
+        minute: Int,
+        to plans: [BillPlan],
+        modelContext: ModelContext,
+        save: (() throws -> Void)? = nil
+    ) throws -> Int {
+        let targets = plansNeedingUpdate(plans, offset: offset, hour: hour, minute: minute)
+        guard !targets.isEmpty else { return 0 }
+        let previous = targets.map { ($0, $0.reminderOffsetsRaw, $0.reminderHour, $0.reminderMinute) }
+        for plan in targets {
+            plan.reminderOffsetsRaw = mergedOffsets(plan.reminderOffsets, offset: offset)
+                .map(String.init).joined(separator: ",")
+            plan.reminderHour = hour
+            plan.reminderMinute = minute
+        }
+        do {
+            if let save { try save() } else { try modelContext.save() }
+        } catch {
+            modelContext.rollback()
+            // 只改回仍不一致的字段：系统已经还原的不再写，免得把上下文重新标脏。
+            for (plan, raw, oldHour, oldMinute) in previous {
+                if plan.reminderOffsetsRaw != raw { plan.reminderOffsetsRaw = raw }
+                if plan.reminderHour != oldHour { plan.reminderHour = oldHour }
+                if plan.reminderMinute != oldMinute { plan.reminderMinute = oldMinute }
+            }
+            throw error
+        }
+        return targets.count
+    }
 }
 
 @MainActor

@@ -15,7 +15,7 @@ enum OverdueReminderFrequency: String, CaseIterable, Sendable, Equatable {
         switch self {
         case .dailyOnce: "每天一次"
         case .everyOtherDay: "每两天一次"
-        case .threeTimesDaily: "每天三次"
+        case .threeTimesDaily: "每天三次（9:00、12:00、20:00）"
         case .off: "关闭"
         }
     }
@@ -40,9 +40,14 @@ enum NotificationPrivacyMode: String, CaseIterable, Sendable, Equatable {
     var title: String {
         switch self {
         case .full: "显示名称和金额"
-        case .hideAmount: "显示名称，隐藏金额"
-        case .hideNameAndAmount: "隐藏名称和金额"
+        case .hideAmount: "仅显示名称"
+        case .hideNameAndAmount: "不显示名称和金额"
         }
+    }
+
+    /// 是否比 `other` 藏得更多（按 allCases 顺序：显示全部 < 隐藏金额 < 隐藏名称和金额）。
+    func hidesMore(than other: NotificationPrivacyMode) -> Bool {
+        (Self.allCases.firstIndex(of: self) ?? 0) > (Self.allCases.firstIndex(of: other) ?? 0)
     }
 }
 

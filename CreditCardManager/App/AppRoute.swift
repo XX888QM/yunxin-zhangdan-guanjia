@@ -4,7 +4,6 @@ import Observation
 enum AppTab: Hashable {
     case todo
     case bills
-    case statistics
     case profile
 }
 

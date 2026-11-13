@@ -15,24 +15,22 @@ final class DeviceSystemIntegrationUITests: XCTestCase {
         try requireOptedInPhysicalDevice()
 
         let app = launchNormalAppOnSettings()
+        app.buttons["settings.defaultReminder"].tap()
+        XCTAssertTrue(app.navigationBars["通知"].waitForExistence(timeout: 5))
         let status = app.staticTexts["settings.notification.status"]
         let deniedStatus = app.staticTexts["settings.notification.denied"]
         if !status.waitForExistence(timeout: 5) {
             XCTAssertTrue(deniedStatus.waitForExistence(timeout: 2))
             throw XCTSkip("系统通知权限未开启；测试不会修改系统权限。当前状态：\(deniedStatus.label)")
         }
-        guard status.label.contains("已开启") || status.label.contains("临时")
-                || status.label.contains("本次开启") else {
+        guard status.label.contains("已开启") || status.label.contains("临时授权") else {
             throw XCTSkip("系统通知权限不是已授权状态；测试不会修改系统权限。当前状态：\(status.label)")
         }
 
         app.buttons["settings.notification.test"].tap()
-        let success = app.alerts.staticTexts.matching(
-            NSPredicate(format: "label CONTAINS %@", "测试提醒已安排")
-        ).firstMatch
+        let success = app.staticTexts["settings.notification.testResult"]
         XCTAssertTrue(success.waitForExistence(timeout: 5))
-        XCTAssertTrue(success.label.contains("测试提醒已安排"), success.label)
-        app.alerts.buttons["好"].tap()
+        XCTAssertTrue(success.label.contains("测试通知已安排"), success.label)
         // 真实送达由宿主测试 testRealDeviceReceivesRecentlyScheduledReminder
         // 读取本 App 的系统投递记录验证，不依赖用户是否启用了横幅。
         XCUIDevice.shared.press(.home)
@@ -43,6 +41,7 @@ final class DeviceSystemIntegrationUITests: XCTestCase {
         try requireOptedInPhysicalDevice()
 
         let app = launchNormalAppOnSettings()
+        openBackupPage(in: app)
         let history = app.staticTexts["settings.backup.lastSuccess"]
         XCTAssertTrue(history.waitForExistence(timeout: 5))
         let before = history.label
@@ -114,15 +113,14 @@ final class DeviceSystemIntegrationUITests: XCTestCase {
         app.alerts.buttons["好"].tap()
         XCTAssertTrue(history.waitForExistence(timeout: 5))
         let after = history.label
-        let expectedTimes = [saveStartedAt, Date()].map {
-            $0.formatted(date: .abbreviated, time: .shortened)
-        }
+        let expectedTimes = [saveStartedAt, Date()].map(monthDayTime)
         XCTAssertTrue(expectedTimes.contains(where: { after.contains($0) }),
                       "成功时间应是本次导出时间：\(after)")
 
         app.terminate()
         app.launch()
         app.tabBars.buttons["我的"].tap()
+        openBackupPage(in: app)
         let relaunchedHistory = app.staticTexts["settings.backup.lastSuccess"]
         XCTAssertTrue(relaunchedHistory.waitForExistence(timeout: 5))
         XCTAssertEqual(relaunchedHistory.label, after, "重启后应保留本机上次成功导出时间")
@@ -150,6 +148,20 @@ final class DeviceSystemIntegrationUITests: XCTestCase {
         app.launch()
         app.tabBars.buttons["我的"].tap()
         return app
+    }
+
+    @MainActor
+    private func openBackupPage(in app: XCUIApplication) {
+        let entry = app.buttons["settings.backup"]
+        XCTAssertTrue(entry.waitForExistence(timeout: 5))
+        entry.tap()
+        XCTAssertTrue(app.navigationBars["备份与恢复"].waitForExistence(timeout: 5))
+    }
+
+    /// 与 App 内「上次备份：11月10日 21:30」同一写法。
+    private func monthDayTime(_ date: Date) -> String {
+        let parts = Calendar.current.dateComponents([.month, .day, .hour, .minute], from: date)
+        return String(format: "%d月%d日 %02d:%02d", parts.month ?? 0, parts.day ?? 0, parts.hour ?? 0, parts.minute ?? 0)
     }
 
 }

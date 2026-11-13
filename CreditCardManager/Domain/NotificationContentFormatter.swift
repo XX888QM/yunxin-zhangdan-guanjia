@@ -38,9 +38,9 @@ enum NotificationContentFormatter {
         case .graceLastDay:
             switch privacy {
             case .full, .hideAmount:
-                return ("宽限期最后一天", "\(billName) 今天是宽限期最后一天，请尽快还款，还完点「已还清」")
+                return ("宽限期最后一天", "\(billName) 今日为宽限期最后一天，请尽快还款。")
             case .hideNameAndAmount:
-                return ("账单提醒", "你有一笔账单今天宽限期结束，请打开 App 查看")
+                return ("账单提醒", "您有一笔账单今日宽限期届满，请打开 App 查看。")
             }
         case .overdue(let days):
             return overdue(
@@ -74,13 +74,13 @@ enum NotificationContentFormatter {
         privacy: NotificationPrivacyMode
     ) -> (title: String, body: String) {
         guard privacy == .full else {
-            return ("账单提醒", "你有一笔账单待处理，请打开 App 查看")
+            return ("账单提醒", "您有一笔账单待处理，请打开 App 查看。")
         }
         return (sourceTitle, sourceBody)
     }
 
     private static func amountPhrase(remaining: Decimal, amountPending: Bool) -> String? {
-        if amountPending { return "金额待填写" }
+        if amountPending { return "金额待填" }
         if remaining <= 0 { return nil }
         // 不显示无意义的 ¥0；金额用十进制字符串，避免科学计数
         return "待缴¥\(NSDecimalNumber(decimal: remaining).stringValue)"
@@ -89,9 +89,9 @@ enum NotificationContentFormatter {
     /// 锁屏一眼能分清轻重：今天/明天/还有几天。
     private static func preDueTitle(daysUntil: Int?) -> String {
         switch daysUntil {
-        case 0: "今天要还"
-        case 1: "明天要还"
-        case let days? where days > 1: "还有\(days)天到期"
+        case 0: "今日到期"
+        case 1: "明日到期"
+        case let days? where days > 1: "\(days)天后到期"
         default: "账单到期提醒"
         }
     }
@@ -119,7 +119,7 @@ enum NotificationContentFormatter {
         case .hideAmount:
             return (title, "\(billName) \(month)月\(day)日到期")
         case .hideNameAndAmount:
-            return ("账单提醒", "你有一笔账单即将到期，请打开 App 查看")
+            return ("账单提醒", "您有一笔账单即将到期，请打开 App 查看。")
         }
     }
 
@@ -135,15 +135,15 @@ enum NotificationContentFormatter {
             let amount = amountPhrase(remaining: remainingAmount, amountPending: amountPending)
             let body: String
             if let amount {
-                body = "\(billName) 已过还款日\(days)天（\(amount)），还完点「已还清」就不再提醒"
+                body = "\(billName) 已逾期\(days)天（\(amount)），请尽快还款。"
             } else {
-                body = "\(billName) 已过还款日\(days)天，还完点「已还清」就不再提醒"
+                body = "\(billName) 已逾期\(days)天，请尽快还款。"
             }
             return ("账单已逾期", body)
         case .hideAmount:
-            return ("账单已逾期", "\(billName) 已过还款日\(days)天，还完点「已还清」就不再提醒")
+            return ("账单已逾期", "\(billName) 已逾期\(days)天，请尽快还款。")
         case .hideNameAndAmount:
-            return ("账单提醒", "你有一笔账单已逾期，请打开 App 查看")
+            return ("账单提醒", "您有一笔账单已逾期，请打开 App 查看。")
         }
     }
 
@@ -155,14 +155,14 @@ enum NotificationContentFormatter {
         switch privacy {
         case .full, .hideAmount:
             if chase == 0 {
-                return ("账单已出账", "\(billName) 本期账单已出，请填写金额")
+                return ("账单已出账", "\(billName) 本期账单已出，请填写金额。")
             }
-            return ("催填账单金额", "\(billName) 金额还没填，请打开 App 补上")
+            return ("待填写账单金额", "\(billName) 本期金额尚未填写，请打开 App 填写。")
         case .hideNameAndAmount:
             if chase == 0 {
-                return ("账单提醒", "你有一笔账单已出账，请打开 App 填写金额")
+                return ("账单提醒", "您有一笔账单已出账，请打开 App 填写金额。")
             }
-            return ("账单提醒", "你有一笔账单金额未填，请打开 App 查看")
+            return ("账单提醒", "您有一笔账单金额尚未填写，请打开 App 查看。")
         }
     }
 
@@ -172,20 +172,20 @@ enum NotificationContentFormatter {
         occasion: Occasion,
         privacy: NotificationPrivacyMode
     ) -> (String, String) {
-        let name = privacy == .hideNameAndAmount ? "你有一项事项" : billName
+        let name = privacy == .hideNameAndAmount ? "您有一项事项" : billName
         switch occasion {
         case .preDue(let month, let day, let daysUntil):
             let title = switch daysUntil {
-            case 0: "今天到期"
-            case 1: "明天到期"
-            case let days? where days > 1: "还有\(days)天到期"
+            case 0: "今日到期"
+            case 1: "明日到期"
+            case let days? where days > 1: "\(days)天后到期"
             default: "到期提醒"
             }
-            return (title, "\(name) \(month)月\(day)日到期，办完点「已办」")
+            return (title, "\(name) \(month)月\(day)日到期。")
         case .overdue(let days):
-            return ("事项已过期", "\(name) 已过期\(days)天，办完点「已办」就不再提醒")
+            return ("已逾期", "\(name) 已逾期\(days)天，请尽快办理。")
         case .graceLastDay, .fillAmount, .test:
-            return ("到期提醒", "\(name) 待办理，请打开 App 查看")
+            return ("到期提醒", "\(name) 待办理，请打开 App 查看。")
         }
     }
 
@@ -196,7 +196,7 @@ enum NotificationContentFormatter {
         case .hideAmount:
             return ("还款提醒测试", "云鑫账单管家测试提醒")
         case .hideNameAndAmount:
-            return ("账单提醒", "你有一条账单提醒")
+            return ("账单提醒", "您有一条账单提醒。")
         }
     }
 }

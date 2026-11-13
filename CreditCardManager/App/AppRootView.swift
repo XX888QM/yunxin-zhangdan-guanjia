@@ -44,6 +44,7 @@ struct AppRootView: View {
     private let navigation: AppNavigationModel
 
     @AppStorage(AppTheme.storageKey) private var appTheme = AppTheme.system.rawValue
+    @AppStorage(ElderMode.key) private var elderMode = false
 
     private let notificationScheduler: NotificationScheduler
     private let requestsSystemPermission: Bool
@@ -111,6 +112,12 @@ struct AppRootView: View {
                 lockView
             }
         }
+        // 大字模式只改字号下限，必须是不带条件分支的修饰符：`if` 会换掉子树身份，
+        // 触发下面 scenePhase 的 initial onChange 重放（重复对账、自动弹 Face ID、丢导航栈）。
+        // 这个修饰符到 sheet / fullScreenCover 就断了，弹层靠 applyElderTextSize() 的场景级覆盖。
+        .dynamicTypeSize(elderMode ? .xxLarge ... .accessibility5 : .xSmall ... .accessibility5)
+        // iOS 26 起带边框按钮默认是胶囊形，全 App 统一改成小圆角矩形。
+        .buttonBorderShape(.roundedRectangle(radius: 10))
         .environment(\.locale, Locale(identifier: "zh-Hans-CN"))
         .environmentObject(autoBackup)
         .preferredColorScheme(AppTheme(rawValue: appTheme)?.colorScheme ?? nil)
@@ -127,6 +134,10 @@ struct AppRootView: View {
         .onChange(of: scenePhase, initial: true) { _, newPhase in
             handleScenePhase(newPhase)
         }
+        .onChange(of: elderMode) { applyElderTextSize() }
+        .onReceive(NotificationCenter.default.publisher(for: UIContentSizeCategory.didChangeNotification)) { _ in
+            applyElderTextSize()
+        }
         .onReceive(NotificationCenter.default.publisher(for: PrivacyShieldTestTrigger.showNotification)) { _ in
             guard enableWindowShieldTestTrigger else { return }
             presentWindowShieldIfPossible()
@@ -141,6 +152,7 @@ struct AppRootView: View {
         if let scene {
             if hostWindowScene !== scene {
                 hostWindowScene = scene
+                applyElderTextSize()
             }
             if shouldShowWindowShield(for: scenePhase) {
                 privacyWindow.show(on: scene)
@@ -187,6 +199,8 @@ struct AppRootView: View {
             presentWindowShieldIfPossible()
             if appLock.isAuthenticating {
                 unlockPrompt.noteLockedDueToLifecycle(isAuthenticationPanel: true)
+            } else if notificationScheduler.isRequestingAuthorization {
+                // App 自己弹出的系统通知权限框：只挂遮罩，不锁；进后台仍照常锁定。
             } else {
                 cancelUnlock()
                 session.sceneDidBecomeInactive()
@@ -215,6 +229,18 @@ struct AppRootView: View {
             if case .succeeded = outcome {
                 session.recordSuccessfulBackup(at: now)
             }
+        }
+    }
+
+    /// 大字模式覆盖到弹层：在窗口场景上把系统字号抬到至少 xxLarge（系统本来更大就沿用系统），关掉时移除覆盖。
+    /// 只改 trait，不换视图身份。
+    private func applyElderTextSize() {
+        guard let scene = hostWindowScene else { return }
+        if elderMode {
+            let system = UIApplication.shared.preferredContentSizeCategory
+            scene.traitOverrides.preferredContentSizeCategory = system < .extraExtraLarge ? .extraExtraLarge : system
+        } else if scene.traitOverrides.contains(UITraitPreferredContentSizeCategory.self) {
+            scene.traitOverrides.remove(UITraitPreferredContentSizeCategory.self)
         }
     }
 
@@ -347,13 +373,6 @@ struct RootTabView: View {
                         .accessibilityIdentifier("tab.bills")
                 }
                 .tag(AppTab.bills)
-
-            StatisticsView()
-                .tabItem {
-                    Label("统计", systemImage: "chart.bar")
-                        .accessibilityIdentifier("tab.statistics")
-                }
-                .tag(AppTab.statistics)
 
             SettingsView(
                 session: session,

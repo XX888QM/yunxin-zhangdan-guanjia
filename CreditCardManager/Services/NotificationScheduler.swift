@@ -24,12 +24,15 @@ protocol NotificationCenterClient: Sendable {
     func removeAllDelivered()
     func setBadgeCount(_ count: Int) async
     func badgeSetting() async -> UNNotificationSetting
+    /// 提醒会不会出现在屏幕上；只用来在「通知」页提示用户去系统设置打开。
+    func alertSetting() async -> UNNotificationSetting
     func deliveredIdentifiers() async -> [String]
 }
 
 extension NotificationCenterClient {
     func setBadgeCount(_ count: Int) async {}
     func badgeSetting() async -> UNNotificationSetting { .notSupported }
+    func alertSetting() async -> UNNotificationSetting { .notSupported }
     func deliveredIdentifiers() async -> [String] { [] }
 }
 
@@ -101,7 +104,7 @@ struct BillReminderSnapshot: Sendable {
             statementDay = nil
         }
         isReminderItem = bill.isReminderItem
-        graceDays = bill.plan?.graceDays ?? 0
+        graceDays = 0 // 1.0.12 起不再提供宽限期提醒；已存的值保留在数据里但不再生效。
     }
 }
 
@@ -135,16 +138,71 @@ struct NotificationReconcileReport: Sendable, Equatable {
     var failures: [NotificationReconcileFailure] = []
 
     var isSuccessful: Bool { failures.isEmpty }
+    /// 只是通知没开（未询问或被拒）：首页、通知页已有专门提示，不再弹「没排上，请刷新」。
+    var failedOnlyForAuthorization: Bool {
+        !failures.isEmpty && failures.allSatisfy { $0.stage == .authorization }
+    }
     static let nearTermDays = 7
     var droppedCount: Int { max(0, candidateCount - targetCount) }
     var nearTermUncoveredBillCount: Int { nearTermUncoveredBillIDs.count }
     /// 少排重复提醒只在设置页说明；近期账期完全没有提醒时需要警告。
     var isAtCapacity: Bool { !nearTermUncoveredBillIDs.isEmpty }
     var capacityDescription: String {
-        "受待发提醒容量限制，近 \(Self.nearTermDays) 天内有 \(nearTermUncoveredBillCount) 笔账单未安排任何近期提醒。请到「我的」→「提醒设置」查看并调整提醒频率。"
+        "受系统 60 条上限限制，近 \(Self.nearTermDays) 天内有 \(nearTermUncoveredBillCount) 笔账单暂未安排提醒。建议在「我的」→「通知」中降低逾期提醒频率。"
     }
     /// 已成功调用通知中心但仍有候选未进入待发队列，需向用户说明而非按完整成功处理。
     var requiresAttention: Bool { !isSuccessful || isAtCapacity }
+}
+
+/// 「通知」页「待发送的提醒」的一行：哪笔账单、什么时候、哪种提醒。
+struct UpcomingBillReminder: Sendable, Equatable {
+    enum Kind: Sendable, Equatable {
+        case preDue
+        case dueToday
+        case fillAmount
+        case overdue
+        case snoozed
+
+        /// 由通知标识判断类型；不是账单提醒（测试、撤销确认等）返回 nil。
+        @MainActor
+        init?(identifier: String) {
+            if identifier.hasPrefix(NotificationScheduler.snoozeIdentifierPrefix) {
+                self = .snoozed
+                return
+            }
+            guard identifier.hasPrefix(NotificationScheduler.identifierPrefix) else { return nil }
+            let suffix = identifier
+                .dropFirst(NotificationScheduler.identifierPrefix.count)
+                .split(separator: ".", maxSplits: 1)
+                .dropFirst()
+                .first ?? ""
+            if suffix == "day.0" {
+                self = .dueToday
+            } else if suffix.hasPrefix("day.") {
+                self = .preDue
+            } else if suffix.hasPrefix("fill.") {
+                self = .fillAmount
+            } else if suffix.hasPrefix("od") || suffix == "grace" {
+                self = .overdue
+            } else {
+                return nil
+            }
+        }
+
+        var title: String {
+            switch self {
+            case .preDue: "提前提醒"
+            case .dueToday: "到期提醒"
+            case .fillAmount: "填写金额提醒"
+            case .overdue: "逾期提醒"
+            case .snoozed: "稍后提醒"
+            }
+        }
+    }
+
+    let billID: UUID
+    let fireDate: Date
+    let kind: Kind
 }
 
 /// 差量比较签名。
@@ -162,6 +220,8 @@ struct NotificationRequestSignature: Hashable, Sendable {
     let billID: String
     let route: String
     let badge: Int?
+    /// 计入签名：老版本排好的提醒在升级后会被改成新的展示方式（时效性 / 分组）。
+    let presentation: NotificationScheduler.Presentation
 }
 
 @MainActor
@@ -210,6 +270,12 @@ final class SystemNotificationCenterClient: NotificationCenterClient {
 
     func badgeSetting() async -> UNNotificationSetting {
         await center.notificationSettings().badgeSetting
+    }
+
+    /// 横幅样式选了「无」时提醒同样不会弹出，一并算作关闭。
+    func alertSetting() async -> UNNotificationSetting {
+        let settings = await center.notificationSettings()
+        return settings.alertStyle == .none ? .disabled : settings.alertSetting
     }
 
     func deliveredIdentifiers() async -> [String] {
@@ -396,7 +462,7 @@ final class NotificationScheduler {
     func requestPermission() async throws -> Bool {
         switch await center.authorizationStatus() {
         case .notDetermined:
-            return try await center.requestAuthorization(options: [.alert, .sound, .badge])
+            return try await requestAuthorizationShowingSystemPrompt()
         case .authorized, .provisional, .ephemeral:
             await refreshBadgeAuthorizationIfNeeded()
             return true
@@ -420,13 +486,27 @@ final class NotificationScheduler {
         await center.badgeSetting()
     }
 
+    func alertSetting() async -> UNNotificationSetting {
+        await center.alertSetting()
+    }
+
     /// 1.0.6 及以前只申请了提醒和声音。已授权时再次请求不会弹窗，只把角标选项补进授权；
     /// 用户在系统设置里手动关掉的角标不会被改回。
+    /// 正在等系统通知权限弹窗。弹窗会让场景短暂 inactive，AppRootView 据此不把应用锁上，
+    /// 否则开着应用锁时点「开启通知」，点完「允许」就被锁回刷脸界面、页面也丢了。
+    private(set) var isRequestingAuthorization = false
+
+    private func requestAuthorizationShowingSystemPrompt() async throws -> Bool {
+        isRequestingAuthorization = true
+        defer { isRequestingAuthorization = false }
+        return try await center.requestAuthorization(options: [.alert, .sound, .badge])
+    }
+
     func refreshBadgeAuthorizationIfNeeded() async {
         switch await center.authorizationStatus() {
         case .authorized, .provisional, .ephemeral:
             guard await center.badgeSetting() != .enabled else { return }
-            _ = try? await center.requestAuthorization(options: [.alert, .sound, .badge])
+            _ = try? await requestAuthorizationShowingSystemPrompt()
         default:
             return
         }
@@ -438,6 +518,30 @@ final class NotificationScheduler {
                 .filter { $0.identifier.hasPrefix(Self.identifierPrefix) }
                 .count
         }.value
+    }
+
+    /// 只读：系统里最近要发的账单提醒（含延后 1 小时），按发送时间升序；串行在对账/取消之后，不增删任何请求。
+    func upcomingBillReminders(limit: Int) async -> [UpcomingBillReminder] {
+        await enqueueMutation { [self] in
+            let reminders = await center.pendingRequests().compactMap { request -> UpcomingBillReminder? in
+                guard let kind = UpcomingBillReminder.Kind(identifier: request.identifier),
+                      let fireDate = fireDate(of: request.trigger) else { return nil }
+                let rawBillID = request.content.userInfo[Self.billIDUserInfoKey] as? String
+                guard let billID = rawBillID.flatMap(UUID.init(uuidString:))
+                        ?? Self.billID(fromIdentifier: request.identifier) else { return nil }
+                return UpcomingBillReminder(billID: billID, fireDate: fireDate, kind: kind)
+            }
+            return Array(reminders.sorted { $0.fireDate < $1.fireDate }.prefix(max(0, limit)))
+        }.value
+    }
+
+    /// 本 App 的日历触发器（含 1.0.12 起的延后提醒）都带完整年月日时分，直接换算，不受「现在」影响。
+    /// 1.0.11 留下的时间间隔延后提醒：系统只会按「现在 + 间隔」报时间，不准，不列出（最多一小时就发完）。
+    private func fireDate(of trigger: UNNotificationTrigger?) -> Date? {
+        guard let trigger = trigger as? UNCalendarNotificationTrigger else { return nil }
+        return trigger.dateComponents.year == nil
+            ? trigger.nextTriggerDate()
+            : calendar.date(from: trigger.dateComponents)
     }
 
     func plans(
@@ -1261,6 +1365,7 @@ final class NotificationScheduler {
             content.body = text.body
             content.sound = request.content.sound
             content.badge = request.content.badge
+            Self.copyPresentation(from: request.content, to: content)
             content.categoryIdentifier = request.content.categoryIdentifier.isEmpty
                 ? Self.notificationCategoryIdentifier : request.content.categoryIdentifier
             content.userInfo = request.content.userInfo
@@ -1355,6 +1460,7 @@ final class NotificationScheduler {
         content.body = plan.body
         content.sound = .default
         content.badge = plan.badge.map { NSNumber(value: $0) }
+        Self.applyPresentation(Self.presentation(for: plan), to: content)
         content.categoryIdentifier = Self.categoryIdentifier(for: plan)
         content.userInfo = Self.userInfo(for: plan.billID)
         var components = calendar.dateComponents(
@@ -1367,6 +1473,50 @@ final class NotificationScheduler {
             content: content,
             trigger: UNCalendarNotificationTrigger(dateMatching: components, repeats: false)
         )
+    }
+
+    /// 通知的展示方式：当天到期、宽限最后一天和逾期设为「时效性」，专注/勿扰模式下也能弹出；
+    /// 同一账期的提醒归成一组；系统定时摘要里逾期排最前。
+    struct Presentation: Hashable, Sendable {
+        let interruptionLevel: UInt
+        let threadIdentifier: String
+        let relevanceScore: Double
+    }
+
+    nonisolated static func presentation(for plan: ReminderPlan) -> Presentation {
+        let suffix = plan.identifier.split(separator: ".").suffix(2).joined(separator: ".")
+        let isDueToday = plan.kind == .preDue && suffix == "day.0"
+        let isGraceLastDay = plan.identifier.hasSuffix(".grace")
+        let urgent = plan.kind == .overdue || isDueToday || isGraceLastDay
+        let score: Double = switch true {
+        case plan.kind == .overdue: 1.0
+        case urgent: 0.8
+        case plan.kind == .fillAmount: 0.5
+        default: 0.3
+        }
+        return Presentation(
+            interruptionLevel: (urgent ? UNNotificationInterruptionLevel.timeSensitive : .active).rawValue,
+            threadIdentifier: "ccm.bill.\(plan.billID.uuidString)",
+            relevanceScore: score
+        )
+    }
+
+    nonisolated static func applyPresentation(_ presentation: Presentation, to content: UNMutableNotificationContent) {
+        content.interruptionLevel = UNNotificationInterruptionLevel(rawValue: presentation.interruptionLevel) ?? .active
+        content.threadIdentifier = presentation.threadIdentifier
+        content.relevanceScore = presentation.relevanceScore
+    }
+
+    nonisolated static func presentation(of content: UNNotificationContent) -> Presentation {
+        Presentation(
+            interruptionLevel: content.interruptionLevel.rawValue,
+            threadIdentifier: content.threadIdentifier,
+            relevanceScore: content.relevanceScore
+        )
+    }
+
+    private static func copyPresentation(from source: UNNotificationContent, to content: UNMutableNotificationContent) {
+        applyPresentation(presentation(of: source), to: content)
     }
 
     private func signature(of plan: ReminderPlan) -> NotificationRequestSignature {
@@ -1387,7 +1537,8 @@ final class NotificationScheduler {
             categoryIdentifier: Self.categoryIdentifier(for: plan),
             billID: plan.billID.uuidString,
             route: Self.routeURL(for: plan.billID).absoluteString,
-            badge: plan.badge
+            badge: plan.badge,
+            presentation: Self.presentation(for: plan)
         )
     }
 
@@ -1409,7 +1560,8 @@ final class NotificationScheduler {
             categoryIdentifier: request.content.categoryIdentifier,
             billID: request.content.userInfo[Self.billIDUserInfoKey] as? String ?? "",
             route: request.content.userInfo[Self.routeUserInfoKey] as? String ?? "",
-            badge: request.content.badge?.intValue
+            badge: request.content.badge?.intValue,
+            presentation: Self.presentation(of: request.content)
         )
     }
 
@@ -1507,14 +1659,21 @@ final class NotificationScheduler {
         content.body = text.body
         content.sound = source.sound
         content.badge = source.badge
+        Self.copyPresentation(from: source, to: content)
         // 延后后仍保留原来的按钮（已还清 / 填写金额 / 已办）。
         content.categoryIdentifier = source.categoryIdentifier.isEmpty
             ? Self.notificationCategoryIdentifier : source.categoryIdentifier
         content.userInfo = Self.userInfo(for: billID)
+        // 写死完整送达时刻：时间间隔触发器读出来总是「现在 + 1 小时」，隐私重写时重新加入还会从头计时。
+        var components = calendar.dateComponents(
+            [.year, .month, .day, .hour, .minute, .second],
+            from: now().addingTimeInterval(3_600)
+        )
+        components.timeZone = calendar.timeZone
         let request = UNNotificationRequest(
             identifier: Self.snoozeIdentifier(for: billID),
             content: content,
-            trigger: UNTimeIntervalNotificationTrigger(timeInterval: 3_600, repeats: false)
+            trigger: UNCalendarNotificationTrigger(dateMatching: components, repeats: false)
         )
         return await enqueueMutation { [center] in
             do {
@@ -1581,6 +1740,7 @@ final class UITestNotificationCenterClient: NotificationCenterClient {
         status == .authorized || status == .provisional || status == .ephemeral
     }
     func badgeSetting() async -> UNNotificationSetting { .enabled }
+    func alertSetting() async -> UNNotificationSetting { .enabled }
     func add(_ request: UNNotificationRequest) async throws {
         if failsToAdd {
             throw NSError(domain: "UITestNotificationCenterClient", code: 1)

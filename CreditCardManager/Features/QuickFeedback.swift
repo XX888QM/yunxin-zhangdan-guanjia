@@ -2,7 +2,7 @@ import StoreKit
 import SwiftUI
 import UIKit
 
-/// 长辈模式：大字、首页只留最要紧的信息和一个大按钮。
+/// 大字模式（原「长辈模式」，key 不变）：全 App 字号下限调到 xxLarge，首页卡片改竖排大按钮；只放大不删内容。
 enum ElderMode {
     static let key = "elderModeEnabled"
 }
@@ -28,7 +28,7 @@ enum RatingPromptPolicy {
     }
 }
 
-/// 还清、已办等一步操作完成后的底部提示，可在 5 秒内撤销。
+/// 还清、已办等一步操作完成后的底部提示，可在 8 秒内撤销；开着 VoiceOver 时不自动消失。
 struct UndoToastItem: Identifiable, Equatable {
     let id = UUID()
     let message: String
@@ -38,7 +38,8 @@ struct UndoToastItem: Identifiable, Equatable {
 }
 
 extension View {
-    /// 底部浮层：显示 `item.message`，有撤销凭据时带「撤销」按钮，5 秒后自动消失。
+    /// 底部浮层：显示 `item.message`，有撤销凭据时带「撤销」按钮，8 秒后自动消失。
+    /// VoiceOver 开着时只播报一次、不自动消失（读完再找「撤销」要时间），可用两指 Z 手势关掉。
     func undoToast(_ item: Binding<UndoToastItem?>, onUndo: @escaping (BillQuickActions.UndoToken) -> Void) -> some View {
         overlay(alignment: .bottom) {
             if let current = item.wrappedValue {
@@ -62,12 +63,17 @@ extension View {
                 .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
                 .shadow(color: .black.opacity(0.15), radius: 8, y: 2)
                 .padding(.horizontal, 16)
-                .padding(.bottom, 96)
+                .padding(.bottom, 16)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
                 .accessibilityElement(children: .contain)
+                .accessibilityAction(.escape) { item.wrappedValue = nil }
                 .accessibilityIdentifier("toast")
                 .task(id: current.id) {
-                    try? await Task.sleep(nanoseconds: 5_000_000_000)
+                    if UIAccessibility.isVoiceOverRunning {
+                        UIAccessibility.post(notification: .announcement, argument: current.message)
+                        return
+                    }
+                    try? await Task.sleep(for: .seconds(8))
                     if item.wrappedValue?.id == current.id { item.wrappedValue = nil }
                 }
             }
@@ -76,6 +82,7 @@ extension View {
     }
 }
 
+@MainActor
 enum Haptics {
     static func success() { UINotificationFeedbackGenerator().notificationOccurred(.success) }
     static func failure() { UINotificationFeedbackGenerator().notificationOccurred(.error) }
