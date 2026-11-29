@@ -465,13 +465,40 @@ struct BillPlanCoordinator {
         guard hasLegalOccurrenceIdentity(planBills, plan: plan) else {
             throw ScheduleIntegrityError.illegalOccurrenceIdentity(planID: plan.id)
         }
-        let cleanFuture = planBills.filter {
+        let cleanCandidates = planBills.filter {
             calendar.startOfDay(for: $0.scheduledDueDate) > today
                 && !$0.isEdited
                 && !$0.isSkipped
                 && $0.paidAmount == 0
                 // 还款撤销后 paidAmount 可能回到 0，但流水仍是用户历史，不能当成纯净账期删除。
                 && $0.payments.isEmpty
+        }
+        // 排在已操作账期（提前还款、改过、跳过）之前的纯净未来账期：新规则只从最后一个保留账期之后生成，
+        // 删了就再也补不回来，那一期的账单和提醒都会丢。日期仍落在新规则上（只改了提醒、名称、金额等）的就保留，
+        // 只刷新它从计划带来的固定金额；规则改了、日期不在新规则上的才照旧替换。
+        let candidateIDs = Set(cleanCandidates.map(\.id))
+        let lastOperatedIndex = planBills
+            .filter { !candidateIDs.contains($0.id) }
+            .map(\.occurrenceIndex)
+            .max() ?? -1
+        let rule = plan.recurrenceRule
+        func isOnRule(_ bill: Bill) -> Bool {
+            let day = calendar.startOfDay(for: bill.scheduledDueDate)
+            guard rule.unit != .none,
+                  let index = RecurrenceCalculator.firstOccurrenceIndex(rule: rule, onOrAfter: day, calendar: calendar),
+                  let occurrence = RecurrenceCalculator.occurrence(rule: rule, index: index, calendar: calendar) else {
+                return false
+            }
+            return calendar.isDate(occurrence.scheduledDate, inSameDayAs: day)
+        }
+        let keptBeforeOperated = cleanCandidates.filter { $0.occurrenceIndex < lastOperatedIndex && isOnRule($0) }
+        let keptIDs = Set(keptBeforeOperated.map(\.id))
+        let cleanFuture = cleanCandidates.filter { !keptIDs.contains($0.id) }
+        if plan.amountMode == .fixed, let fixed = plan.fixedAmount {
+            for bill in keptBeforeOperated {
+                bill.amount = fixed
+                bill.amountPending = false
+            }
         }
         let removedIDs = Set(cleanFuture.map(\.id))
         cleanFuture.forEach(modelContext.delete)

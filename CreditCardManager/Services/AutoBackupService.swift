@@ -38,8 +38,9 @@ final class AutoBackupService: ObservableObject {
 
     private let defaults: UserDefaults
     private let calendar: Calendar
-    /// 后台自动备份正在写文件：同一天的备份写同一个文件，期间不再开始另一次写入，免得旧数据晚写完覆盖新备份。
-    private var isWriting = false
+    /// 后台自动备份正在写的文件夹（书签）：同一天的备份写同一个文件，同一文件夹期间不再开始另一次写入，
+    /// 免得旧数据晚写完覆盖新备份。换了文件夹则互不影响。
+    private var writingBookmark: Data?
 
     init(defaults: UserDefaults = .standard, calendar: Calendar = .current) {
         self.defaults = defaults
@@ -84,7 +85,9 @@ final class AutoBackupService: ObservableObject {
     /// 立即备份（设置页「立即备份」或刚选完文件夹时用）。
     @discardableResult
     func runNow(makeData: () throws -> Data, now: Date) -> AutoBackupOutcome {
-        guard !isWriting else { return .failed(message: "正在进行自动备份，请稍后再试。") }
+        if let writingBookmark, writingBookmark == defaults.data(forKey: Self.bookmarkKey) {
+            return .failed(message: "正在进行自动备份，请稍后再试。")
+        }
         let outcome = perform(makeData: makeData, now: now)
         switch outcome {
         case .succeeded:
@@ -101,11 +104,13 @@ final class AutoBackupService: ObservableObject {
     /// 回前台时用：数据在主线程生成（SwiftData 要求），写文件放到后台线程，
     /// iCloud 云盘或网盘响应慢时不卡界面。
     func runIfNeededInBackground(makeData: () throws -> Data, now: Date) async -> AutoBackupOutcome {
-        guard shouldRun(now: now), !isWriting else { return .skipped }
-        isWriting = true
-        defer { isWriting = false }
+        guard shouldRun(now: now), writingBookmark == nil else { return .skipped }
+        defer { writingBookmark = nil }
         let outcome: AutoBackupOutcome
-        switch prepare(makeData: makeData) {
+        let prepared = prepare(makeData: makeData)
+        // 在 prepare 之后取：书签过期时 prepare 会刷新存储的书签数据。
+        writingBookmark = defaults.data(forKey: Self.bookmarkKey)
+        switch prepared {
         case let .failure(failed):
             outcome = failed.outcome
         case let .success((folder, data)):
@@ -114,6 +119,8 @@ final class AutoBackupService: ObservableObject {
                 Self.write(data: data, fileName: fileName, to: folder)
             }.value
         }
+        // 写的过程中用户换了文件夹：这次结果属于旧位置，不能记成新位置「今天已备份」。
+        guard defaults.data(forKey: Self.bookmarkKey) == writingBookmark else { return outcome }
         switch outcome {
         case .succeeded:
             setLastSuccess(now)

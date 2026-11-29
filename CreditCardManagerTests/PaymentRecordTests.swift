@@ -966,10 +966,19 @@ final class PaymentRecordTests: XCTestCase {
             _ = try await actions.markFullyPaid(pending)
             XCTFail("金额未填时不能直接记已还清")
         } catch {}
-        let filled = try await actions.fillAmountAndMarkPaid(pending, amount: 888)
+        // 不合法的最低还款：整笔不写，金额不能半成功落盘。
+        do {
+            _ = try await actions.fillAmountAndMarkPaid(pending, amount: 888, minimumPayment: 999)
+            XCTFail("最低还款大于本期金额应被拒")
+        } catch {}
+        XCTAssertTrue(pending.amountPending)
+        XCTAssertEqual(pending.payments.count, 0)
+        let filled = try await actions.fillAmountAndMarkPaid(pending, amount: 888, minimumPayment: 100)
         XCTAssertEqual(pending.amount, 888)
         XCTAssertFalse(pending.amountPending)
+        XCTAssertEqual(pending.minimumPayment, 100, "最低还款随同一次保存写入")
         XCTAssertEqual(pending.paidAmount, 888)
+        XCTAssertEqual(pending.payments.count, 1)
         _ = try await actions.undo(try XCTUnwrap(filled.undo))
         XCTAssertEqual(pending.amount, 888)
         XCTAssertEqual(pending.paidAmount, 0)

@@ -125,7 +125,7 @@ final class PlanFormPrefillTests: XCTestCase {
         XCTAssertEqual(installmentProgressText(plan, now: editDay, calendar: calendar), "共 3 期 · 已全部还清")
     }
 
-    /// 普通计划：先动了第 2 期（改金额），再修改设置会删掉还没到期、没动过的第 1 期；这不算「跳过期」，总期数仍是 12。
+    /// 普通计划：先动了第 2 期（改金额），再只改提醒时间：还没到期、没动过的第 1 期必须保留，总期数仍是 12。
     @MainActor
     func testEditDeletingEarlierCleanPeriodDoesNotShrinkDisplayedLimit() throws {
         let container = try ModelContainer(
@@ -148,8 +148,8 @@ final class PlanFormPrefillTests: XCTestCase {
         second.isEdited = true
         try context.save()
         try coordinator.replaceFutureInstances(for: plan, from: now) { $0.reminderHour = 20 }
-        XCTAssertFalse(plan.bills.contains { $0.occurrenceIndex == 0 }, "前提：编辑删掉了第 1 期")
-        XCTAssertGreaterThan(plan.scheduleBaseIndex, 0)
+        XCTAssertTrue(plan.bills.contains { $0.occurrenceIndex == 0 }, "排在已改账期之前的第 1 期不能被删，否则账单和提醒都会丢")
+        XCTAssertEqual(Set(plan.bills.map(\.occurrenceIndex)), Set(0..<12), "12 期一期不少、不重复")
         XCTAssertEqual(plan.installmentCountingBase, 0)
         XCTAssertEqual(plan.displayedOccurrenceLimit, 12)
     }

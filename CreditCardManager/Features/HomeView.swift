@@ -202,10 +202,10 @@ struct HomeView: View {
                     .accessibilityIdentifier("amount.edit.sheet")
             }
             .sheet(item: $fillAmountBill) { bill in
-                PendingAmountFillSheet(bill: bill, notificationScheduler: notificationScheduler) { amount in
+                PendingAmountFillSheet(bill: bill, notificationScheduler: notificationScheduler) { amount, minimum in
                     // 唯一写账路径：填金额 + 还清在 BillQuickActions 里完成，撤销只撤还款、金额保留。
                     run(recordsFullPayment: true, amountSuffix: AppFormat.currency(amount)) {
-                        try await $0.fillAmountAndMarkPaid(bill, amount: amount)
+                        try await $0.fillAmountAndMarkPaid(bill, amount: amount, minimumPayment: minimum)
                     }
                 }
             }

@@ -1002,8 +1002,8 @@ struct BillOccurrenceDetailView: View {
             }
         }
         .sheet(isPresented: $showsFillAmount) {
-            PendingAmountFillSheet(bill: bill, notificationScheduler: notificationScheduler) { amount in
-                run(recordsFullPayment: true) { try await $0.fillAmountAndMarkPaid(bill, amount: amount) }
+            PendingAmountFillSheet(bill: bill, notificationScheduler: notificationScheduler) { amount, minimum in
+                run(recordsFullPayment: true) { try await $0.fillAmountAndMarkPaid(bill, amount: amount, minimumPayment: minimum) }
             }
         }
         .undoToast($toast) { token in

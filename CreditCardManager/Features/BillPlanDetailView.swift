@@ -194,8 +194,8 @@ struct BillPlanDetailView: View {
         }
         .safeAreaInset(edge: .bottom) { bottomBar(groups.due) }
         .sheet(item: $fillAmountBill) { bill in
-            PendingAmountFillSheet(bill: bill, notificationScheduler: notificationScheduler) { amount in
-                run(recordsFullPayment: true) { try await $0.fillAmountAndMarkPaid(bill, amount: amount) }
+            PendingAmountFillSheet(bill: bill, notificationScheduler: notificationScheduler) { amount, minimum in
+                run(recordsFullPayment: true) { try await $0.fillAmountAndMarkPaid(bill, amount: amount, minimumPayment: minimum) }
             }
         }
         .alert(

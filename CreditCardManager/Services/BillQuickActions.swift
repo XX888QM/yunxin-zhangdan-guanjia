@@ -92,21 +92,38 @@ struct BillQuickActions {
         )
     }
 
-    /// 金额未填的账单：填上本期金额并同时记为全部还清（两次保存：金额先落盘，还款失败不丢金额）。
-    func fillAmountAndMarkPaid(_ bill: Bill, amount: Decimal) async throws -> Outcome {
-        try fill(bill, amount: amount)
-        let coordinator = PaymentRecordCoordinator(modelContext: modelContext, now: now)
+    /// 金额未填的账单：填上本期金额（及最低还款）并同时记为全部还清，金额与还款流水在同一次保存里落盘；
+    /// 失败则两者都不写，界面上的金额改回原样。
+    func fillAmountAndMarkPaid(_ bill: Bill, amount: Decimal, minimumPayment: Decimal? = nil) async throws -> Outcome {
+        guard bill.amountPending else { throw QuickActionError.amountAlreadyFilled }
+        guard amount > 0, BillInputRules.isAllowedNewAmount(amount) else { throw QuickActionError.invalidAmount }
+        guard amount >= bill.paidAmount else { throw PaymentRecordError.exceedsRemaining }
+        if let minimumPayment {
+            guard minimumPayment >= 0, minimumPayment <= amount else { throw QuickActionError.invalidAmount }
+        }
+        let previous = (bill.amount, bill.amountPending, bill.minimumPayment, bill.isEdited, bill.updatedAt)
+        bill.amount = amount
+        bill.amountPending = false
+        bill.minimumPayment = minimumPayment ?? bill.minimumPayment
+        bill.isEdited = true
+        bill.updatedAt = now()
+        let remaining = BillRules.remaining(amount: amount, paid: bill.paidAmount)
         let result: PaymentRecordMutationResult
         do {
-            result = try await coordinator.addAndReconcile(
-                to: bill,
-                amount: amount,
-                paidAt: now(),
-                notificationScheduler: notificationScheduler
-            )
+            result = try await PaymentRecordCoordinator(modelContext: modelContext, now: now)
+                .addAndReconcile(
+                    to: bill,
+                    amount: remaining,
+                    paidAt: now(),
+                    notificationScheduler: notificationScheduler
+                )
         } catch {
-            // 金额已落盘、还款没记上：照样刷新提醒，否则旧的「填写金额」催填会一直挂着。
-            _ = await coordinator.reconcileAfterSave(notificationScheduler: notificationScheduler)
+            // 还款没记上（含校验失败、保存失败）：金额也不落盘，改回原样，避免半成功。
+            bill.amount = previous.0
+            bill.amountPending = previous.1
+            bill.minimumPayment = previous.2
+            bill.isEdited = previous.3
+            bill.updatedAt = previous.4
             throw error
         }
         return Outcome(
@@ -246,14 +263,16 @@ enum NotificationQuickActionPerformer {
             .replacingOccurrences(of: "￥", with: "")
             .replacingOccurrences(of: "元", with: "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        // 逗号、句点同时出现时，靠后的那个是小数点：「1,230.50」→ 1230.50，「1.230,50」→ 1230.50。
-        if let comma = cleaned.lastIndex(of: ","), let dot = cleaned.lastIndex(of: ".") {
-            return comma > dot
-                ? cleaned.replacingOccurrences(of: ".", with: "").replacingOccurrences(of: ",", with: ".")
-                : cleaned.replacingOccurrences(of: ",", with: "")
+        // 只认规范的千分位写法，其余原样返回交给严格解析（「1.2.3,45」这类乱写必须被拒）。
+        func matches(_ pattern: String) -> Bool {
+            cleaned.range(of: pattern, options: .regularExpression) != nil
         }
-        // 只有逗号时，仅在作千分位时删除（每个逗号后正好 3 位数字）；「12,50」留给本地小数点解析。
-        let isGrouping = cleaned.range(of: #"^\d{1,3}(,\d{3})+$"#, options: .regularExpression) != nil
-        return isGrouping ? cleaned.replacingOccurrences(of: ",", with: "") : cleaned
+        if matches(#"^\d{1,3}(,\d{3})+(\.\d+)?$"#) {          // 1,230 / 1,230.50
+            return cleaned.replacingOccurrences(of: ",", with: "")
+        }
+        if matches(#"^\d{1,3}(\.\d{3})+,\d{1,2}$"#) {          // 1.230,50（欧式）
+            return cleaned.replacingOccurrences(of: ".", with: "").replacingOccurrences(of: ",", with: ".")
+        }
+        return cleaned
     }
 }

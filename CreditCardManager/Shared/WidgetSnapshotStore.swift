@@ -21,6 +21,8 @@ struct WidgetSnapshot: Codable, Equatable {
     var omittedOverdueCount: Int? = nil
     /// 这些未写入的逾期账单的剩余金额合计（隐藏金额时为 nil）；旧快照没有该字段时合计不显示，避免少算。
     var omittedOverdueAmount: Decimal? = nil
+    /// 因候选上限没写入的未来账单里最早的还款日；落在展示窗口内时合计不显示，避免少算。
+    var omittedUpcomingFrom: Date? = nil
 
     static let empty = WidgetSnapshot(bills: [], showsAmounts: false)
     static let staleDays = 3
@@ -45,7 +47,8 @@ struct WidgetSnapshot: Codable, Equatable {
         let total = counted.reduce(Decimal.zero) {
             $0 + ($1.remainingAmount ?? 0)
         } + (omittedOverdueAmount ?? 0)
-        let omittedAmountKnown = omittedCount == 0 || omittedOverdueAmount != nil
+        let omittedUpcomingInWindow = omittedUpcomingFrom.map { calendar.startOfDay(for: $0) <= deadline } ?? false
+        let omittedAmountKnown = (omittedCount == 0 || omittedOverdueAmount != nil) && !omittedUpcomingInWindow
         // 与 App 一致：没填金额的账单算「待补金额」，不算逾期。
         let overdueCount = overdue.filter { !$0.amountPending }.count + (omittedOverdueCount ?? 0)
         let isStale = generatedAt.map {
@@ -119,10 +122,15 @@ enum WidgetSnapshotStore {
         let shownOverdueIDs = Set(overdue.map(\.id))
         let omittedOverdueBills = allOverdue.filter { !$0.amountPending && !shownOverdueIDs.contains($0.id) }
         let omittedOverdue = omittedOverdueBills.count
-        let upcoming = open.filter {
+        let allUpcoming = open.filter {
             let due = calendar.startOfDay(for: $0.dueDate)
             return due >= today && due <= candidateDeadline
-        }.sorted { $0.dueDate < $1.dueDate }.prefix(32)
+        }.sorted { $0.dueDate < $1.dueDate }
+        // 近 8 天（今天展示的 7 天窗口加一天余量）全部写入，不受 32 笔上限；之后的再补到 32 笔。
+        let nearDeadline = calendar.date(byAdding: .day, value: 8, to: today) ?? today
+        let near = allUpcoming.filter { calendar.startOfDay(for: $0.dueDate) <= nearDeadline }
+        let upcoming = near + allUpcoming.dropFirst(near.count).prefix(max(0, 32 - near.count))
+        let omittedUpcomingFrom = allUpcoming.dropFirst(upcoming.count).first?.dueDate
         let visible = Array(overdue) + Array(upcoming)
 
         let amountVisible = preferences.privacyMode == .full
@@ -144,7 +152,8 @@ enum WidgetSnapshotStore {
             omittedOverdueCount: omittedOverdue,
             omittedOverdueAmount: preferences.privacyMode == .full
                 ? omittedOverdueBills.reduce(Decimal.zero) { $0 + BillRules.remaining(amount: $1.amount, paid: $1.paidAmount) }
-                : nil
+                : nil,
+            omittedUpcomingFrom: omittedUpcomingFrom
         )
     }
 

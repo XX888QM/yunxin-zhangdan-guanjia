@@ -10,6 +10,8 @@ final class ReviewRegressionTests: XCTestCase {
         XCTAssertEqual(NotificationQuickActionPerformer.normalizedAmountText("1,230.50"), "1230.50")
         XCTAssertEqual(NotificationQuickActionPerformer.normalizedAmountText("¥12,345"), "12345")
         XCTAssertEqual(NotificationQuickActionPerformer.normalizedAmountText("3280.5元"), "3280.5")
+        XCTAssertNil(BillInputRules.decimal(from: NotificationQuickActionPerformer.normalizedAmountText("1.2.3,45")), "乱写的金额必须被拒")
+        XCTAssertNil(BillInputRules.decimal(from: NotificationQuickActionPerformer.normalizedAmountText("1,23,4.5")))
     }
 
     /// 11 月 29 日识别「11 月 15 日还款」的旧短信：是今年已过的还款日，不能推到明年，也不能预填金额。
@@ -21,6 +23,10 @@ final class ReviewRegressionTests: XCTestCase {
         XCTAssertEqual(parsed.dueDate, calendar.date(from: DateComponents(year: 2026, month: 11, day: 15)))
         let prefill = CardPrefill.make(from: parsed, currentTitle: "", today: now, calendar: calendar)
         XCTAssertNil(prefill.amountText, "旧账单的金额不能填进新计划")
+        // 账单日写了年份、还款日没写：按账单日推，5 月的旧账单在 11 月识别仍是今年 5 月、已过期，不预填金额。
+        let may = BillTextParser.parse("账单日2026年5月5日，本期应还3,200.50元，还款日5月25日", now: now, calendar: calendar)
+        XCTAssertEqual(may.dueDate, calendar.date(from: DateComponents(year: 2026, month: 5, day: 25)))
+        XCTAssertNil(CardPrefill.make(from: may, currentTitle: "", today: now, calendar: calendar).amountText)
         // 年底看明年初的还款日仍取明年。
         let december = calendar.date(from: DateComponents(year: 2026, month: 12, day: 28, hour: 10))!
         let next = BillTextParser.parse("本期账单金额100元，还款日1月5日", now: december, calendar: calendar)
@@ -41,6 +47,10 @@ final class ReviewRegressionTests: XCTestCase {
         let display = snapshot.display(at: today, calendar: calendar)
         XCTAssertEqual(display.totalCount, 17)
         XCTAssertEqual(display.sevenDayTotal, 1_700)
+        // 未来账单因上限没写入、且落在 7 天窗口内：合计不显示，不能少算。
+        let truncated = WidgetSnapshot(bills: Array(bills.prefix(3)), showsAmounts: true, generatedAt: today,
+                                       omittedUpcomingFrom: calendar.date(byAdding: .day, value: 2, to: today))
+        XCTAssertNil(truncated.display(at: today, calendar: calendar).sevenDayTotal)
         // 旧快照没有省略金额：宁可不显示合计，也不能少算。
         let legacy = WidgetSnapshot(bills: bills, showsAmounts: true, generatedAt: today, omittedOverdueCount: 1)
         XCTAssertNil(legacy.display(at: today, calendar: calendar).sevenDayTotal)

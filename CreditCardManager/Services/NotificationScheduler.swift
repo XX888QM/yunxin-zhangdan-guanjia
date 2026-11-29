@@ -1250,7 +1250,8 @@ final class NotificationScheduler {
             ).values
             for original in originalsToRestore {
                 do {
-                    try await center.add(original)
+                    // 和单账单回滚一样：隐私已收紧时，恢复的旧请求先按当前模式脱敏。
+                    try await center.add(Self.privacySanitized(original, privacy: preferences.privacyMode))
                 } catch {
                     report.failures.append(NotificationReconcileFailure(
                         billID: Self.billID(fromIdentifier: original.identifier),
@@ -1321,16 +1322,23 @@ final class NotificationScheduler {
                 return !failedBillIDs.contains(billID)
             })
         }
-        // 失败账单：任何 delivered 都不删
-        deliveredCleanup = deliveredCleanup.filter { id in
-            guard let billID = Self.billID(fromIdentifier: id) else { return true }
-            return !failedBillIDs.contains(billID)
+        // 失败账单：普通对账不删它的 delivered（留着提醒用户）；但收紧隐私时，已弹出的旧通知可能带名称/金额，
+        // 一律清掉——清的只是通知中心里的展示，账单和待发提醒不受影响。
+        if purgeAllDelivered {
+            for billID in failedBillIDs {
+                deliveredCleanup.formUnion(Self.allPossibleIdentifiers(for: billID))
+            }
+        } else {
+            deliveredCleanup = deliveredCleanup.filter { id in
+                guard let billID = Self.billID(fromIdentifier: id) else { return true }
+                return !failedBillIDs.contains(billID)
+            }
         }
         if !deliveredCleanup.isEmpty {
             center.removeDelivered(ids: Array(deliveredCleanup))
         }
         if purgeAllDelivered {
-            // 失败账单本来就跳过清理；只执行一次，避免以后每次对账都清掉用户没看的提醒。
+            // 只执行一次，避免以后每次对账都清掉用户没看的提醒（失败账单的已送达通知上面已一并清掉）。
             purgeDeliveredOnNextReconcile = false
         }
         await center.setBadgeCount(BadgeCounter.count(at: now(), dueDates: dueDates, calendar: calendar))

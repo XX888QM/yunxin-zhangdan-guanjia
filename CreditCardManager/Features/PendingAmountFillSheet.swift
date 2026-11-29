@@ -9,9 +9,9 @@ struct PendingAmountFillSheet: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let bill: Bill
     let notificationScheduler: NotificationScheduler
-    /// 传入时多一个「保存并记为已还清」：弹层只校验金额并关闭，写账由调用方走
-    /// `BillQuickActions.fillAmountAndMarkPaid`（不能先在这里存金额再还款，否则保存、对账各两次，撤销也只能撤一半）。
-    var onSaveAndPay: ((Decimal) -> Void)?
+    /// 传入时多一个「保存并记为已还清」：弹层只校验本期金额和选填的最低还款并关闭，写账由调用方走
+    /// `BillQuickActions.fillAmountAndMarkPaid` 一次保存完成（不能先在这里存金额再还款，否则会半成功、撤销也只能撤一半）。
+    var onSaveAndPay: ((Decimal, Decimal?) -> Void)?
 
     @State private var amountText = ""
     @State private var minimumText = ""
@@ -133,25 +133,26 @@ struct PendingAmountFillSheet: View {
 
     private func saveAndPay() {
         errorMessage = nil
-        guard let amount = validAmount() else { return }
-        // ponytail: 这条路径不存最低还款：已经全额还清，最低还款用不上。
+        guard let amount = validAmount(), let minimum = validMinimum(amount: amount) else { return }
         dismiss()
-        onSaveAndPay?(amount)
+        onSaveAndPay?(amount, minimum)
+    }
+
+    /// 选填的最低还款：没填返回 `.some(nil)`；填了但不合法时提示并返回 nil（外层 nil）。
+    private func validMinimum(amount: Decimal) -> Decimal?? {
+        let minimumRaw = minimumText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !minimumRaw.isEmpty else { return .some(nil) }
+        guard let value = Self.parsedAmount(minimumRaw), value >= 0, value <= amount,
+              BillInputRules.isAllowedNewAmount(value) else {
+            errorMessage = "最低还款应在 0 至本期金额之间"
+            return nil
+        }
+        return .some(value)
     }
 
     private func save() {
         errorMessage = nil
-        guard let amount = validAmount() else { return }
-        let minimumRaw = minimumText.trimmingCharacters(in: .whitespacesAndNewlines)
-        var minimum: Decimal?
-        if !minimumRaw.isEmpty {
-            guard let value = Self.parsedAmount(minimumRaw), value >= 0, value <= amount,
-                  BillInputRules.isAllowedNewAmount(value) else {
-                errorMessage = "最低还款应在 0 至本期金额之间"
-                return
-            }
-            minimum = value
-        }
+        guard let amount = validAmount(), let minimum = validMinimum(amount: amount) else { return }
         do {
             try BillEditTransaction.perform(bill: bill, modelContext: modelContext) {
                 bill.amount = amount

@@ -41,13 +41,26 @@ enum BillTextParser {
             guard case let .amount(value)? = collector.best(field) else { return nil }
             return value
         }
+        let statementDate = date(.statementDate)
+        // 还款日没写年份、账单日写了（或已推出）时，还款日是账单日之后的第一个这一天，
+        // 不能按「离今天最近」推：5 月的旧账单在 11 月识别会被推到明年并预填旧金额。
+        var dueDate = date(.dueDate)
+        if let statementDate,
+           case let .date(year, month, day)? = collector.best(.dueDate), year == nil {
+            let statementYear = calendar.component(.year, from: statementDate)
+            dueDate = [statementYear, statementYear + 1].lazy.compactMap { y -> Date? in
+                guard let candidate = calendar.date(from: DateComponents(year: y, month: month, day: day)),
+                      calendar.component(.day, from: candidate) == day else { return nil }
+                return candidate
+            }.first { $0 >= calendar.startOfDay(for: statementDate) } ?? dueDate
+        }
         return ParsedBillText(
             bankName: bankName(in: normalized),
             cardLastFour: cardLastFour(in: normalized),
             statementAmount: amount(.statementAmount),
             minimumPayment: amount(.minimumPayment),
-            dueDate: date(.dueDate),
-            statementDate: date(.statementDate)
+            dueDate: dueDate,
+            statementDate: statementDate
         )
     }
 
