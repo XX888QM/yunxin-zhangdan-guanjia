@@ -38,6 +38,8 @@ final class AutoBackupService: ObservableObject {
 
     private let defaults: UserDefaults
     private let calendar: Calendar
+    /// 后台自动备份正在写文件：同一天的备份写同一个文件，期间不再开始另一次写入，免得旧数据晚写完覆盖新备份。
+    private var isWriting = false
 
     init(defaults: UserDefaults = .standard, calendar: Calendar = .current) {
         self.defaults = defaults
@@ -82,6 +84,7 @@ final class AutoBackupService: ObservableObject {
     /// 立即备份（设置页「立即备份」或刚选完文件夹时用）。
     @discardableResult
     func runNow(makeData: () throws -> Data, now: Date) -> AutoBackupOutcome {
+        guard !isWriting else { return .failed(message: "正在进行自动备份，请稍后再试。") }
         let outcome = perform(makeData: makeData, now: now)
         switch outcome {
         case .succeeded:
@@ -98,7 +101,9 @@ final class AutoBackupService: ObservableObject {
     /// 回前台时用：数据在主线程生成（SwiftData 要求），写文件放到后台线程，
     /// iCloud 云盘或网盘响应慢时不卡界面。
     func runIfNeededInBackground(makeData: () throws -> Data, now: Date) async -> AutoBackupOutcome {
-        guard shouldRun(now: now) else { return .skipped }
+        guard shouldRun(now: now), !isWriting else { return .skipped }
+        isWriting = true
+        defer { isWriting = false }
         let outcome: AutoBackupOutcome
         switch prepare(makeData: makeData) {
         case let .failure(failed):
@@ -195,7 +200,13 @@ final class AutoBackupService: ObservableObject {
     private nonisolated static func pruneOldBackups(in directory: URL) {
         guard let names = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else { return }
         // yyyyMMdd 字典序即时间序。
-        let backups = names.filter(Self.isManagedBackupFileName).sorted(by: >)
+        // 只轮换普通文件：用户放进来的同名文件夹不能被当成旧备份删掉。
+        let backups = names.filter(Self.isManagedBackupFileName).filter { name in
+            var isDirectory: ObjCBool = false
+            return FileManager.default.fileExists(
+                atPath: directory.appendingPathComponent(name).path, isDirectory: &isDirectory
+            ) && !isDirectory.boolValue
+        }.sorted(by: >)
         for name in backups.dropFirst(Self.retainedFileCount) {
             try? Self.coordinate(writing: directory.appendingPathComponent(name), options: .forDeleting) { url in
                 try FileManager.default.removeItem(at: url)

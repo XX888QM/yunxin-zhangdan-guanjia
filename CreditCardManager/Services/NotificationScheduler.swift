@@ -55,6 +55,8 @@ struct BillReminderSnapshot: Sendable {
     var isReminderItem: Bool = false
     /// 宽限天数 > 0 时，在宽限期最后一天额外提醒一次。
     var graceDays: Int = 0
+    /// 「账单日后第 N 天还款」的计划：出账日 = 还款日往前 N 天（N 可能超过一个月，不能按「还款日所在月」倒推）。
+    var dueDaysAfterStatement: Int? = nil
 
     init(
         billID: UUID,
@@ -105,6 +107,7 @@ struct BillReminderSnapshot: Sendable {
         }
         isReminderItem = bill.isReminderItem
         graceDays = 0 // 1.0.12 起不再提供宽限期提醒；已存的值保留在数据里但不再生效。
+        dueDaysAfterStatement = bill.plan?.statementOffset?.days
     }
 }
 
@@ -662,7 +665,10 @@ final class NotificationScheduler {
         privacy: NotificationPrivacyMode
     ) -> [ReminderPlan] {
         guard snapshot.amountPending, let statementDay = snapshot.statementDay else { return [] }
-        guard let statementDate = BillRules.statementDate(
+        let offsetStatement = snapshot.dueDaysAfterStatement.flatMap {
+            calendar.date(byAdding: .day, value: -$0, to: calendar.startOfDay(for: snapshot.dueDate))
+        }
+        guard let statementDate = offsetStatement ?? BillRules.statementDate(
             forDueDate: snapshot.dueDate,
             statementDay: statementDay,
             calendar: calendar
@@ -1194,10 +1200,11 @@ final class NotificationScheduler {
                     center.removePending(ids: newlyIntroducedIDs)
                 }
                 committedUpsertIDs.subtract(plansForBill.map(\.identifier))
-                // 恢复该账单全部原始 pending（含被同 id 覆盖的内容）
+                // 恢复该账单全部原始 pending（含被同 id 覆盖的内容）。隐私已收紧时，旧请求的正文可能还带名称/金额，
+                // 恢复前按当前隐私模式脱敏，不能借回滚把敏感内容放回去。
                 for original in originalPending {
                     do {
-                        try await center.add(original)
+                        try await center.add(Self.privacySanitized(original, privacy: preferences.privacyMode))
                     } catch {
                         report.failures.append(NotificationReconcileFailure(
                             billID: billID,
@@ -1342,6 +1349,24 @@ final class NotificationScheduler {
         }
 
         return report
+    }
+
+    /// 按当前隐私模式改写一条已存在请求的标题/正文（其余内容原样保留）；`.full` 或无需改写时原样返回。
+    private static func privacySanitized(
+        _ request: UNNotificationRequest,
+        privacy: NotificationPrivacyMode
+    ) -> UNNotificationRequest {
+        guard privacy != .full else { return request }
+        let text = NotificationContentFormatter.snooze(
+            sourceTitle: request.content.title,
+            sourceBody: request.content.body,
+            privacy: privacy
+        )
+        guard request.content.title != text.title || request.content.body != text.body,
+              let content = request.content.mutableCopy() as? UNMutableNotificationContent else { return request }
+        content.title = text.title
+        content.body = text.body
+        return UNNotificationRequest(identifier: request.identifier, content: content, trigger: request.trigger)
     }
 
     /// Snooze 不参与 60 条公平分配，但隐私收紧时必须重写旧正文，不能遗留完整金额/名称。

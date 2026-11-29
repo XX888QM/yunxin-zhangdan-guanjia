@@ -29,7 +29,7 @@ extension BillPlan {
 
     /// 给用户看的总期数（不含从未生成的跳过期）。
     var displayedOccurrenceLimit: Int? {
-        occurrenceLimit.map { max(0, $0 - installmentCountingBase) }
+        occurrenceLimit.map { max(0, $0 - min(installmentCountingBase, $0)) }
     }
 }
 
@@ -38,9 +38,11 @@ func installmentProgressText(
     now: Date = Date(),
     calendar: Calendar = .current
 ) -> String? {
-    guard plan.recurrenceUnit != .none, let limit = plan.occurrenceLimit else { return nil }
-    let base = plan.installmentCountingBase
+    guard plan.recurrenceUnit != .none, let limit = plan.occurrenceLimit, limit > 0 else { return nil }
+    // 改小总期数后，跳过期可能多于总期数；不夹住会构造出 `base..<limit` 的倒序区间直接崩溃。
+    let base = min(plan.installmentCountingBase, limit)
     let total = limit - base
+    guard total > 0 else { return nil }
     let inRange = plan.bills.filter { (base..<limit).contains($0.occurrenceIndex) }
     let open = plan.bills
         .filter(\.isOpen)

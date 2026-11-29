@@ -95,13 +95,20 @@ struct BillQuickActions {
     /// 金额未填的账单：填上本期金额并同时记为全部还清（两次保存：金额先落盘，还款失败不丢金额）。
     func fillAmountAndMarkPaid(_ bill: Bill, amount: Decimal) async throws -> Outcome {
         try fill(bill, amount: amount)
-        let result = try await PaymentRecordCoordinator(modelContext: modelContext, now: now)
-            .addAndReconcile(
+        let coordinator = PaymentRecordCoordinator(modelContext: modelContext, now: now)
+        let result: PaymentRecordMutationResult
+        do {
+            result = try await coordinator.addAndReconcile(
                 to: bill,
                 amount: amount,
                 paidAt: now(),
                 notificationScheduler: notificationScheduler
             )
+        } catch {
+            // 金额已落盘、还款没记上：照样刷新提醒，否则旧的「填写金额」催填会一直挂着。
+            _ = await coordinator.reconcileAfterSave(notificationScheduler: notificationScheduler)
+            throw error
+        }
         return Outcome(
             message: "已还清 \(bill.displayName)",
             undo: .filledAndPaid(billID: bill.id, paymentID: result.record.id),
@@ -239,9 +246,14 @@ enum NotificationQuickActionPerformer {
             .replacingOccurrences(of: "￥", with: "")
             .replacingOccurrences(of: "元", with: "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        // 逗号只在作千分位时删除（有小数点，或每个逗号后正好 3 位数字）；「12,50」留给本地小数点解析。
-        let isGrouping = cleaned.contains(".")
-            || cleaned.range(of: #"^\d{1,3}(,\d{3})+$"#, options: .regularExpression) != nil
+        // 逗号、句点同时出现时，靠后的那个是小数点：「1,230.50」→ 1230.50，「1.230,50」→ 1230.50。
+        if let comma = cleaned.lastIndex(of: ","), let dot = cleaned.lastIndex(of: ".") {
+            return comma > dot
+                ? cleaned.replacingOccurrences(of: ".", with: "").replacingOccurrences(of: ",", with: ".")
+                : cleaned.replacingOccurrences(of: ",", with: "")
+        }
+        // 只有逗号时，仅在作千分位时删除（每个逗号后正好 3 位数字）；「12,50」留给本地小数点解析。
+        let isGrouping = cleaned.range(of: #"^\d{1,3}(,\d{3})+$"#, options: .regularExpression) != nil
         return isGrouping ? cleaned.replacingOccurrences(of: ",", with: "") : cleaned
     }
 }

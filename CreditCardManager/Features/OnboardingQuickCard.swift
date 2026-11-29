@@ -9,6 +9,8 @@ struct OnboardingQuickCardSheet: View {
     @Environment(\.openURL) private var openURL
     let notificationScheduler: NotificationScheduler
     let requestsSystemPermission: Bool
+    /// 卡已存入数据库（还没点「进入首页」）时调用。
+    var onSaved: () -> Void = {}
     let onFinish: () -> Void
 
     @State private var bankName = ""
@@ -203,6 +205,7 @@ struct OnboardingQuickCardSheet: View {
                 errorMessage = "保存失败，请稍后重试。"
                 return
             }
+            onSaved()
             if requestsSystemPermission {
                 _ = try? await notificationScheduler.requestPermission()
             }

@@ -80,7 +80,8 @@ struct OnboardingView: View {
         .sheet(isPresented: $showsQuickCard) {
             OnboardingQuickCardSheet(
                 notificationScheduler: notificationScheduler,
-                requestsSystemPermission: requestsSystemPermission
+                requestsSystemPermission: requestsSystemPermission,
+                onSaved: { session.persistOnboardingCompletion() }
             ) {
                 showsQuickCard = false
                 // 加卡页点「跳过」时还没问过通知权限：和「暂不添加」一样先问再进。已问过的不会再弹。

@@ -404,6 +404,24 @@ final class NotificationSchedulerTests: XCTestCase {
         XCTAssertTrue(fills.isEmpty)
     }
 
+    /// 「账单日后 45 天还款」：1 月 1 日出账、2 月 15 日还款，催填从 1 月 1 日开始，不能按 2 月 1 日算。
+    func testStatementOffsetFillUsesRealStatementDate() {
+        let scheduler = NotificationScheduler(
+            center: FakeNotificationCenterClient(),
+            calendar: calendar,
+            now: { self.date(2026, 12, 20, 0) },
+            preferencesProvider: { self.prefs(overdue: .off, privacy: .full) }
+        )
+        var snapshot = BillReminderSnapshot(
+            billID: UUID(), cardName: "招行", dueDate: date(2027, 2, 15, 9),
+            remainingAmount: 0, amountPending: true, statementDay: 1
+        )
+        snapshot.dueDaysAfterStatement = 45
+        let firstFill = scheduler.plans(for: snapshot).filter { $0.kind == .fillAmount }.map(\.fireDate).min()
+        XCTAssertEqual(firstFill.map { calendar.component(.month, from: $0) }, 1)
+        XCTAssertEqual(firstFill.map { calendar.component(.day, from: $0) }, 1)
+    }
+
     func testPrivateFillNotificationHidesBillName() {
         let scheduler = NotificationScheduler(
             center: FakeNotificationCenterClient(),

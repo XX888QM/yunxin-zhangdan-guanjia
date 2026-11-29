@@ -4,6 +4,48 @@ import XCTest
 @testable import CreditCardManager
 
 final class ReviewRegressionTests: XCTestCase {
+    /// 逗号、句点同时出现时，靠后的是小数点。
+    func testAmountNormalizationHandlesBothSeparatorOrders() {
+        XCTAssertEqual(NotificationQuickActionPerformer.normalizedAmountText("1.230,00"), "1230.00")
+        XCTAssertEqual(NotificationQuickActionPerformer.normalizedAmountText("1,230.50"), "1230.50")
+        XCTAssertEqual(NotificationQuickActionPerformer.normalizedAmountText("¥12,345"), "12345")
+        XCTAssertEqual(NotificationQuickActionPerformer.normalizedAmountText("3280.5元"), "3280.5")
+    }
+
+    /// 11 月 29 日识别「11 月 15 日还款」的旧短信：是今年已过的还款日，不能推到明年，也不能预填金额。
+    func testOldSmsDueDateIsNotPushedToNextYear() {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "Asia/Shanghai")!
+        let now = calendar.date(from: DateComponents(year: 2026, month: 11, day: 29, hour: 10))!
+        let parsed = BillTextParser.parse("【招商银行】您尾号1234信用卡本期账单金额3,200.50元，最后还款日11月15日。", now: now, calendar: calendar)
+        XCTAssertEqual(parsed.dueDate, calendar.date(from: DateComponents(year: 2026, month: 11, day: 15)))
+        let prefill = CardPrefill.make(from: parsed, currentTitle: "", today: now, calendar: calendar)
+        XCTAssertNil(prefill.amountText, "旧账单的金额不能填进新计划")
+        // 年底看明年初的还款日仍取明年。
+        let december = calendar.date(from: DateComponents(year: 2026, month: 12, day: 28, hour: 10))!
+        let next = BillTextParser.parse("本期账单金额100元，还款日1月5日", now: december, calendar: calendar)
+        XCTAssertEqual(next.dueDate, calendar.date(from: DateComponents(year: 2027, month: 1, day: 5)))
+    }
+
+    /// 逾期超过 16 笔：笔数补上了，合计也要补上省略的那些。
+    func testWidgetTotalIncludesOmittedOverdueAmount() {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "Asia/Shanghai")!
+        let today = calendar.date(from: DateComponents(year: 2026, month: 11, day: 29, hour: 10))!
+        let bills = (1...16).map { i in
+            WidgetBillSnapshot(id: UUID(), name: "账单\(i)", dueDate: calendar.date(byAdding: .day, value: -i, to: today)!,
+                               remainingAmount: 100, amountPending: false)
+        }
+        let snapshot = WidgetSnapshot(bills: bills, showsAmounts: true, generatedAt: today,
+                                      omittedOverdueCount: 1, omittedOverdueAmount: 100)
+        let display = snapshot.display(at: today, calendar: calendar)
+        XCTAssertEqual(display.totalCount, 17)
+        XCTAssertEqual(display.sevenDayTotal, 1_700)
+        // 旧快照没有省略金额：宁可不显示合计，也不能少算。
+        let legacy = WidgetSnapshot(bills: bills, showsAmounts: true, generatedAt: today, omittedOverdueCount: 1)
+        XCTAssertNil(legacy.display(at: today, calendar: calendar).sevenDayTotal)
+    }
+
     func testMonthlyBudgetUsesDecimalCentsWithoutFloatingPointRemainders() throws {
         let target = BudgetPreference.amount(from: 100.05)
         XCTAssertEqual(target, try XCTUnwrap(Decimal(string: "100.05")))

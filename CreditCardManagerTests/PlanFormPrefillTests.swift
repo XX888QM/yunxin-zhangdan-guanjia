@@ -154,6 +154,32 @@ final class PlanFormPrefillTests: XCTestCase {
         XCTAssertEqual(plan.displayedOccurrenceLimit, 12)
     }
 
+    /// 先动了第 3 期、再把总期数改到 1：跳过期多于总期数时，进度计算不能构造倒序区间崩溃。
+    @MainActor
+    func testProgressDoesNotCrashWhenSkippedPeriodsExceedLimit() throws {
+        let container = try ModelContainer(
+            for: CreditCard.self, Bill.self, BillPlan.self, PaymentRecord.self,
+            configurations: ModelConfiguration(isStoredInMemoryOnly: true)
+        )
+        let context = container.mainContext
+        let cal = Calendar.current
+        let now = Date()
+        let start = cal.date(byAdding: .month, value: -5, to: cal.startOfDay(for: now))!
+        let plan = BillPlan(
+            title: "车贷", kind: .life, category: .carLoan, amountMode: .fixed, fixedAmount: 1_000,
+            startDate: start, recurrenceUnit: .month, recurrenceInterval: 1, occurrenceLimit: 24
+        )
+        context.insert(plan)
+        try BillPlanCoordinator(modelContext: context, calendar: cal, now: { now }).installNewPlan(plan, asOf: now)
+        for bill in plan.bills where bill.occurrenceIndex != 2 { context.delete(bill) }
+        try context.save()
+        plan.scheduleBaseIndex = 3
+        plan.occurrenceLimit = 1
+        XCTAssertGreaterThan(plan.installmentCountingBase, plan.occurrenceLimit ?? 0, "前提：跳过期多于总期数")
+        XCTAssertEqual(plan.displayedOccurrenceLimit, 0)
+        XCTAssertNil(installmentProgressText(plan, now: now, calendar: cal))
+    }
+
     /// 总期数先校验用户看到的值，再加跳过期数：填 0 不能因加了偏移而通过，存储值也不能超过 600。
     func testStoredLimitValidatesShownValueBeforeOffset() {
         XCTAssertNil(PlanOccurrenceLimit.storedLimit(shown: 0, offset: 1))

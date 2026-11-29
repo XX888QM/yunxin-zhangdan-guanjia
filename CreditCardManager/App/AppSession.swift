@@ -94,6 +94,12 @@ final class AppSession: ObservableObject {
         defaults.set(true, forKey: Self.hasCompletedOnboardingKey)
     }
 
+    /// 引导页首次加卡已保存：先只把「已完成引导」写盘，界面仍停在加卡完成页。
+    /// 用户没点「进入首页」就退出时，下次启动直接进首页，不会再引导加卡、重复建卡。
+    func persistOnboardingCompletion() {
+        defaults.set(true, forKey: Self.hasCompletedOnboardingKey)
+    }
+
     /// 进入 inactive：认证进行中不得加锁（系统 Face ID/密码面板会短暂 inactive）。
     func sceneDidBecomeInactive() {
         guard !appLock.isAuthenticating else { return }

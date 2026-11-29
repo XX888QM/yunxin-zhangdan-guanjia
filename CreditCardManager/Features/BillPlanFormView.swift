@@ -394,7 +394,16 @@ struct BillPlanFormView: View {
 
     /// 保存时真正用的首次日期；新建按「每月几号」但还没选时为 nil。
     private var effectiveStartDate: Date? {
-        if usesStatementOffset { return statementOffsetFirstDueDate }
+        if usesStatementOffset {
+            // 编辑老计划且账单日、天数都没变：沿用原首次日期。按今天重算会把「每两个月」的期次错开一个月，
+            // 也会让以后各期的序号对不上。
+            if let plan,
+               plan.dueDaysAfterStatement == Int(dueDaysAfterStatementText.trimmingCharacters(in: .whitespacesAndNewlines)),
+               plan.statementOffset?.statementDay == statementDay {
+                return startDate
+            }
+            return statementOffsetFirstDueDate
+        }
         return DayOfMonth.resolvedStartDate(
             usesDueDay: usesDueDayPicker,
             dueDay: dueDay,
@@ -582,7 +591,9 @@ struct BillPlanFormView: View {
             statementDay: kind == .creditCard && statementDay > 0 ? statementDay : nil
         )
         snapshot.isReminderItem = category == .reminder
-        snapshot.graceDays = Int(graceDaysText.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+        snapshot.graceDays = 0 // 1.0.12 起不再提供宽限期提醒，预览要和实际排程一致。
+        snapshot.dueDaysAfterStatement = usesStatementOffset
+            ? Int(dueDaysAfterStatementText.trimmingCharacters(in: .whitespacesAndNewlines)) : nil
         return snapshot
     }
 
@@ -769,7 +780,9 @@ struct BillPlanFormView: View {
 
     private func setRecurrence(_ unit: RecurrenceUnit, interval: Int) {
         // 从「每月几号」切到「仅一次 / 每年」时，把已选的号换成具体日期，别跳回今天。
-        if usesDueDayPicker, dueDay > 0, let date = effectiveStartDate {
+        // 在「每月 / 每两个月 / 每季度…」之间切换仍按「每月几号」处理（29–31 号走锚点），不能钳成具体日期，
+        // 否则选 31 号切到「每两个月」后会按 30 号生成。
+        if usesDueDayPicker, unit != .month, dueDay > 0, let date = effectiveStartDate {
             startDate = date
             exactStartDate = true
         }
@@ -1145,7 +1158,10 @@ struct BillPlanFormView: View {
     }
 
     /// 编辑时表单里的期数不含从未生成的跳过期，存回去要加上。
-    private var editingLimitOffset: Int { plan?.installmentCountingBase ?? 0 }
+    private var editingLimitOffset: Int {
+        guard let plan else { return 0 }
+        return min(plan.installmentCountingBase, plan.occurrenceLimit ?? .max)
+    }
 
     private var expectedLastOccurrenceDate: Date? {
         let trimmedLimit = occurrenceLimitText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1169,7 +1185,15 @@ struct BillPlanFormView: View {
            }) {
             return existing.scheduledDueDate
         }
-        let rule = RecurrenceRule(startDate: ruleStart, unit: recurrenceUnit, interval: recurrenceInterval)
+        // 「账单日后第 N 天」的计划按账单日推算各期，末期预览要用同一套规则。
+        let days = Int(dueDaysAfterStatementText.trimmingCharacters(in: .whitespacesAndNewlines))
+        let rule = RecurrenceRule(
+            startDate: ruleStart,
+            unit: recurrenceUnit,
+            interval: recurrenceInterval,
+            statementOffset: usesStatementOffset
+                ? days.map { RecurrenceRule.StatementOffset(statementDay: statementDay, days: $0) } : nil
+        )
         let today = calendar.startOfDay(for: Date())
         let base: Int
         let effectiveDate: Date

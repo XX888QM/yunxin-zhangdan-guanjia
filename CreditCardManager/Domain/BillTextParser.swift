@@ -360,7 +360,7 @@ enum BillTextParser {
         return .date(year: year, month: month, day: day)
     }
 
-    /// 无年份时：到期日取「今天往前 7 天」当天或之后最近的一次（刚过几天的到期日仍算今年）；
+    /// 无年份时：到期日取离今天最近的一次（早已过去的旧短信按已过期处理，不推到明年）；
     /// 账单日取「今天往后 7 天」当天或之前最近的一次（账单日通常已经过去）。日期不存在（如 2月30日）返回 nil。
     private static func resolveDate(year: Int?, month: Int, day: Int, field: Field, now: Date, calendar: Calendar) -> Date? {
         func make(_ y: Int) -> Date? {
@@ -373,8 +373,11 @@ enum BillTextParser {
         let currentYear = calendar.component(.year, from: today)
         let years = (currentYear - 4)...(currentYear + 4) // 覆盖 2月29日
         if field == .dueDate {
-            guard let anchor = calendar.date(byAdding: .day, value: -7, to: today) else { return nil }
-            return years.lazy.compactMap(make).first { $0 >= anchor }
+            // 取离今天最近的那一年：旧短信里早已过去的还款日应识别成今年（已过期，不预填金额），
+            // 不能推到明年当成下一期。跨年（12 月底看 1 月初的还款日）仍会取到明年。
+            return years.compactMap(make).min {
+                abs($0.timeIntervalSince(today)) < abs($1.timeIntervalSince(today))
+            }
         }
         guard let anchor = calendar.date(byAdding: .day, value: 7, to: today) else { return nil }
         return years.reversed().lazy.compactMap(make).first { $0 <= anchor }
