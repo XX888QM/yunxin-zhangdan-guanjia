@@ -61,6 +61,7 @@
 		A23AB19420061754619294C5 /* PrivacyShieldWindowTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = FAB5D5D07ACF7490C56AE06D /* PrivacyShieldWindowTests.swift */; };
 		AA675E224F6D80882D750F23 /* BillPlanDeletion.swift in Sources */ = {isa = PBXBuildFile; fileRef = 28FA68BC3FA51E89EB2DCA54 /* BillPlanDeletion.swift */; };
 		ACAE4F3E0E69A8B65D4C16B1 /* BillEditTransaction.swift in Sources */ = {isa = PBXBuildFile; fileRef = 559829BF3D77D0F635A4DBF2 /* BillEditTransaction.swift */; };
+		AFCF3374CA99FF5323ECC5E3 /* Lucide-LICENSE.txt in Resources */ = {isa = PBXBuildFile; fileRef = 1DA9279132AC07F0D0B83753 /* Lucide-LICENSE.txt */; };
 		B06DBB4D99B3706E008075BC /* OnboardingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 162A983ECB5282B837D2A0DC /* OnboardingView.swift */; };
 		B39F37688E59ACBA4694D2E9 /* WidgetSnapshotStoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F9831D5CEB1EF39FC2D67F0B /* WidgetSnapshotStoreTests.swift */; };
 		B428F215C0AAE74C1363F909 /* SmokeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = EF55667B7051D260C8787003 /* SmokeTests.swift */; };
@@ -138,6 +139,7 @@
 		1593B8F610BA79986391AB07 /* SensitiveReferenceFormatter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SensitiveReferenceFormatter.swift; sourceTree = "<group>"; };
 		162A983ECB5282B837D2A0DC /* OnboardingView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OnboardingView.swift; sourceTree = "<group>"; };
 		16EED3C6B5822859D90E9B3F /* PlanStatementCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlanStatementCard.swift; sourceTree = "<group>"; };
+		1DA9279132AC07F0D0B83753 /* Lucide-LICENSE.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = "Lucide-LICENSE.txt"; sourceTree = "<group>"; };
 		1EEC4608E962FC82A1273EEB /* NotificationCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotificationCoordinator.swift; sourceTree = "<group>"; };
 		1EF7B1A88937A4F25EAF8E31 /* BillRules.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BillRules.swift; sourceTree = "<group>"; };
 		202A833EAC6AF7617E94A6CA /* BackupSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BackupSettingsView.swift; sourceTree = "<group>"; };
@@ -319,6 +321,7 @@
 			isa = PBXGroup;
 			children = (
 				B63DDDF3FDAD22D056134859 /* Assets.xcassets */,
+				1DA9279132AC07F0D0B83753 /* Lucide-LICENSE.txt */,
 				BBDB66D5000E4526BE17D145 /* PrivacyInfo.xcprivacy */,
 			);
 			path = Resources;
@@ -567,6 +570,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				B75FC7A7BA7A4593BB7FAB91 /* Assets.xcassets in Resources */,
+				AFCF3374CA99FF5323ECC5E3 /* Lucide-LICENSE.txt in Resources */,
 				7BD5EBF01ACD15DC24AB2AA6 /* PrivacyInfo.xcprivacy in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -857,7 +861,7 @@
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				CODE_SIGN_STYLE = Automatic;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 21;
+				CURRENT_PROJECT_VERSION = 22;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				DEVELOPMENT_TEAM = GQ88TJ8DVY;
 				ENABLE_NS_ASSERTIONS = NO;
@@ -919,7 +923,7 @@
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				CODE_SIGN_STYLE = Automatic;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 21;
+				CURRENT_PROJECT_VERSION = 22;
 				DEBUG_INFORMATION_FORMAT = dwarf;
 				DEVELOPMENT_TEAM = GQ88TJ8DVY;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;

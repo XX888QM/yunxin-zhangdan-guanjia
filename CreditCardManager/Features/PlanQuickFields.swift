@@ -6,6 +6,15 @@ import SwiftUI
 enum DayOfMonth {
     static let all = Array(1...31)
 
+    static func firstDueDate(statementDay: Int, daysAfter: Int, today: Date, calendar: Calendar) -> Date? {
+        // 从今天倒推最早可用的账单日，60 天可能跨过三个自然月。
+        guard all.contains(statementDay), PlanRepaymentRules.dueDaysAfterStatementRange.contains(daysAfter),
+              let earliest = calendar.date(byAdding: .day, value: -daysAfter, to: calendar.startOfDay(for: today))
+        else { return nil }
+        let statement = nextDate(day: statementDay, onOrAfter: earliest, calendar: calendar)
+        return calendar.date(byAdding: .day, value: daysAfter, to: statement)
+    }
+
     /// 今天或以后第一期的还款日：本月没有「day 号」（11 月选 31 号）就是本月最后一天，不整月跳过；
     /// 这时规则锚点要放到更早的月份（见 `ruleAnchor`），以后每月才仍按 31 号生成。
     static func nextDate(day: Int, onOrAfter today: Date, calendar: Calendar) -> Date {
@@ -80,6 +89,10 @@ struct CardPrefill: Equatable {
             result.title = bank + "信用卡"
         }
         result.bankCardNumber = parsed.cardLastFour
+        if parsed.hasDateConflict {
+            result.skippedAmount = parsed.statementAmount != nil
+            return result
+        }
         if let statement = parsed.statementDate {
             result.statementDay = calendar.component(.day, from: statement)
         }
@@ -93,6 +106,24 @@ struct CardPrefill: Equatable {
         }
         result.skippedAmount = parsed.statementAmount != nil && result.amountText == nil
         return result
+    }
+}
+
+extension ParsedBillText {
+    /// 单期补填或修改时，先核对当前选中的还款日，再同时更新可见字段。
+    func fillAmountFields(
+        for selectedDate: Date, category: BillCategory,
+        amount: inout String, minimum: inout String, calendar: Calendar = .current
+    ) -> String? {
+        if hasDateConflict {
+            return "识别到的账期不明确，未更改原有内容。请核对日期后再填写。"
+        }
+        if let dueDate, !calendar.isDate(dueDate, inSameDayAs: selectedDate) {
+            return "识别到的还款日与本期不一致，未更改原有内容。请核对账期后再填写。"
+        }
+        if let statementAmount { amount = NSDecimalNumber(decimal: statementAmount).stringValue }
+        if category == .creditCard, let minimumPayment { minimum = NSDecimalNumber(decimal: minimumPayment).stringValue }
+        return nil
     }
 }
 
@@ -112,7 +143,7 @@ struct DayOfMonthPicker: View {
     }
 }
 
-/// 3 列大格子单选（银行、到期事项常用名称）；选中打勾并加主色描边。放在 Form 行里时每格可单独点。
+/// 银行、到期事项的常用名称。随字号调整列数，保留完整名称。
 struct QuickChoiceGrid: View {
     static let banks = [
         "招商银行", "工商银行", "建设银行", "农业银行", "中国银行", "交通银行",
@@ -122,33 +153,29 @@ struct QuickChoiceGrid: View {
     let options: [String]
     let selected: String?
     let onSelect: (String) -> Void
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @ScaledMetric(relativeTo: .subheadline) private var minimumWidth: CGFloat = 92
 
     var body: some View {
-        let columns = Array(
-            repeating: GridItem(.flexible(), spacing: 8),
-            count: dynamicTypeSize.isAccessibilitySize ? 2 : 3
-        )
-        LazyVGrid(columns: columns, spacing: 8) {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: minimumWidth), spacing: 8)], spacing: 8) {
             ForEach(options, id: \.self) { option in
                 let isSelected = option == selected
                 Button { onSelect(option) } label: {
-                    HStack(spacing: 4) {
-                        if isSelected { Image(systemName: "checkmark.circle.fill") }
+                    HStack(spacing: 3) {
+                        if isSelected { AppIcon("check", size: 15) }
                         Text(option)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.7)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     .font(.subheadline.weight(isSelected ? .semibold : .regular))
-                    .foregroundStyle(isSelected ? Color.accentColor : .primary)
+                    .foregroundStyle(isSelected ? AppStyle.accent : AppStyle.ink)
                     .padding(.horizontal, 4)
+                    .padding(.vertical, 6)
                     .frame(maxWidth: .infinity, minHeight: 44)
-                    .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 8))
+                    .background(isSelected ? AppStyle.tintSurface : AppStyle.canvas, in: RoundedRectangle(cornerRadius: 10))
                     .overlay {
-                        RoundedRectangle(cornerRadius: 8)
-                            .stroke(isSelected ? Color.accentColor : .clear, lineWidth: 2)
+                        RoundedRectangle(cornerRadius: 10)
+                            .strokeBorder(isSelected ? AppStyle.accent : AppStyle.line, lineWidth: 1)
                     }
-                    .contentShape(RoundedRectangle(cornerRadius: 8))
+                    .contentShape(RoundedRectangle(cornerRadius: 10))
                 }
                 .buttonStyle(.plain)
                 .accessibilityAddTraits(isSelected ? .isSelected : [])
@@ -160,24 +187,35 @@ struct QuickChoiceGrid: View {
 }
 
 extension NotificationScheduler {
-    /// 新加的账单第一次会在什么时候提醒：所有未结清期数里、还没过的最早一条；按提醒规则推算，
-    /// 不读系统待发列表，也不保证系统一定送达。没有要发的提醒（如逾期提醒设为「关闭」）返回 nil。
-    func firstReminderDate(for plan: BillPlan, after now: Date = Date()) -> Date? {
-        plan.bills.filter(\.isOpen)
-            .compactMap { firstReminderDate(for: BillReminderSnapshot(bill: $0), after: now) }
-            .min()
-    }
-
+    /// 保存前只预览规则，实际排程以保存后的待发列表为准。
     func firstReminderDate(for snapshot: BillReminderSnapshot, after now: Date = Date()) -> Date? {
         plans(for: snapshot).map(\.fireDate).filter { $0 > now }.min()
     }
 
-    /// 「第一次提醒 11月13日 周五 09:00」；还款日就是今天、今天的提醒已过时，第一条其实是明天的逾期提醒，要说清楚。
-    static func firstReminderText(_ first: Date, due: Date, calendar: Calendar = .current) -> String {
-        let time = ReminderSettingsView.timeText(first, calendar: calendar)
-        guard calendar.isDateInToday(due), calendar.startOfDay(for: first) > calendar.startOfDay(for: due) else {
-            return "首次提醒 \(time)"
+    /// 对账成功后只核对首期，不能拿下一期的提前提醒当作本期的逾期提醒。
+    func firstReminderReceipt(
+        for plan: BillPlan, report: NotificationReconcileReport,
+        after now: Date = Date(), calendar: Calendar = .current
+    ) async -> (text: String, scheduled: Bool) {
+        guard let bill = plan.bills.min(by: { $0.occurrenceIndex < $1.occurrenceIndex }), bill.isOpen else {
+            return ("暂无待提醒的首期账单", false)
         }
-        return "还款日为今天，今日提醒时间已过；如未还款，将于 \(time) 发送逾期提醒"
+        let status = OccurrenceReminderStatus(
+            snapshot: BillReminderSnapshot(bill: bill), upcoming: await upcomingBillReminders(limit: 200),
+            overdueFrequency: currentPreferences().overdueFrequency, now: now, calendar: calendar
+        )
+        if let first = status.next {
+            let time = ReminderSettingsView.timeText(first.fireDate, calendar: calendar)
+            let text = "首次提醒 \(time) · \(first.kind.title)"
+            switch status.due {
+            case .scheduled: return (text, true)
+            case .passed: return ("到期提醒时间已过。\(text)", true)
+            case .missing: return ("\(text)。到期当天的提醒暂未安排", true)
+            }
+        }
+        if status.overdueRemindersOff {
+            return ("本期提醒时间已过，逾期提醒已关闭", false)
+        }
+        return (report.droppedCount > 0 ? "待发提醒名额已满，本期暂未安排提醒" : "本期暂无待发提醒", false)
     }
 }

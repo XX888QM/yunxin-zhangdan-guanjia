@@ -2,44 +2,123 @@ import PhotosUI
 import SwiftData
 import SwiftUI
 
+extension View {
+    /// 金额输入后仍保留字段名，把焦点和自动化标识留在输入框上。
+    func billAmountField(_ title: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title)
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(AppStyle.secondary)
+                .accessibilityHidden(true)
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text("¥")
+                    .foregroundStyle(AppStyle.accent)
+                    .accessibilityHidden(true)
+                self
+                    .keyboardType(.decimalPad)
+                    .accessibilityLabel("\(title)，单位元")
+            }
+            .font(.title2.weight(.semibold))
+            .monospacedDigit()
+            .foregroundStyle(AppStyle.ink)
+        }
+        .padding(.vertical, 5)
+    }
+}
+
+struct MinimumPaymentField: View {
+    @Binding var text: String
+    let identifier: String
+
+    var body: some View {
+        LabeledContent("最低还款额") {
+            TextField("选填", text: $text)
+                .multilineTextAlignment(.trailing)
+                .keyboardType(.decimalPad)
+                .monospacedDigit()
+                .accessibilityLabel("最低还款额，选填，单位元")
+                .accessibilityIdentifier(identifier)
+        }
+    }
+}
+
+struct BillEntrySummary: View {
+    let bill: Bill
+
+    var body: some View {
+        HStack(spacing: 10) {
+            BillCategoryIcon(category: bill.category, size: 40)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(bill.homeName).font(.headline)
+                Text((bill.isReminderItem ? "到期日 " : "还款日 ") + AppFormat.dueDate(bill.dueDate))
+                    .font(.subheadline)
+                    .foregroundStyle(AppStyle.secondary)
+            }
+        }
+    }
+}
+
 /// 粘贴银行短信 / 选一张账单截图，在手机本地识别出应还、最低还款和到期日；结果只用于预填，用户确认后才保存。
 struct BillTextRecognitionSection: View {
+    var prefillNote: Binding<String?> = .constant(nil)
     let onResult: (ParsedBillText) -> Void
     @State private var photoItem: PhotosPickerItem?
     @State private var isRecognizing = false
     @State private var hint: String?
 
     var body: some View {
+        let recognizing = isRecognizing
+        let icon = AppIcon("scan-text", size: 20)
+        let photoTitle = recognizing ? "正在识别截图…" : "识别账单截图"
         Section {
-            PasteButton(payloadType: String.self) { strings in
-                Task { @MainActor in apply(BillTextParser.parse(strings.joined(separator: "\n"), now: Date(), calendar: .current)) }
+            LabeledContent("银行短信") {
+                PasteButton(payloadType: String.self) { strings in
+                    Task { @MainActor in apply(BillTextParser.parse(strings.joined(separator: "\n"), now: Date(), calendar: .current)) }
+                }
+                .accessibilityLabel("粘贴银行短信")
+                .accessibilityIdentifier("bill.recognize.paste")
             }
-            .accessibilityIdentifier("bill.recognize.paste")
             PhotosPicker(selection: $photoItem, matching: .images) {
-                Label(isRecognizing ? "正在识别…" : "从账单截图识别", systemImage: "text.viewfinder")
+                HStack(spacing: 10) {
+                    if recognizing {
+                        ProgressView()
+                    } else {
+                        icon
+                    }
+                    Text(photoTitle)
+                }
+                .foregroundStyle(AppStyle.accent)
             }
             .disabled(isRecognizing)
             .accessibilityIdentifier("bill.recognize.photo")
             if let hint {
                 Text(hint)
                     .font(.footnote)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(AppStyle.secondary)
                     .accessibilityIdentifier("bill.recognize.hint")
+                if let note = prefillNote.wrappedValue {
+                    Text(note)
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(AppStatusColor.soon)
+                        .accessibilityIdentifier("plan.form.prefillNote")
+                }
             }
         } header: {
-            Text("自动识别（选填）")
+            Text("账单识别（可选）")
         } footer: {
-            Text("复制银行短信后点「粘贴」，或选一张银行 App 账单截图。只在手机本地识别，不上传、不保存图片。识别结果请核对。")
+            Text("仅在本机识别，不上传或保存截图。请核对识别结果后再保存。")
         }
         .onChange(of: photoItem) { _, item in
             guard let item else { return }
             isRecognizing = true
+            hint = nil
+            prefillNote.wrappedValue = nil
             Task { @MainActor in
                 defer { isRecognizing = false; photoItem = nil }
                 guard let data = try? await item.loadTransferable(type: Data.self),
                       let image = UIImage(data: data)?.cgImage,
                       let text = try? await BillImageTextRecognizer.recognizeText(in: image) else {
-                    hint = "没识别出文字，请换一张清晰的截图或手动填写。"
+                    hint = "无法识别文字，请选择清晰的账单截图或手动填写。"
                     return
                 }
                 apply(BillTextParser.parse(text, now: Date(), calendar: .current))
@@ -48,17 +127,18 @@ struct BillTextRecognitionSection: View {
     }
 
     private func apply(_ parsed: ParsedBillText) {
+        prefillNote.wrappedValue = nil
         guard !parsed.isEmpty else {
-            hint = "没找到账单金额，请手动填写。"
+            hint = parsed.hasDateConflict ? "账期不明确，未应用识别结果。请核对日期。" : "未识别到账单信息，请手动填写。"
             return
         }
         var parts: [String] = []
-        if let amount = parsed.statementAmount { parts.append("应还 ¥\(NSDecimalNumber(decimal: amount).stringValue)") }
-        if let minimum = parsed.minimumPayment { parts.append("最低 ¥\(NSDecimalNumber(decimal: minimum).stringValue)") }
+        if let amount = parsed.statementAmount { parts.append("应还 \(AppFormat.currency(amount))") }
+        if let minimum = parsed.minimumPayment { parts.append("最低还款额 \(AppFormat.currency(minimum))") }
         if let due = parsed.dueDate {
-            parts.append("到期 \(due.formatted(.dateTime.month().day().locale(Locale(identifier: "zh-Hans-CN"))))")
+            parts.append("还款日 \(AppFormat.dueDate(due))")
         }
-        hint = parts.isEmpty ? "没找到账单金额，请手动填写。" : "已识别：" + parts.joined(separator: "，") + "（请核对）"
+        hint = parts.isEmpty ? "未识别到应还金额，请手动填写。" : "识别结果  " + parts.joined(separator: " · ")
         onResult(parsed)
     }
 }
@@ -93,7 +173,7 @@ struct BillFormView: View {
         _billingMonth = State(initialValue: calendar.date(
             from: calendar.dateComponents([.year, .month], from: sourceMonth)
         )!)
-        _amountText = State(initialValue: bill.map { String(describing: $0.amount) } ?? "")
+        _amountText = State(initialValue: bill.map { $0.amountPending ? "" : String(describing: $0.amount) } ?? "")
         _dueDate = State(initialValue: bill?.dueDate ?? Date())
         _note = State(initialValue: bill?.note ?? "")
     }
@@ -126,22 +206,27 @@ struct BillFormView: View {
                 .pickerStyle(.menu)
                 .accessibilityIdentifier("bill.form.billingMonth")
 
-                TextField("账单金额", text: $amountText)
-                    .keyboardType(.decimalPad)
-                    .accessibilityIdentifier("bill.form.amount")
-
-                LabeledContent("已还金额") {
-                    Text(currentPaidAmount.formatted(.number.precision(.fractionLength(0...BillInputRules.displayFractionDigits(for: currentPaidAmount)))))
-                        .foregroundStyle(.secondary)
+                if bill?.isReminderItem != true {
+                    TextField("0.00", text: $amountText)
+                        .accessibilityIdentifier("bill.form.amount")
+                        .billAmountField("账单金额")
+                    LabeledContent("已还金额") {
+                        Text(AppFormat.currency(currentPaidAmount))
+                            .monospacedDigit()
+                            .foregroundStyle(AppStyle.secondary)
+                    }
+                    .accessibilityIdentifier("bill.form.paidAmount")
                 }
-                .accessibilityIdentifier("bill.form.paidAmount")
 
-                DatePicker("还款日", selection: $dueDate, displayedComponents: .date)
+                DatePicker(bill?.isReminderItem == true ? "到期日" : "还款日", selection: $dueDate, displayedComponents: .date)
                     .accessibilityIdentifier("bill.form.dueDate")
 
-                TextField("备注（可选）", text: $note, axis: .vertical)
-                    .lineLimit(1...5)
-                    .accessibilityIdentifier("bill.form.note")
+                LabeledContent("备注") {
+                    TextField("选填", text: $note, axis: .vertical)
+                        .lineLimit(1...5)
+                        .multilineTextAlignment(.trailing)
+                        .accessibilityIdentifier("bill.form.note")
+                }
             }
 
             if isSaving {
@@ -151,6 +236,8 @@ struct BillFormView: View {
                 }
             }
         }
+        .appListStyle()
+        .scrollDismissesKeyboard(.interactively)
         .navigationTitle(bill == nil ? "添加账单" : "编辑账单")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -160,8 +247,9 @@ struct BillFormView: View {
                     .accessibilityIdentifier("bill.form.cancel")
             }
             ToolbarItem(placement: .confirmationAction) {
-                Button("保存") { save() }
+                Button("保存", action: save)
                     .disabled(isSaving)
+                    .accessibilityLabel("保存账单")
                     .accessibilityIdentifier("bill.form.save")
             }
         }
@@ -182,7 +270,7 @@ struct BillFormView: View {
             get: { errorMessage != nil },
             set: { if !$0 { errorMessage = nil } }
         )) {
-            Button("好") { errorMessage = nil }
+            Button("确定") { errorMessage = nil }
         } message: {
             Text(errorMessage ?? "").accessibilityIdentifier("bill.form.error")
         }
@@ -193,7 +281,7 @@ struct BillFormView: View {
                 set: { if !$0 { notificationWarning = nil } }
             )
         ) {
-            Button("好") {
+            Button("确定") {
                 if dismissAfterWarning { dismiss() }
             }
         } message: {
@@ -247,13 +335,18 @@ struct BillFormView: View {
     }
 
     private func save() {
+        guard !isSaving else { return }
         errorMessage = nil
         notificationWarning = nil
         let card = cards.first(where: { $0.id == selectedCardID })
+        guard let edited = BillInputRules.editedAmount(amountText, for: bill) else {
+            errorMessage = "请输入大于 0 的账单金额，最多保留两位小数"
+            return
+        }
 
         do {
             let value = try BillDraft(
-                amountText: amountText,
+                amountText: String(describing: edited.amount),
                 paidAmountText: String(describing: currentPaidAmount),
                 dueDate: dueDate,
                 billingMonth: billingMonth,
@@ -270,7 +363,7 @@ struct BillFormView: View {
                     bill.note = value.note
                     bill.isEdited = true
                     bill.updatedAt = Date()
-                    if bill.amountPending, value.amount > 0 { bill.amountPending = false }
+                    bill.amountPending = edited.pending
                 }
             } else {
                 modelContext.insert(Bill(
@@ -317,11 +410,10 @@ struct BillFormView: View {
 struct RepaymentSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.modelContext) private var modelContext
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     let bill: Bill
     let notificationScheduler: NotificationScheduler
-    /// 从单期详情「部分还款」进来时直接是填金额的模式；通知「确认已还清」和其他入口仍默认全额。
-    private let startsWithPartial: Bool
 
     @State private var amountText = ""
     @State private var paidAt = Calendar.current.startOfDay(for: Date())
@@ -337,30 +429,37 @@ struct RepaymentSheet: View {
     init(bill: Bill, notificationScheduler: NotificationScheduler, startsWithPartial: Bool = false) {
         self.bill = bill
         self.notificationScheduler = notificationScheduler
-        self.startsWithPartial = startsWithPartial
         _isFullPayment = State(initialValue: !startsWithPartial)
     }
 
     var body: some View {
         Form {
             Section {
-                Text("\(bill.displayName) · 还款日 \(AppFormat.dueDate(bill.dueDate)) · 还需还 \(AppFormat.currency(remaining))")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .accessibilityLabel("\(bill.displayName)，还款日 \(AppFormat.dueDate(bill.dueDate))，还需还 \(spokenCurrency(remaining))")
-                    .accessibilityIdentifier("bill.repayment.remaining")
-                Picker("还款方式", selection: $isFullPayment) {
-                    Text("全部还清").tag(true)
-                    Text("部分还款").tag(false)
+                VStack(alignment: .leading, spacing: 12) {
+                    BillEntrySummary(bill: bill)
+                    LabeledContent("本期剩余应还") {
+                        Text(AppFormat.currency(remaining))
+                            .font(.title2.weight(.semibold))
+                            .monospacedDigit()
+                            .foregroundStyle(AppStyle.ink)
+                    }
                 }
-                .pickerStyle(.segmented)
-                .accessibilityIdentifier("bill.repayment.mode")
+                .padding(.vertical, 6)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("\(bill.homeName)，还款日 \(AppFormat.dueDate(bill.dueDate))，本期剩余应还 \(spokenCurrency(remaining))")
+                .accessibilityIdentifier("bill.repayment.remaining")
+            }
+            Section {
+                if dynamicTypeSize.isAccessibilitySize {
+                    paymentMode.pickerStyle(.inline)
+                } else {
+                    paymentMode.pickerStyle(.segmented)
+                }
                 if !isFullPayment {
-                    TextField("这次还了多少", text: $amountText)
-                        .keyboardType(.decimalPad)
-                        .font(.title3)
+                    TextField("0.00", text: $amountText)
                         .focused($amountFocused)
                         .accessibilityIdentifier("bill.repayment.amount")
+                        .billAmountField("本次还款金额")
                 }
                 DatePicker(
                     "还款日期",
@@ -369,14 +468,14 @@ struct RepaymentSheet: View {
                     displayedComponents: .date
                 )
                 .accessibilityIdentifier("bill.repayment.date")
-                TextField("备注（可选）", text: $note, axis: .vertical)
-                    .accessibilityIdentifier("bill.repayment.note")
-                if let errorMessage {
-                    Text(errorMessage)
-                        .font(.subheadline)
-                        .foregroundStyle(AppStatusColor.overdue)
-                        .accessibilityIdentifier("bill.repayment.error")
+                LabeledContent("备注") {
+                    TextField("选填，最多 \(SensitiveReferenceFormatter.noteMaxLength) 字", text: $note, axis: .vertical)
+                        .lineLimit(1...4)
+                        .multilineTextAlignment(.trailing)
+                        .accessibilityIdentifier("bill.repayment.note")
                 }
+            } footer: {
+                Text("仅记录已完成的还款，不会实际扣款。")
             }
 #if DEBUG
             if ProcessInfo.processInfo.arguments.contains("-ui-testing"),
@@ -400,7 +499,9 @@ struct RepaymentSheet: View {
                 }
             }
         }
-        .navigationTitle(startsWithPartial ? "部分还款" : "记录还款")
+        .appListStyle()
+        .scrollDismissesKeyboard(.interactively)
+        .navigationTitle("记录还款")
         .navigationBarTitleDisplayMode(.inline)
         .accessibilityIdentifier("repayment.sheet")
         .toolbar {
@@ -409,14 +510,25 @@ struct RepaymentSheet: View {
                     .disabled(isSaving)
                     .accessibilityIdentifier("bill.repayment.cancel")
             }
+            ToolbarItem(placement: .confirmationAction) {
+                Button("保存", action: save)
+                    .disabled(isSaving || didSave)
+                    .accessibilityLabel("保存还款记录")
+                    .accessibilityIdentifier("bill.repayment.save")
+            }
         }
-        .safeAreaInset(edge: .bottom) {
-            Button(isFullPayment ? "还清 \(AppFormat.currency(remaining))" : "保存这笔还款", action: save)
-                .buttonStyle(PrimaryButtonStyle())
-                .disabled(isSaving || didSave)
-                .accessibilityIdentifier("bill.repayment.save")
-                .padding(16)
-                .background(.bar)
+        .safeAreaInset(edge: .top) {
+            if let errorMessage {
+                Text(errorMessage)
+                    .font(.subheadline)
+                    .foregroundStyle(AppStatusColor.overdue)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                    .background(AppStyle.canvas)
+                    .accessibilityIdentifier("bill.repayment.error")
+            }
         }
         .alert(
             postSaveWarningTitle,
@@ -430,7 +542,7 @@ struct RepaymentSheet: View {
                 }
             )
         ) {
-            Button("好") { dismiss() }
+            Button("确定") { dismiss() }
         } message: {
             Text(postSaveWarning ?? "")
         }
@@ -443,6 +555,14 @@ struct RepaymentSheet: View {
             amountText = full ? String(describing: remaining) : ""
             amountFocused = !full
         }
+    }
+
+    private var paymentMode: some View {
+        Picker("还款方式", selection: $isFullPayment) {
+            Text("全额还款").tag(true)
+            Text("部分还款").tag(false)
+        }
+        .accessibilityIdentifier("bill.repayment.mode")
     }
 
     private var remaining: Decimal {
@@ -463,7 +583,7 @@ struct RepaymentSheet: View {
             return
         }
         guard payment <= remaining else {
-            errorMessage = "还款金额不能超过还需还的 \(AppFormat.currency(remaining))"
+            errorMessage = "还款金额不能超过本期剩余应还金额 \(AppFormat.currency(remaining))"
             return
         }
 
@@ -482,9 +602,9 @@ struct RepaymentSheet: View {
                 didSave = true
                 if result.postSaveReport.scheduleErrorMessage != nil {
                     postSaveWarningTitle = "账单更新失败"
-                    postSaveWarning = "还款已记录，但下一期生成失败，重开 App 会自动补上。"
+                    postSaveWarning = "还款已记录，下一期账单生成失败。请稍后重新打开应用。"
                 } else if notificationScheduler.shouldPresentCapacityWarning(for: result.postSaveReport.notificationReport) {
-                    postSaveWarningTitle = "部分提醒没排上"
+                    postSaveWarningTitle = "部分提醒未安排"
                     postSaveWarning = "还款已记录，但\(result.postSaveReport.notificationReport.capacityDescription)"
                 } else if !result.postSaveReport.notificationReport.isSuccessful,
                           !result.postSaveReport.notificationReport.failedOnlyForAuthorization {
@@ -494,11 +614,11 @@ struct RepaymentSheet: View {
                     dismiss()
                 }
             } catch let error as PaymentRecordError {
-                errorMessage = error.errorDescription ?? "还款没有保存，请稍后重试。"
+                errorMessage = error.errorDescription ?? "还款记录保存失败，请稍后重试。"
             } catch let error as SensitiveReferenceError {
                 errorMessage = error.errorDescription
             } catch {
-                errorMessage = "还款没有保存，请稍后重试。"
+                errorMessage = "还款记录保存失败，请稍后重试。"
             }
         }
     }
@@ -554,7 +674,21 @@ private extension String {
     }
 }
 
-// MARK: - 单期金额编辑（详情页「修改」）
+// MARK: - 修改本期账单
+
+extension BillInputRules {
+    @MainActor
+    static func editedAmount(_ text: String, for bill: Bill?) -> (amount: Decimal, pending: Bool)? {
+        if bill?.isReminderItem == true { return (0, false) }
+        if let bill, bill.amountPending, text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return (bill.amount, true)
+        }
+        guard let amount = PendingAmountFillSheet.parsedAmount(text),
+              amount > 0 || (amount == 0 && bill?.amount == 0 && bill?.amountPending == false),
+              isAllowedNewAmount(amount) || amount == bill?.amount else { return nil }
+        return (amount, false)
+    }
+}
 
 struct BillAmountEditSheet: View {
     @Environment(\.dismiss) private var dismiss
@@ -580,7 +714,7 @@ struct BillAmountEditSheet: View {
 
     /// 金额不能改到比已还的还少：直接告诉人去哪改那笔还款，而不是只说「不能低于」。
     private var paidHint: String {
-        "本期已还 \(AppFormat.currency(bill.paidAmount))。如需修改还款金额，请在账单详情的「还款记录」中修改对应记录"
+        "应还金额不能低于已还金额 \(AppFormat.currency(bill.paidAmount))。如需调整已还金额，请修改对应的还款记录。"
     }
 
     var body: some View {
@@ -588,39 +722,45 @@ struct BillAmountEditSheet: View {
             Form {
                 if !bill.isReminderItem {
                     Section {
-                        TextField("本期应还金额", text: $amountText)
-                            .keyboardType(.decimalPad)
+                        TextField("0.00", text: $amountText)
                             .accessibilityIdentifier("bill.edit.amount")
+                            .billAmountField(bill.amountPending ? "本期应还金额（选填）" : "本期应还金额")
                         if bill.category == .creditCard {
-                            TextField("最低还款（选填）", text: $minimumText)
-                                .keyboardType(.decimalPad)
-                                .accessibilityIdentifier("bill.edit.minimum")
+                            MinimumPaymentField(text: $minimumText, identifier: "bill.edit.minimum")
                         }
-                        LabeledContent("已还", value: AppFormat.currency(bill.paidAmount))
-                            .foregroundStyle(.secondary)
+                        LabeledContent("已还金额", value: AppFormat.currency(bill.paidAmount))
+                            .monospacedDigit()
+                            .foregroundStyle(AppStyle.secondary)
                             .accessibilityIdentifier("bill.edit.paid")
                     } header: {
-                        Text("本期金额")
+                        Text(bill.displayName)
                     } footer: {
                         if bill.paidAmount > 0 {
                             Text(paidHint)
                                 .accessibilityIdentifier("bill.edit.paidHint")
+                        } else if bill.amountPending {
+                            Text("应还金额留空时，本期仍为金额待填状态。")
                         }
-                    }
-                    BillTextRecognitionSection { parsed in
-                        if let amount = parsed.statementAmount { amountText = NSDecimalNumber(decimal: amount).stringValue }
-                        if let minimum = parsed.minimumPayment { minimumText = NSDecimalNumber(decimal: minimum).stringValue }
-                        if let due = parsed.dueDate { dueDate = due }
                     }
                 }
                 Section {
                     DatePicker(bill.isReminderItem ? "到期日" : "还款日", selection: $dueDate, displayedComponents: .date)
                         .accessibilityIdentifier("bill.edit.dueDate")
+                    LabeledContent("备注") {
+                        TextField("选填", text: $note, axis: .vertical)
+                            .multilineTextAlignment(.trailing)
+                            .lineLimit(1...5)
+                            .accessibilityIdentifier("bill.edit.note")
+                    }
+                } header: {
+                    if bill.isReminderItem { Text(bill.displayName) }
                 }
-                Section("备注") {
-                    TextField("备注（可选）", text: $note, axis: .vertical)
-                        .lineLimit(1...5)
-                        .accessibilityIdentifier("bill.edit.note")
+                if !bill.isReminderItem {
+                    BillTextRecognitionSection { parsed in
+                        errorMessage = parsed.fillAmountFields(
+                            for: dueDate, category: bill.category, amount: &amountText, minimum: &minimumText
+                        )
+                    }
                 }
 #if DEBUG
                 if ProcessInfo.processInfo.arguments.contains("-ui-testing"),
@@ -638,7 +778,9 @@ struct BillAmountEditSheet: View {
                 }
 #endif
             }
-            .navigationTitle("修改本期账单")
+            .appListStyle()
+            .scrollDismissesKeyboard(.interactively)
+            .navigationTitle(bill.isReminderItem ? "修改到期事项" : "修改本期账单")
             .navigationBarTitleDisplayMode(.inline)
             .accessibilityIdentifier("amount.edit.sheet")
             .interactiveDismissDisabled(isSaving)
@@ -646,7 +788,7 @@ struct BillAmountEditSheet: View {
                 get: { errorMessage != nil },
                 set: { if !$0 { errorMessage = nil } }
             )) {
-                Button("好") { errorMessage = nil }
+                Button("确定") { errorMessage = nil }
             } message: {
                 Text(errorMessage ?? "").accessibilityIdentifier("bill.edit.error")
             }
@@ -655,34 +797,31 @@ struct BillAmountEditSheet: View {
                     Button("取消") { dismiss() }
                         .disabled(isSaving)
                 }
-            }
-            .safeAreaInset(edge: .bottom) {
-                Button("保存", action: save)
-                    .buttonStyle(PrimaryButtonStyle())
-                    .disabled(isSaving)
-                    .accessibilityIdentifier("bill.edit.save")
-                    .padding(16)
-                    .background(.bar)
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存", action: save)
+                        .disabled(isSaving)
+                        .accessibilityLabel(bill.isReminderItem ? "保存事项" : "保存本期修改")
+                        .accessibilityIdentifier("bill.edit.save")
+                }
             }
         }
     }
 
     private func save() {
+        guard !isSaving else { return }
         errorMessage = nil
-        let amount: Decimal
-        if bill.isReminderItem {
-            amount = 0
-        } else {
-            guard let parsed = PendingAmountFillSheet.parsedAmount(amountText), parsed >= 0,
-                  (BillInputRules.isAllowedNewAmount(parsed) || parsed == bill.amount) else {
-                errorMessage = "请输入有效金额，最多保留两位小数"
-                return
-            }
-            amount = parsed
+        guard let edited = BillInputRules.editedAmount(amountText, for: bill) else {
+            errorMessage = "请输入大于 0 的账单金额，最多保留两位小数"
+            return
         }
+        let amount = edited.amount
         let minimumRaw = minimumText.trimmingCharacters(in: .whitespacesAndNewlines)
         var minimum: Decimal?
         if !minimumRaw.isEmpty {
+            guard !edited.pending || PendingAmountFillSheet.parsedAmount(minimumRaw) == bill.minimumPayment else {
+                errorMessage = "填写最低还款前，请先填写本期应还金额"
+                return
+            }
             guard let value = PendingAmountFillSheet.parsedAmount(minimumRaw), value >= 0, value <= amount,
                   BillInputRules.isAllowedNewAmount(value) || value == bill.minimumPayment else {
                 errorMessage = "最低还款应在 0 至本期金额之间"
@@ -698,7 +837,7 @@ struct BillAmountEditSheet: View {
         do {
             try BillEditTransaction.perform(bill: bill, modelContext: modelContext) {
                 bill.amount = amount
-                bill.amountPending = false
+                bill.amountPending = edited.pending
                 bill.minimumPayment = minimum
                 bill.dueDate = Calendar.current.startOfDay(for: dueDate)
                 bill.isEdited = true

@@ -1,28 +1,91 @@
 import SwiftUI
 import UIKit
 
-// 1.0.12 共享样式与格式：先只新增，后续界面包再逐步替换各页面里自带的那一份。
-// 名字刻意避开各文件现有的 private currency / BillStatus.title，避免同名歧义。
+enum AppStyle {
+    static let canvas = adaptive(light: 0xF2F5F9, dark: 0x0D121B)
+    static let surface = adaptive(light: 0xFFFFFF, dark: 0x1A2331)
+    static let ink = adaptive(light: 0x15283D, dark: 0xF2F5FA)
+    static let secondary = adaptive(light: 0x53667C, dark: 0xB2BFD0)
+    static let accent = adaptive(light: 0x125CBD, dark: 0x89BCFF)
+    static let tintSurface = adaptive(light: 0xE7F0FF, dark: 0x203955)
+    static let line = adaptive(light: 0xDDE5EF, dark: 0x36465B)
+    static let navy = adaptive(light: 0x142E50, dark: 0x1A3458)
+    static let buttonFill = adaptive(light: 0x125CBD, dark: 0x1764C5)
+    static let radius: CGFloat = 18
+
+    static func adaptive(light: UInt32, dark: UInt32) -> Color {
+        Color(UIColor { traits in
+            let rgb = traits.userInterfaceStyle == .dark ? dark : light
+            return UIColor(
+                red: CGFloat((rgb >> 16) & 0xFF) / 255,
+                green: CGFloat((rgb >> 8) & 0xFF) / 255,
+                blue: CGFloat(rgb & 0xFF) / 255,
+                alpha: 1
+            )
+        })
+    }
+}
+
+extension View {
+    func appPanel(_ inset: CGFloat = 16) -> some View {
+        let shape = RoundedRectangle(cornerRadius: AppStyle.radius, style: .continuous)
+        return padding(inset)
+            .background(AppStyle.surface, in: shape)
+            .overlay(shape.strokeBorder(AppStyle.line.opacity(0.6), lineWidth: 0.6).allowsHitTesting(false))
+    }
+
+    func appListStyle() -> some View {
+        scrollContentBackground(.hidden)
+            .background(AppStyle.canvas)
+            .listSectionSpacing(16)
+    }
+}
+
+struct AppIcon: View {
+    let name: String
+    let size: CGFloat
+
+    init(_ name: String, size: CGFloat = 20) {
+        self.name = name
+        self.size = size
+    }
+
+    var body: some View {
+        Image("Lucide-\(name)")
+            .renderingMode(.template)
+            .resizable()
+            .scaledToFit()
+            .frame(width: size, height: size)
+            .accessibilityHidden(true)
+    }
+}
+
+struct AppIconTile: View {
+    let name: String
+    let color: Color
+    let size: CGFloat
+
+    init(_ name: String, color: Color = AppStyle.accent, size: CGFloat = 36) {
+        self.name = name
+        self.color = color
+        self.size = size
+    }
+
+    var body: some View {
+        AppIcon(name, size: size * 0.54)
+            .foregroundStyle(color)
+            .frame(width: size, height: size)
+            .background(color.opacity(0.105), in: RoundedRectangle(cornerRadius: size * 0.3, style: .continuous))
+            .accessibilityHidden(true)
+    }
+}
 
 /// 状态色：浅色、深色下与背景的文字对比度都 ≥ 4.5:1（系统橙在白底只有约 2.2:1）。
 /// 颜色必须和文字或图标一起出现，不能只靠颜色区分状态。
 enum AppStatusColor {
-    static let overdue = adaptive(light: 0xD70015, dark: 0xFF6961)
-    static let soon = adaptive(light: 0xC93400, dark: 0xFF9F0A)
-    static let paid = adaptive(light: 0x1F7A35, dark: 0x30D158)
-
-    private static func adaptive(light: UInt32, dark: UInt32) -> Color {
-        Color(UIColor { $0.userInterfaceStyle == .dark ? rgb(dark) : rgb(light) })
-    }
-
-    private static func rgb(_ hex: UInt32) -> UIColor {
-        UIColor(
-            red: CGFloat((hex >> 16) & 0xFF) / 255,
-            green: CGFloat((hex >> 8) & 0xFF) / 255,
-            blue: CGFloat(hex & 0xFF) / 255,
-            alpha: 1
-        )
-    }
+    static let overdue = AppStyle.adaptive(light: 0xB62337, dark: 0xFF8891)
+    static let soon = AppStyle.adaptive(light: 0x99460B, dark: 0xFFBD76)
+    static let paid = AppStyle.adaptive(light: 0x08715D, dark: 0x66D7B8)
 }
 
 /// 一种状态怎么显示：文字 + 颜色 + 图标，三者一起用。
@@ -30,16 +93,28 @@ struct BillStatusStyle: Equatable {
     let title: String
     let tint: Color
     let symbol: String
+    var iconName: String {
+        switch symbol {
+        case "exclamationmark.circle.fill": "circle-alert"
+        case "checkmark.circle.fill": "circle-check"
+        case "clock.fill": "clock"
+        case "forward.end": "skip-forward"
+        case "pencil.circle": "pencil"
+        case "circle.lefthalf.filled": "circle-percent"
+        case "pause.circle": "circle-pause"
+        default: "circle"
+        }
+    }
 }
 
 extension BillStatus {
-    /// 只看金额状态的说法；需要「今天到期 / 还剩 N 天 / 还差 ¥X / 已跳过」时用 `Bill.statusStyle`。
+    /// 只看金额状态的说法；需要具体到期日、待还余额或跳过状态时用 `Bill.statusStyle`。
     var statusStyle: BillStatusStyle {
         switch self {
         case .overdue: BillStatusStyle(title: "已逾期", tint: AppStatusColor.overdue, symbol: "exclamationmark.circle.fill")
         case .pendingAmount: BillStatusStyle(title: "金额待填", tint: AppStatusColor.soon, symbol: "pencil.circle")
-        case .partial: BillStatusStyle(title: "还了一部分", tint: AppStatusColor.soon, symbol: "circle.lefthalf.filled")
-        case .unpaid: BillStatusStyle(title: "待还", tint: .secondary, symbol: "circle")
+        case .partial: BillStatusStyle(title: "部分还款", tint: AppStatusColor.soon, symbol: "circle.lefthalf.filled")
+        case .unpaid: BillStatusStyle(title: "待还款", tint: AppStyle.secondary, symbol: "circle")
         case .paid: BillStatusStyle(title: "已还清", tint: AppStatusColor.paid, symbol: "checkmark.circle.fill")
         }
     }
@@ -57,16 +132,16 @@ extension Bill {
             to: calendar.startOfDay(for: dueDate)
         ).day ?? 0
         let soon: BillStatusStyle? = switch days {
-        case 0: BillStatusStyle(title: "今天到期", tint: AppStatusColor.soon, symbol: "clock.fill")
-        case 1...3: BillStatusStyle(title: "还剩 \(days) 天", tint: AppStatusColor.soon, symbol: "clock.fill")
+        case 0: BillStatusStyle(title: "今日到期", tint: AppStatusColor.soon, symbol: "clock.fill")
+        case 1...3: BillStatusStyle(title: "距到期 \(days) 天", tint: AppStatusColor.soon, symbol: "clock.fill")
         default: nil
         }
         if isReminderItem {
             if completedAt != nil {
-                return BillStatusStyle(title: "已办", tint: AppStatusColor.paid, symbol: "checkmark.circle.fill")
+                return BillStatusStyle(title: "已办理", tint: AppStatusColor.paid, symbol: "checkmark.circle.fill")
             }
             if days < 0 { return BillStatus.overdue.statusStyle }
-            return soon ?? BillStatusStyle(title: "待办", tint: .secondary, symbol: "circle")
+            return soon ?? BillStatusStyle(title: "待办理", tint: AppStyle.secondary, symbol: "circle")
         }
         let status = BillRules.status(
             amount: amount,
@@ -80,7 +155,7 @@ extension Bill {
         switch status {
         case .partial:
             return BillStatusStyle(
-                title: "还差 \(AppFormat.currency(remaining))",
+                title: "剩余应还 \(AppFormat.currency(remaining))",
                 tint: AppStatusColor.soon,
                 symbol: "circle.lefthalf.filled"
             )
@@ -88,7 +163,7 @@ extension Bill {
             // 行里写的是整期金额：还过一部分时要把还差多少说出来，和「还清这期 ¥X」按钮对得上。
             let overdue = status.statusStyle
             return BillStatusStyle(
-                title: "\(overdue.title) · 还差 \(AppFormat.currency(remaining))",
+                title: "\(overdue.title) · 剩余应还 \(AppFormat.currency(remaining))",
                 tint: overdue.tint,
                 symbol: overdue.symbol
             )
@@ -100,22 +175,41 @@ extension Bill {
     }
 }
 
-/// 表单保存、详情页主按钮：全宽、至少 50 高、圆角 12、主题色底白字；文字始终一行，放不下时缩小字号而不折行。
 struct PrimaryButtonStyle: ButtonStyle {
-    @Environment(\.isEnabled) private var isEnabled
-
     func makeBody(configuration: Configuration) -> some View {
+        ActionLabel(configuration: configuration, primary: true)
+    }
+}
+
+struct SecondaryButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        ActionLabel(configuration: configuration, primary: false)
+    }
+}
+
+private struct ActionLabel: View {
+    @Environment(\.isEnabled) private var enabled
+    @Environment(\.dynamicTypeSize) private var typeSize
+    let configuration: ButtonStyleConfiguration
+    let primary: Bool
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+        let destructive = configuration.role == .destructive
+        let fill = destructive ? Color(red: 0.72, green: 0.12, blue: 0.18) : AppStyle.buttonFill
         configuration.label
             .font(.headline)
-            .foregroundStyle(.white)
-            .lineLimit(1)
-            // ponytail: 辅助大字号下长标题（「还清 11月20日 周五这期 ¥6,500」）要缩到一半才放得下一行。
-            .minimumScaleFactor(0.5)
-            .padding(.horizontal, 16)
-            .frame(maxWidth: .infinity, minHeight: 50)
-            .background(isEnabled ? Color.accentColor : Color.gray, in: RoundedRectangle(cornerRadius: 12))
-            .opacity(configuration.isPressed ? 0.8 : 1)
-            .contentShape(RoundedRectangle(cornerRadius: 12))
+            .foregroundStyle(primary ? .white : (destructive ? AppStatusColor.overdue : AppStyle.accent))
+            .multilineTextAlignment(.center)
+            .lineLimit(typeSize.isAccessibilitySize ? nil : 2)
+            .minimumScaleFactor(0.85)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 11)
+            .frame(maxWidth: .infinity, minHeight: primary ? 52 : 48)
+            .background(primary ? fill : (destructive ? AppStatusColor.overdue.opacity(0.1) : AppStyle.tintSurface), in: shape)
+            .contentShape(shape)
+            .opacity(enabled ? (configuration.isPressed ? 0.78 : 1) : 0.48)
     }
 }
 

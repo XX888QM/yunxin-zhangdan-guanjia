@@ -1,4 +1,5 @@
 import SwiftData
+import UserNotifications
 import XCTest
 @testable import CreditCardManager
 
@@ -15,6 +16,46 @@ final class PlanFormPrefillTests: XCTestCase {
     }
 
     // MARK: 每月几号
+
+    func testStatementOffsetCanReachTodayAcrossShortMonths() {
+        for (today, expected) in [
+            (date(2027, 3, 1, hour: 17), date(2027, 3, 1)),
+            (date(2027, 3, 2), date(2027, 4, 1)),
+            (date(2028, 3, 1), date(2028, 3, 31)),
+            (date(2027, 1, 1), date(2027, 1, 29)),
+        ] {
+            XCTAssertEqual(DayOfMonth.firstDueDate(statementDay: 31, daysAfter: 60, today: today, calendar: calendar), expected)
+        }
+        for day in 29...31 {
+            XCTAssertEqual(DayOfMonth.firstDueDate(statementDay: day, daysAfter: 1, today: date(2027, 3, 1), calendar: calendar),
+                           date(2027, 3, 1))
+        }
+        XCTAssertNil(DayOfMonth.firstDueDate(statementDay: 31, daysAfter: 61, today: Date(), calendar: calendar))
+    }
+
+    func testZeroIsRejectedForNewPlansButExistingAmountsAndPendingRemainValid() throws {
+        var draft = BillPlanDraft(
+            title: "车贷", kind: .life, category: .carLoan, amountMode: .fixed, amountText: "0.00",
+            startDate: Date(), recurrenceUnit: .month, intervalText: "1", reminderOffsets: [3],
+            reminderHour: 9, reminderMinute: 0, cardID: nil, note: ""
+        )
+        XCTAssertThrowsError(try draft.validated()) { XCTAssertEqual($0 as? ValidationError, .invalidAmount) }
+        draft.legacyFixedAmount = 0
+        XCTAssertEqual(try draft.validated().fixedAmount, 0)
+        draft.legacyFixedAmount = nil
+        draft.kind = .creditCard
+        draft.category = .creditCard
+        draft.amountMode = .perOccurrence
+        XCTAssertThrowsError(try draft.validated()) { XCTAssertEqual($0 as? ValidationError, .invalidAmount) }
+        draft.amountText = ""
+        XCTAssertNil(try draft.validated().initialAmount)
+        draft.amountText = "150"
+        XCTAssertEqual(try draft.validated().initialAmount, 150)
+        draft.kind = .life
+        draft.category = .reminder
+        draft.amountText = ""
+        XCTAssertNil(try draft.validated().initialAmount)
+    }
 
     func testNextDateUsesTodayOrLaterInSameMonth() {
         let now = date(2026, 11, 12, hour: 15)
@@ -199,7 +240,7 @@ final class PlanFormPrefillTests: XCTestCase {
         let authFailure = NotificationReconcileFailure(billID: nil, identifier: nil, stage: .authorization, message: "denied")
         let addFailure = NotificationReconcileFailure(billID: UUID(), identifier: nil, stage: .add, message: "add failed")
         typealias Sheet = OnboardingQuickCardSheet
-        XCTAssertEqual(Sheet.reminderOutcome(NotificationReconcileReport(), isAuthorized: true), .scheduled)
+        XCTAssertEqual(Sheet.reminderOutcome(NotificationReconcileReport(), isAuthorized: true), .reconciled)
         XCTAssertEqual(Sheet.reminderOutcome(NotificationReconcileReport(failures: [addFailure]), isAuthorized: true), .failed)
         XCTAssertEqual(Sheet.reminderOutcome(NotificationReconcileReport(failures: [authFailure]), isAuthorized: true), .notificationsOff)
         XCTAssertEqual(Sheet.reminderOutcome(NotificationReconcileReport(), isAuthorized: false), .notificationsOff)
@@ -230,9 +271,9 @@ final class PlanFormPrefillTests: XCTestCase {
 
     // MARK: 第一次提醒
 
-    /// 最早一期已逾期且逾期提醒设为「关闭」：第一次提醒是下一期的提前提醒，不能显示一个已经过去的时间。
+    /// 首期当天提醒已过、逾期提醒关闭时，即使下期已排上也不能借用它的提醒。
     @MainActor
-    func testFirstReminderIsNeverInThePast() throws {
+    func testReceiptUsesOnlyActualPendingRemindersFromFirstPeriod() async throws {
         let container = try ModelContainer(
             for: CreditCard.self, Bill.self, BillPlan.self, PaymentRecord.self,
             configurations: ModelConfiguration(isStoredInMemoryOnly: true)
@@ -245,7 +286,7 @@ final class PlanFormPrefillTests: XCTestCase {
             category: .rent,
             amountMode: .fixed,
             fixedAmount: 1_000,
-            startDate: date(2026, 10, 23),
+            startDate: date(2026, 11, 12),
             recurrenceUnit: .month,
             recurrenceInterval: 1,
             reminderOffsets: [3],
@@ -255,27 +296,128 @@ final class PlanFormPrefillTests: XCTestCase {
         context.insert(plan)
         try BillPlanCoordinator(modelContext: context, calendar: calendar, now: { today })
             .installNewPlan(plan, asOf: today)
+        let center = UITestNotificationCenterClient(status: .authorized)
         let scheduler = NotificationScheduler(
+            center: center,
             calendar: calendar,
             now: { today },
             preferencesProvider: { NotificationPreferences(overdueFrequency: .off, privacyMode: .hideAmount) }
         )
-        XCTAssertEqual(scheduler.firstReminderDate(for: plan, after: today), date(2026, 11, 20, hour: 9))
-    }
+        let first = try XCTUnwrap(plan.bills.first { $0.occurrenceIndex == 0 })
+        let report = await scheduler.reconcile(plan.bills.map { BillReminderSnapshot(bill: $0) })
+        let pending = await scheduler.upcomingBillReminders(limit: 200)
+        XCTAssertEqual(pending.first?.fireDate, date(2026, 12, 9, hour: 9))
+        XCTAssertFalse(pending.contains { $0.billID == first.id })
+        let off = await scheduler.firstReminderReceipt(for: plan, report: report, after: today, calendar: calendar)
+        XCTAssertFalse(off.scheduled)
+        XCTAssertTrue(off.text.contains("逾期提醒已关闭"))
 
-    @MainActor
-    func testFirstReminderTextExplainsWhenTodayIsTheDueDate() {
-        let calendar = Calendar.current
-        let due = calendar.startOfDay(for: Date())
-        let tomorrowNine = calendar.date(byAdding: .hour, value: 33, to: due)!
-        XCTAssertTrue(NotificationScheduler.firstReminderText(tomorrowNine, due: due).hasPrefix("还款日为今天"))
-        let laterToday = calendar.date(byAdding: .hour, value: 23, to: due)!
-        XCTAssertTrue(NotificationScheduler.firstReminderText(laterToday, due: due).hasPrefix("首次提醒 "))
-        let nextWeek = calendar.date(byAdding: .day, value: 7, to: due)!
-        XCTAssertTrue(NotificationScheduler.firstReminderText(due, due: nextWeek).hasPrefix("首次提醒 "))
+        let daily = NotificationScheduler(
+            center: center, calendar: calendar, now: { today },
+            preferencesProvider: { NotificationPreferences(overdueFrequency: .dailyOnce, privacyMode: .hideAmount) }
+        )
+        let dailyReport = await daily.reconcile(plan.bills.map { BillReminderSnapshot(bill: $0) })
+        let actual = await daily.firstReminderReceipt(for: plan, report: dailyReport, after: today, calendar: calendar)
+        XCTAssertTrue(actual.scheduled)
+        XCTAssertTrue(actual.text.contains("逾期提醒"))
+        XCTAssertTrue(actual.text.contains(ReminderSettingsView.timeText(date(2026, 11, 13, hour: 9), calendar: calendar)))
+        await daily.cancel(billIDs: [first.id]).value
+        let missing = await daily.firstReminderReceipt(
+            for: plan, report: NotificationReconcileReport(candidateCount: 61, targetCount: 60),
+            after: today, calendar: calendar
+        )
+        XCTAssertFalse(missing.scheduled)
+        XCTAssertTrue(missing.text.contains("名额已满"))
     }
 
     // MARK: 短信识别预填
+
+    func testConflictingOrInvalidDatesCannotReplaceAmountsInEitherForm() {
+        let now = date(2026, 11, 1)
+        let selected = date(2026, 11, 20)
+        for text in [
+            "2026年1月账单，2026年11月账单，本期应还300元，还款日11月20日",
+            "本期应还300元，最后还款日11月20日，最后还款日12月20日",
+            "本期应还300元，到期还款日11月20日，最后还款日12月20日",
+            "2025年1月账单，本期应还300元，最后还款日2027年1月20日",
+            "本期应还300元，还款日2月30日",
+            "本期应还300元，还款日13月20日",
+            "本期应还300元，还款日2月29日",
+            "2026年13月账单，本期应还300元，还款日11月20日",
+        ] {
+            let parsed = BillTextParser.parse(text + "，最低还款30元", now: now, calendar: calendar)
+            XCTAssertTrue(parsed.hasDateConflict, text)
+            XCTAssertNil(parsed.dueDate, text)
+            XCTAssertEqual(parsed.statementAmount, 300)
+            var amount = "500"
+            var minimum = "50"
+            XCTAssertNotNil(parsed.fillAmountFields(
+                for: selected, category: .creditCard, amount: &amount, minimum: &minimum, calendar: calendar
+            ), text)
+            XCTAssertEqual(amount, "500")
+            XCTAssertEqual(minimum, "50")
+            let prefill = CardPrefill.make(from: parsed, currentTitle: "", today: now, calendar: calendar)
+            XCTAssertNil(prefill.amountText)
+            XCTAssertNil(prefill.exactStartDate)
+            XCTAssertTrue(prefill.skippedAmount)
+        }
+    }
+
+    func testAmountOnlyAndConsistentDatesStillFillTheSelectedPeriod() {
+        let selected = date(2026, 11, 20)
+        for text in [
+            "本期应还300元，最低还款30元",
+            "2026年11月账单，本期应还300元，最低还款30元，最后还款日2026年11月20日",
+            "本期应还300元，最低还款30元，最后还款日2026年11月20日，请于11月20日前还款",
+            "本期应还300元，最低还款30元，优惠券12/25到期，最后还款日11月20日",
+        ] {
+            let parsed = BillTextParser.parse(text, now: selected, calendar: calendar)
+            var amount = "500"
+            var minimum = "50"
+            XCTAssertFalse(parsed.hasDateConflict, text)
+            XCTAssertNil(parsed.fillAmountFields(
+                for: selected, category: .creditCard, amount: &amount, minimum: &minimum, calendar: calendar
+            ), text)
+            XCTAssertEqual(amount, "300")
+            XCTAssertEqual(minimum, "30")
+        }
+    }
+
+    func testRecognitionPreservesFieldsWhenSelectedPeriodConflicts() {
+        let selected = date(2026, 12, 25, hour: 17)
+        var amount = "500"
+        var minimum = "50"
+        var parsed = BillTextParser.parse(
+            "本期应还300元，最低还款30元，最后还款日2025年12月25日", now: selected, calendar: calendar
+        )
+        XCTAssertNotNil(parsed.fillAmountFields(
+            for: selected, category: .creditCard, amount: &amount, minimum: &minimum, calendar: calendar
+        ))
+        XCTAssertEqual(amount, "500")
+        XCTAssertEqual(minimum, "50")
+        parsed.dueDate = date(2026, 12, 25)
+        XCTAssertNil(parsed.fillAmountFields(
+            for: selected, category: .creditCard, amount: &amount, minimum: &minimum, calendar: calendar
+        ))
+        XCTAssertEqual(amount, "300")
+        XCTAssertEqual(minimum, "30")
+        parsed = ParsedBillText(statementAmount: 100, minimumPayment: 10)
+        XCTAssertNil(parsed.fillAmountFields(
+            for: selected, category: .rent, amount: &amount, minimum: &minimum, calendar: calendar
+        ))
+        XCTAssertEqual(amount, "100")
+        XCTAssertEqual(minimum, "30")
+    }
+
+    func testOldStatementMonthNeverPrefillsNextYearsAmount() {
+        let now = date(2026, 12, 12)
+        let parsed = BillTextParser.parse("2026年1月账单，本期应还100元，最后还款日1月20日", now: now, calendar: calendar)
+        XCTAssertEqual(parsed.dueDate, date(2026, 1, 20))
+        let result = CardPrefill.make(from: parsed, currentTitle: "", today: now, calendar: calendar)
+        XCTAssertNil(result.exactStartDate)
+        XCTAssertNil(result.amountText)
+        XCTAssertTrue(result.skippedAmount)
+    }
 
     func testFutureDueDateFillsAmountAndExactStart() {
         let parsed = ParsedBillText(
@@ -319,6 +461,56 @@ final class PlanFormPrefillTests: XCTestCase {
         XCTAssertNil(prefill.dueDay)
         XCTAssertNil(prefill.amountText)
         XCTAssertTrue(prefill.skippedAmount)
+    }
+
+    func testRepeatedRecognitionKeepsExistingAmountAndPeriodTogether() throws {
+        let now = date(2026, 12, 12)
+        let first = CardPrefill.forNewPlan(
+            from: BillTextParser.parse("本期应还100元，最后还款日2026年12月25日", now: now, calendar: calendar),
+            currentTitle: "", currentAmount: "", usesStatementOffset: false, firstDueDate: nil,
+            today: now, calendar: calendar
+        )
+        let amount = try XCTUnwrap(first.fields.amountText)
+        XCTAssertEqual(amount, "100")
+        XCTAssertEqual(first.fields.exactStartDate, date(2026, 12, 25))
+        XCTAssertNil(first.note)
+        for text in [
+            "本期应还200元，最后还款日2026年11月20日",
+            "本期应还200元，最后还款日2026年12月28日",
+            "账单日2026年12月8日，最后还款日2026年12月28日"
+        ] {
+            let parsed = BillTextParser.parse(text, now: now, calendar: calendar)
+            XCTAssertNotNil(parsed.dueDate, text)
+            let next = CardPrefill.forNewPlan(
+                from: parsed, currentTitle: "", currentAmount: amount, usesStatementOffset: false,
+                firstDueDate: first.fields.exactStartDate, today: now, calendar: calendar
+            )
+            XCTAssertEqual(next.fields, CardPrefill(), text)
+            XCTAssertTrue(next.note?.contains("未应用") == true, text)
+        }
+    }
+
+    func testRecognitionDoesNotMoveManualAmountOrOverrideComputedDueDate() {
+        let now = date(2026, 12, 12)
+        let parsed = ParsedBillText(statementAmount: 200, dueDate: date(2026, 12, 20), statementDate: date(2026, 12, 1))
+        let manual = CardPrefill.forNewPlan(
+            from: parsed, currentTitle: "", currentAmount: "125.50", usesStatementOffset: true,
+            firstDueDate: date(2026, 12, 25), today: now, calendar: calendar
+        )
+        XCTAssertEqual(manual.fields, CardPrefill())
+        XCTAssertTrue(manual.note?.contains("原金额和账期") == true)
+        let mismatch = CardPrefill.forNewPlan(
+            from: parsed, currentTitle: "", currentAmount: "", usesStatementOffset: true,
+            firstDueDate: date(2026, 12, 25), today: now, calendar: calendar
+        )
+        XCTAssertEqual(mismatch.fields, CardPrefill())
+        XCTAssertNotNil(mismatch.note)
+        let same = CardPrefill.forNewPlan(
+            from: parsed, currentTitle: "", currentAmount: "", usesStatementOffset: true,
+            firstDueDate: date(2026, 12, 20), today: now, calendar: calendar
+        )
+        XCTAssertEqual(same.fields, CardPrefill(amountText: "200"))
+        XCTAssertNil(same.note)
     }
 
     func testExistingTitleIsNotOverwritten() {

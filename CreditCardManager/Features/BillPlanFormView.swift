@@ -9,12 +9,9 @@ struct AddBillFlowView: View {
     var onFinish: () -> Void
 
     @State private var destination: BillEntry?
-    @ScaledMetric private var commonIconSize: CGFloat = 48
-    @ScaledMetric private var moreIconSize: CGFloat = 36
-    /// 跟字号一起放大：大字号下自动变成一列，类型名保持一行不折行。
-    @ScaledMetric private var tileMinWidth: CGFloat = 150
-
-    private var columns: [GridItem] { [GridItem(.adaptive(minimum: tileMinWidth), spacing: 12)] }
+    @ScaledMetric(relativeTo: .body) private var commonWidth: CGFloat = 102
+    @ScaledMetric(relativeTo: .body) private var moreWidth: CGFloat = 136
+    @ScaledMetric(relativeTo: .body) private var iconSize: CGFloat = 44
 
     var body: some View {
         grid
@@ -40,40 +37,31 @@ struct AddBillFlowView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
                 sectionTitle("常用")
-                LazyVGrid(columns: columns, spacing: 12) {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: commonWidth), spacing: 10)], spacing: 10) {
                     ForEach(Self.commonEntries) { entry in
-                        // 图标与文字同一行：图标在上文字在下看着像两行。
                         entryButton(entry) {
-                            HStack(spacing: 12) {
-                                BillCategoryIcon(category: entry.category, size: commonIconSize)
+                            VStack(spacing: 10) {
+                                BillCategoryIcon(category: entry.category, size: min(iconSize, 54))
                                 Text(entry.title)
                                     .font(.headline)
-                                    .foregroundStyle(.primary)
-                                    .lineLimit(1)
-                                    .minimumScaleFactor(0.8)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
                             }
-                            .frame(minHeight: 56)
-                            .padding(14)
+                            .frame(maxWidth: .infinity)
+                            .appPanel(14)
                         }
                     }
                 }
-
                 sectionTitle("更多类型")
                     .padding(.top, 12)
-                LazyVGrid(columns: columns, spacing: 12) {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: moreWidth), spacing: 10)], spacing: 10) {
                     ForEach(Self.moreEntries) { entry in
                         entryButton(entry) {
-                            HStack(spacing: 12) {
-                                BillCategoryIcon(category: entry.category, size: moreIconSize)
+                            HStack(spacing: 10) {
+                                BillCategoryIcon(category: entry.category, size: min(iconSize, 36))
                                 Text(entry.title)
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(.primary)
-                                    .lineLimit(1)
-                                    .minimumScaleFactor(0.8)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .font(.body.weight(.medium))
                             }
-                            .padding(12)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .appPanel(12)
                         }
                     }
                 }
@@ -81,12 +69,13 @@ struct AddBillFlowView: View {
             .padding(16)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .background(Color(.systemGroupedBackground))
+        .background(AppStyle.canvas)
     }
 
     private func sectionTitle(_ text: String) -> some View {
         Text(text)
             .font(.title3.bold())
+            .foregroundStyle(AppStyle.ink)
             .accessibilityAddTraits(.isHeader)
     }
 
@@ -95,10 +84,11 @@ struct AddBillFlowView: View {
             destination = entry
         } label: {
             label()
-                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16))
-                .contentShape(RoundedRectangle(cornerRadius: 16))
+                .foregroundStyle(AppStyle.ink)
+                .contentShape(RoundedRectangle(cornerRadius: AppStyle.radius))
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(entry.title)
         .accessibilityIdentifier("bill.category.\(entry.category.rawValue)")
     }
 
@@ -119,7 +109,7 @@ struct AddBillFlowView: View {
         BillEntry(title: "先享后付", kind: .life, category: .buyNowPayLater),
         BillEntry(title: "社保医保", kind: .life, category: .socialInsurance),
         BillEntry(title: "学费", kind: .life, category: .tuition),
-        BillEntry(title: "自定义账单", kind: .life, category: .custom)
+        BillEntry(title: "自定义", kind: .life, category: .custom)
     ]
 }
 
@@ -273,48 +263,26 @@ struct BillPlanFormView: View {
 
     var body: some View {
         Form {
-            if plan == nil && !isCopy && template == .creditCard {
-                BillTextRecognitionSection(onResult: applyPrefill)
-            }
             mainSections
-            moreSection
-            if let errorMessage {
-                Section {
-                    Text(errorMessage)
-                        .font(.footnote)
-                        .foregroundStyle(AppStatusColor.overdue)
-                        .accessibilityIdentifier("plan.form.error")
-                }
+            if plan == nil && !isCopy && template == .creditCard {
+                BillTextRecognitionSection(prefillNote: $prefillNote, onResult: applyPrefill)
             }
+            moreSection
         }
+        .appListStyle()
+        .scrollDismissesKeyboard(.interactively)
         .navigationTitle(navigationTitle)
         .navigationBarTitleDisplayMode(.inline)
         .navigationBarBackButtonHidden(isSaving)
-        .toolbar {
-            ToolbarItemGroup(placement: .keyboard) {
-                Spacer()
-                Button("完成") { focusedField = nil }
-                // 打字时底部保存按钮会被键盘挡住，这里同一个标识的保存按钮顶上，一下就能存。
-                if savedMessage == nil {
-                    Button(isSaving ? "正在保存…" : "保存") { save() }
-                        .fontWeight(.semibold)
-                        .disabled(isSaving)
-                        .accessibilityIdentifier("plan.form.save")
-                }
-            }
-        }
-        // 真机键盘上方浮着「完成」，会压住底部保存按钮：打字时改用键盘上方的保存按钮。
-        .safeAreaInset(edge: .bottom) {
-            if focusedField == nil { saveBar }
-        }
+        .safeAreaInset(edge: .bottom) { saveBar }
         .alert(
-            "保存未完全生效",
+            "账单已保存，提醒未全部安排",
             isPresented: Binding(
                 get: { postSaveWarning != nil },
                 set: { if !$0 { postSaveWarning = nil } }
             )
         ) {
-            Button("好") { finish() }
+            Button("确定") { finish() }
         } message: {
             Text(postSaveWarning ?? "")
         }
@@ -323,23 +291,23 @@ struct BillPlanFormView: View {
             isPresented: $showsPastPeriodConfirm,
             titleVisibility: .visible
         ) {
-            Button("从下一期开始（推荐）") { save(skipLimitReductionWarning: true, skipPastPeriods: true) }
+            Button("从下一期开始记录") { save(skipLimitReductionWarning: true, skipPastPeriods: true) }
                 .accessibilityIdentifier("plan.form.pastPeriods.skip")
-            Button("补录过往 \(pastPeriodCount) 期（显示为逾期）") {
+            Button("补录过往 \(pastPeriodCount) 期") {
                 save(skipLimitReductionWarning: true, skipPastPeriods: false)
             }
             .accessibilityIdentifier("plan.form.pastPeriods.backfill")
             Button("取消", role: .cancel) {}
         } message: {
             Text(pastPeriodsCoverAll
-                 ? "按此日期，全部 \(pastPeriodCount) 期均已过期。若从下一期开始，将不会生成任何账期。"
-                 : "按此日期，已有 \(pastPeriodCount) 期过期。补录的账期将显示为逾期并持续提醒；如已还清，建议从下一期开始。")
+                 ? "全部 \(pastPeriodCount) 期均已到期。从下一期开始记录将不会生成任何账期。补录的账期可能显示为逾期。"
+                 : "已有 \(pastPeriodCount) 期到期。补录后，未结清的账期可能显示为逾期，并按设置提醒。如已结清，建议从下一期开始记录。")
         }
         .alert("确认调整总期数？", isPresented: $showsLimitReductionConfirm) {
             Button("继续保存", role: .destructive) { save(skipLimitReductionWarning: true) }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("未处理的 \(futureRecalculationCount) 期将按新期数重新生成，其中 \(noLongerGeneratedCount) 期将不再生成；已还、已改的不受影响。")
+            Text("未来 \(futureRecalculationCount) 个未处理账期将重新计算，其中 \(noLongerGeneratedCount) 期将取消。已还款或已修改的账期不受影响。")
         }
         .alert("确认\(dateNoun)为今天？", isPresented: $showsTodayConfirm) {
             Button("确认") {
@@ -356,6 +324,12 @@ struct BillPlanFormView: View {
     // MARK: 模板与文案
 
     private var template: PlanFormTemplate { category.formTemplate }
+
+    private var saveTitle: String {
+        if isSaving { return "正在保存…" }
+        if plan != nil { return "保存设置" }
+        return category == .reminder ? "保存到期事项" : "保存账单"
+    }
 
     private var navigationTitle: String {
         if plan != nil { return "修改账单设置" }
@@ -441,13 +415,6 @@ struct BillPlanFormView: View {
         Binding(get: { amountMode == .fixed }, set: { amountMode = $0 ? .fixed : .perOccurrence })
     }
 
-    private var repeatYearlyBinding: Binding<Bool> {
-        Binding(get: { recurrenceUnit != .none }, set: { repeats in
-            recurrenceUnit = repeats ? .year : .none
-            recurrenceInterval = 1
-        })
-    }
-
     // MARK: 主区
 
     @ViewBuilder
@@ -455,23 +422,25 @@ struct BillPlanFormView: View {
         switch template {
         case .creditCard:
             Section("发卡银行") {
-                if let prefillNote {
-                    Text(prefillNote)
-                        .font(.footnote)
-                        .foregroundStyle(AppStatusColor.soon)
-                        .accessibilityIdentifier("plan.form.prefillNote")
-                }
                 if plan == nil {
                     QuickChoiceGrid(options: QuickChoiceGrid.banks, selected: selectedBank) { title = $0 + "信用卡" }
                 }
-                TextField("其他银行或卡片名称", text: $title)
-                    .focused($focusedField, equals: .title)
-                    .accessibilityIdentifier("plan.form.title")
+                fieldRow("卡片名称") {
+                    TextField("选择银行或输入名称", text: $title)
+                        .focused($focusedField, equals: .title)
+                        .accessibilityIdentifier("plan.form.title")
+                }
                 referenceRow
             }
             Section {
                 dateRows
-                DayOfMonthPicker(title: "账单日", noneLabel: "未设置", day: $statementDay)
+                DayOfMonthPicker(title: "账单日（选填）", noneLabel: "未设置", day: Binding(
+                    get: { statementDay },
+                    set: { day in
+                        statementDay = day
+                        if day == 0 { dueAfterStatement = false }
+                    }
+                ))
                     .accessibilityIdentifier("plan.form.statementDay")
                 amountRow
             } footer: {
@@ -485,10 +454,7 @@ struct BillPlanFormView: View {
                 }
                 amountRow
                 dateRows
-                if template == .byDate {
-                    Toggle("每年重复", isOn: repeatYearlyBinding)
-                        .accessibilityIdentifier("plan.form.repeatYearly")
-                }
+                if template == .byDate { recurrenceRow }
                 if template == .installment && recurrenceUnit != .none {
                     occurrenceLimitRows
                 }
@@ -505,8 +471,8 @@ struct BillPlanFormView: View {
     }
 
     private var titleRow: some View {
-        fieldRow("名称") {
-            TextField(category == .reminder ? "事项名称" : "请输入名称", text: $title)
+        fieldRow(category == .reminder ? "事项名称" : "账单名称") {
+            TextField("请输入名称", text: $title)
                 .focused($focusedField, equals: .title)
                 .accessibilityIdentifier("plan.form.title")
         }
@@ -515,12 +481,10 @@ struct BillPlanFormView: View {
     @ViewBuilder
     private var amountRow: some View {
         if let label = amountLabel {
-            fieldRow(label) {
-                TextField("请输入金额", text: $amountText)
-                    .keyboardType(.decimalPad)
-                    .focused($focusedField, equals: .amount)
-                    .accessibilityIdentifier("plan.form.amount")
-            }
+            TextField("0.00", text: $amountText)
+                .focused($focusedField, equals: .amount)
+                .accessibilityIdentifier("plan.form.amount")
+                .billAmountField(label)
         }
     }
 
@@ -534,7 +498,7 @@ struct BillPlanFormView: View {
         case .monthly:
             return monthly ? "每月金额（选填）" : "每期金额（选填）"
         case .installment:
-            return monthly ? "每月还款额" : "每期还款额"
+            return monthly ? "每月还款额（选填）" : "每期还款额（选填）"
         case .byDate:
             return category == .reminder ? nil : "金额（选填）"
         }
@@ -545,7 +509,7 @@ struct BillPlanFormView: View {
         if usesStatementOffset {
             LabeledContent(
                 firstDateLabel,
-                value: statementOffsetFirstDueDate.map { AppFormat.dueDate($0) } ?? "填写天数后自动计算"
+                value: effectiveStartDate.map { AppFormat.dueDate($0) } ?? "填写天数后自动计算"
             )
             .accessibilityIdentifier("plan.form.computedStartDate")
         } else if usesDueDayPicker {
@@ -556,22 +520,35 @@ struct BillPlanFormView: View {
                 .accessibilityIdentifier(plan == nil && template == .byDate ? "plan.form.dueDate" : "plan.form.startDate")
         }
         if let firstDueHint {
-            Text(firstDueHint)
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-                .accessibilityIdentifier("plan.form.firstDueHint")
+            HStack(alignment: .top, spacing: 8) {
+                AppIcon("calendar-days", size: 18)
+                Text(firstDueHint)
+                    .font(.subheadline.weight(.medium))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("plan.form.firstDueHint")
+            }
+            .foregroundStyle(AppStyle.accent)
+            .listRowBackground(AppStyle.tintSurface)
         }
     }
 
-    /// 「首次还款日 12月5日 周五 · 第一次提醒 12月2日 周二 09:00」：选 29–31 号会跳过小月，用户要能当场核对。
+    /// 保存前预览首期日期与规则，保存后再查系统待发记录。
     private var firstDueHint: String? {
         guard plan == nil, let due = effectiveStartDate else { return nil }
         var parts: [String] = []
         if usesDueDayPicker || usesStatementOffset {
             parts.append("\(firstDateLabel) \(AppFormat.dueDate(due))")
         }
+        if let anchor = clampedAnchor,
+           Int(occurrenceLimitText.trimmingCharacters(in: .whitespacesAndNewlines)) != 1,
+           let next = RecurrenceCalculator.occurrence(
+                rule: RecurrenceRule(startDate: anchor.date, unit: .month, interval: recurrenceInterval),
+                index: anchor.skipped + 1, calendar: .current
+           ) {
+            parts.append("下期 \(AppFormat.dueDate(next.scheduledDate))")
+        }
         if let first = notificationScheduler.firstReminderDate(for: previewSnapshot(dueDate: due)) {
-            parts.append(NotificationScheduler.firstReminderText(first, due: due))
+            parts.append("预计首次提醒 \(ReminderSettingsView.timeText(first))")
         }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
@@ -606,9 +583,9 @@ struct BillPlanFormView: View {
                 .accessibilityIdentifier("plan.form.occurrenceLimit")
         }
         if let expectedLastOccurrenceDate {
-            Text("最后一期约 \(AppFormat.dueDate(expectedLastOccurrenceDate))（共 \(occurrenceLimitText.trimmingCharacters(in: .whitespacesAndNewlines)) 期）")
-                .font(.footnote)
-                .foregroundStyle(.secondary)
+            Text("预计末期 \(AppFormat.dueDate(expectedLastOccurrenceDate))（共 \(occurrenceLimitText.trimmingCharacters(in: .whitespacesAndNewlines)) 期）")
+                .font(.subheadline)
+                .foregroundStyle(AppStyle.secondary)
                 .accessibilityIdentifier("plan.form.expectedFinalDate")
         }
     }
@@ -623,26 +600,26 @@ struct BillPlanFormView: View {
         switch template {
         case .creditCard:
             if usesStatementOffset {
-                return "还款日 = 当期账单日 + 天数，大小月自动顺延；请以银行规定为准。"
+                return "按账单日和设定的间隔天数推算还款日，实际日期以银行账单为准。"
             }
             if amountMode == .fixed {
-                return "以后每期均按此金额提醒。如金额不固定，请在「更多设置」中关闭「固定金额」。"
+                return "后续账期将沿用此金额。若每期金额不同，请在「更多设置」中关闭「固定金额」。"
             }
             if plan == nil {
                 // 没填出账日就不会有「填金额」提醒，不能许诺出账那天提醒。
-                return statementDay > 0 ? "金额可稍后填写，账单日当天将提醒填写。" : "金额可稍后填写，还款日前将按时提醒。"
+                return statementDay > 0 ? "本期金额仅用于首期。未填写金额时，按账单日安排填写提醒。" : "本期金额仅用于首期。设置账单日后，可提醒填写每期金额。"
             }
             return statementDay > 0
-                ? "每期金额在对应账期中填写，此处仅修改以后的设置；账单日当天将提醒填写金额。"
-                : "每期金额在对应账期中填写，此处仅修改以后的设置。"
+                ? "请在对应账期中填写金额。账单日设置适用于后续账期。"
+                : "请在对应账期中填写金额。设置仅影响后续账期。"
         case .monthly:
-            return "金额不固定可不填，到期前将提醒填写。"
+            return "每期金额不同时可留空，之后按账期分别填写。"
         case .installment:
             return plan == nil ? "从下一次还款开始记录，已还的期数无需补录。" : "修改仅影响以后未处理的账期。"
         case .byDate:
             return category == .reminder
-                ? "适用于车险、年检、证件到期等无金额事项，到期前提醒。"
-                : "按此日期提醒；每年重复的将自动安排下一年。"
+                ? "到期事项无需填写金额，完成后可标记为已办理。"
+                : "按所选日期和重复周期生成账单。"
         }
     }
 
@@ -653,13 +630,15 @@ struct BillPlanFormView: View {
             Button {
                 withAnimation { showsMore.toggle() }
             } label: {
-                HStack {
+                HStack(spacing: 10) {
+                    AppIcon("sliders-horizontal", size: 20)
+                        .foregroundStyle(AppStyle.accent)
                     Text("更多设置")
-                        .foregroundStyle(.primary)
+                        .font(.body.weight(.medium))
+                        .foregroundStyle(AppStyle.ink)
                     Spacer()
-                    Image(systemName: showsMore ? "chevron.up" : "chevron.down")
-                        .font(.footnote.weight(.semibold))
-                        .foregroundStyle(.secondary)
+                    AppIcon(showsMore ? "chevron-up" : "chevron-down", size: 18)
+                        .foregroundStyle(AppStyle.secondary)
                 }
                 .contentShape(Rectangle())
             }
@@ -668,7 +647,7 @@ struct BillPlanFormView: View {
             .accessibilityIdentifier("plan.form.more")
 
             if showsMore {
-                recurrenceRow
+                if template != .byDate { recurrenceRow }
                 if plan == nil && usesDueDayPicker {
                     DatePicker("指定\(firstDateLabel)", selection: startDateBinding, displayedComponents: .date)
                         .accessibilityIdentifier("plan.form.startDate")
@@ -771,7 +750,7 @@ struct BillPlanFormView: View {
             } label: {
                 HStack(spacing: 4) {
                     Text(currentRecurrenceLabel)
-                    Image(systemName: "chevron.up.chevron.down").font(.caption2)
+                    AppIcon("chevrons-up-down", size: 16)
                 }
             }
             .accessibilityIdentifier("plan.form.recurrence")
@@ -782,9 +761,13 @@ struct BillPlanFormView: View {
         // 从「每月几号」切到「仅一次 / 每年」时，把已选的号换成具体日期，别跳回今天。
         // 在「每月 / 每两个月 / 每季度…」之间切换仍按「每月几号」处理（29–31 号走锚点），不能钳成具体日期，
         // 否则选 31 号切到「每两个月」后会按 30 号生成。
-        if usesDueDayPicker, unit != .month, dueDay > 0, let date = effectiveStartDate {
-            startDate = date
-            exactStartDate = true
+        if unit != .month {
+            if usesStatementOffset, let date = effectiveStartDate {
+                startDateBinding.wrappedValue = date
+            } else if usesDueDayPicker, dueDay > 0, let date = effectiveStartDate {
+                startDate = date
+            }
+            dueAfterStatement = false
         }
         recurrenceUnit = unit
         recurrenceInterval = interval
@@ -806,18 +789,21 @@ struct BillPlanFormView: View {
         }
         DatePicker("提醒时间", selection: $reminderTime, displayedComponents: .hourAndMinute)
             .accessibilityIdentifier("plan.form.reminderTime")
-        Text(reminderOffset == 0
-             ? "\(dateNoun)当天提醒。"
-             : "\(reminderOffsetLabel(reminderOffset))提醒，\(dateNoun)当天再次提醒。")
-            .font(.footnote)
-            .foregroundStyle(.secondary)
-            .accessibilityIdentifier("plan.form.reminderFooter")
+        HStack(alignment: .top, spacing: 8) {
+            AppIcon("bell", size: 16)
+            Text(reminderOffset == 0
+                 ? "在\(dateNoun)当天提醒。"
+                 : "在\(dateNoun)前 \(reminderOffset) 天及当天提醒。")
+                .font(.footnote)
+                .accessibilityIdentifier("plan.form.reminderFooter")
+        }
+        .foregroundStyle(AppStyle.secondary)
     }
 
     /// 大字时标签和输入框上下排，避免标签被挤成省略号。
     @ViewBuilder
     private func fieldRow<Content: View>(_ label: String, @ViewBuilder content: () -> Content) -> some View {
-        if dynamicTypeSize.isAccessibilitySize {
+        if dynamicTypeSize >= .xxLarge {
             VStack(alignment: .leading, spacing: 6) {
                 Text(label)
                 content()
@@ -825,7 +811,8 @@ struct BillPlanFormView: View {
         } else {
             HStack {
                 Text(label)
-                Spacer()
+                    .layoutPriority(1)
+                Spacer(minLength: 4)
                 content()
                     .multilineTextAlignment(.trailing)
             }
@@ -833,43 +820,59 @@ struct BillPlanFormView: View {
     }
 
     private var saveBar: some View {
-        Group {
+        VStack(spacing: 8) {
+            if let errorMessage {
+                Text(errorMessage)
+                    .font(.subheadline)
+                    .foregroundStyle(AppStatusColor.overdue)
+                    .accessibilityIdentifier("plan.form.error")
+            }
             if let savedMessage {
-                Label(savedMessage, systemImage: "checkmark.circle.fill")
-                    .font(.headline)
-                    .foregroundStyle(AppStatusColor.paid)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 16)
-                    .frame(maxWidth: .infinity, minHeight: 50)
-                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
-                    .accessibilityIdentifier("plan.form.saved")
+                HStack(spacing: 8) {
+                    AppIcon("circle-check", size: 20)
+                    Text(savedMessage)
+                        .accessibilityIdentifier("plan.form.saved")
+                }
+                .font(.headline)
+                .foregroundStyle(AppStatusColor.paid)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 16)
+                .frame(maxWidth: .infinity, minHeight: 50)
             } else {
-                Button(isSaving ? "正在保存…" : "保存") { save() }
-                    .buttonStyle(PrimaryButtonStyle())
-                    .disabled(isSaving)
-                    .accessibilityIdentifier("plan.form.save")
+                HStack(spacing: 12) {
+                    if focusedField != nil {
+                        Button("完成") { focusedField = nil }
+                            .font(.headline)
+                            .frame(minWidth: 56, minHeight: 44)
+                            .accessibilityLabel("完成")
+                    }
+                    Button(saveTitle) { save() }
+                        .buttonStyle(PrimaryButtonStyle())
+                        .disabled(isSaving)
+                        .accessibilityIdentifier("plan.form.save")
+                }
             }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
-        .background(Color(.systemGroupedBackground))
+        .background(AppStyle.canvas)
     }
 
     // MARK: 识别预填
 
     private func applyPrefill(_ parsed: ParsedBillText) {
-        let prefill = CardPrefill.make(from: parsed, currentTitle: title, today: Date(), calendar: .current)
+        let (prefill, note) = CardPrefill.forNewPlan(
+            from: parsed, currentTitle: title, currentAmount: amountText,
+            usesStatementOffset: usesStatementOffset, firstDueDate: effectiveStartDate,
+            today: Date(), calendar: .current
+        )
+        prefillNote = note
         if let value = prefill.title { title = value }
         if let value = prefill.bankCardNumber, bankCardNumber.isEmpty { bankCardNumber = value }
         if let value = prefill.statementDay { statementDay = value }
         if let value = prefill.dueDay { dueDayBinding.wrappedValue = value }
         if let value = prefill.exactStartDate { startDateBinding.wrappedValue = value }
         if let value = prefill.amountText { amountText = value }
-        if prefill.skippedAmount {
-            prefillNote = "未识别到有效还款日或还款日已过，金额未填写。请核对其他内容。"
-        } else if prefill != CardPrefill() {
-            prefillNote = "已根据识别结果填写，请核对后保存。"
-        }
     }
 
     // MARK: 保存
@@ -895,26 +898,8 @@ struct BillPlanFormView: View {
     /// 「账单日后第 N 天」时自动算首次还款日：上一个已出账账单的还款日若还没过就用它，否则用下一个。
     private var statementOffsetFirstDueDate: Date? {
         guard usesStatementOffset,
-              let days = Int(dueDaysAfterStatementText.trimmingCharacters(in: .whitespacesAndNewlines)),
-              PlanRepaymentRules.dueDaysAfterStatementRange.contains(days) else { return nil }
-        let calendar = Calendar.current
-        let today = calendar.startOfDay(for: Date())
-        func statement(monthOffset: Int) -> Date? {
-            guard let month = calendar.date(byAdding: .month, value: monthOffset, to: today),
-                  let start = calendar.date(from: calendar.dateComponents([.year, .month], from: month)),
-                  let length = calendar.range(of: .day, in: .month, for: start)?.count else { return nil }
-            return calendar.date(byAdding: .day, value: min(statementDay, length) - 1, to: start)
-        }
-        for offset in -2...1 {
-            guard let statementDate = statement(monthOffset: offset), statementDate <= today,
-                  let due = calendar.date(byAdding: .day, value: days, to: statementDate),
-                  due >= today else { continue }
-            return due
-        }
-        return statement(monthOffset: 0).flatMap { this in
-            let next = this > today ? this : (statement(monthOffset: 1) ?? this)
-            return calendar.date(byAdding: .day, value: days, to: next)
-        }
+              let days = Int(dueDaysAfterStatementText.trimmingCharacters(in: .whitespacesAndNewlines)) else { return nil }
+        return DayOfMonth.firstDueDate(statementDay: statementDay, daysAfter: days, today: Date(), calendar: .current)
     }
 
     private var reminderOffsetsForSave: Set<Int> {
@@ -1091,17 +1076,19 @@ struct BillPlanFormView: View {
                 let coordinator = BillPlanCoordinator(modelContext: modelContext)
                 do {
                     if let editedPlan {
-                        try coordinator.replaceFutureInstances(
+                        let removed = try coordinator.replaceFutureInstances(
                             for: editedPlan,
                             from: Date(),
                             applyFields: applyEditedFields
                         )
+                        if !removed.isEmpty {
+                            await notificationScheduler.cancel(billIDs: Array(removed)).value
+                        }
                     } else if let createdPlan {
                         try coordinator.installNewPlan(
                             createdPlan,
                             asOf: Date(),
-                            initialAmount: resolvedAmountMode == .perOccurrence
-                                ? BillInputRules.decimal(from: amountText) : nil,
+                            initialAmount: values.initialAmount,
                             skipPastPeriods: anchor != nil || (skipPastPeriods ?? false)
                         )
                     }
@@ -1122,10 +1109,9 @@ struct BillPlanFormView: View {
                     return
                 }
                 // 新建：告诉用户第一次什么时候提醒（存完回首页常常看不到下个月的这笔）。不用点，一会儿自己关。
-                if let createdPlan, onFinish != nil,
-                   let first = notificationScheduler.firstReminderDate(for: createdPlan) {
-                    let due = createdPlan.bills.filter(\.isOpen).map(\.dueDate).min() ?? first
-                    let message = "已添加，" + NotificationScheduler.firstReminderText(first, due: due)
+                if let createdPlan {
+                    let receipt = await notificationScheduler.firstReminderReceipt(for: createdPlan, report: reminderErrors)
+                    let message = "已添加，" + receipt.text
                     savedMessage = message
                     UIAccessibility.post(notification: .announcement, argument: message)
                     try? await Task.sleep(for: .seconds(1.5))
@@ -1148,9 +1134,9 @@ struct BillPlanFormView: View {
         }
         guard !report.isSuccessful else { return nil }
         if report.failedOnlyForAuthorization {
-            return "已保存。通知未开启，开启后才能按时提醒：「我的」→「通知」。"
+            return "通知未开启。请在「我的」中的「通知」页面开启通知。"
         }
-        return "已保存，但提醒没排上，请稍后再试。"
+        return "请稍后前往「我的」中的「通知」页面，重新安排提醒。"
     }
 
     private func finish() {
@@ -1168,7 +1154,7 @@ struct BillPlanFormView: View {
         guard recurrenceUnit != .none,
               let shownLimit = Int(trimmedLimit),
               (1...600).contains(shownLimit),
-              let ruleStart = plan == nil ? effectiveStartDate : startDate else { return nil }
+              let ruleStart = effectiveStartDate else { return nil }
         let limit = shownLimit + editingLimitOffset
         if plan == nil, let anchor = clampedAnchor {
             let rule = RecurrenceRule(startDate: anchor.date, unit: recurrenceUnit, interval: recurrenceInterval)
@@ -1181,7 +1167,7 @@ struct BillPlanFormView: View {
         if let plan,
            let existing = plan.bills.first(where: {
                $0.occurrenceIndex == limit - 1
-                   && !isCleanFutureOccurrence($0, today: calendar.startOfDay(for: Date()), calendar: calendar)
+                   && !BillPlanCoordinator.isCleanFutureOccurrence($0, today: calendar.startOfDay(for: Date()), calendar: calendar)
            }) {
             return existing.scheduledDueDate
         }
@@ -1198,16 +1184,11 @@ struct BillPlanFormView: View {
         let base: Int
         let effectiveDate: Date
         if let plan {
-            let retained = plan.bills.filter { !isCleanFutureOccurrence($0, today: today, calendar: calendar) }
-            base = max((retained.map(\.occurrenceIndex).filter { $0 >= 0 }.max() ?? -1) + 1, plan.scheduleBaseIndex)
-            let latestRetainedFuture = retained
-                .map { calendar.startOfDay(for: $0.scheduledDueDate) }
-                .filter { $0 > today }
-                .max()
-            let tomorrow = calendar.date(byAdding: .day, value: 1, to: today) ?? today
-            effectiveDate = max(tomorrow, latestRetainedFuture.flatMap {
-                calendar.date(byAdding: .day, value: 1, to: $0)
-            } ?? tomorrow)
+            guard let schedule = try? BillPlanCoordinator.replacementSchedule(
+                for: plan, rule: rule, today: today, calendar: calendar
+            ) else { return nil }
+            base = schedule.base
+            effectiveDate = schedule.effectiveDate
         } else {
             base = 0
             effectiveDate = ruleStart
@@ -1233,23 +1214,48 @@ struct BillPlanFormView: View {
 
         let calendar = Calendar.current
         let today = calendar.startOfDay(for: Date())
-        let cleanFuture = plan.bills.filter { isCleanFutureOccurrence($0, today: today, calendar: calendar) }
+        let cleanFuture = plan.bills.filter { BillPlanCoordinator.isCleanFutureOccurrence($0, today: today, calendar: calendar) }
         return (
             recalculated: cleanFuture.count,
             noLongerGenerated: cleanFuture.filter { $0.occurrenceIndex >= newLimit }.count
         )
     }
 
-    private func isCleanFutureOccurrence(_ bill: Bill, today: Date, calendar: Calendar) -> Bool {
-        calendar.startOfDay(for: bill.scheduledDueDate) > today
-            && !bill.isEdited
-            && !bill.isSkipped
-            && bill.paidAmount == 0
-            && bill.payments.isEmpty
-    }
-
     private func reminderOffsetLabel(_ offset: Int) -> String {
         offset == 0 ? "当天" : "提前\(offset)天"
+    }
+}
+
+extension CardPrefill {
+    static func forNewPlan(
+        from parsed: ParsedBillText, currentTitle: String, currentAmount: String,
+        usesStatementOffset: Bool, firstDueDate: Date?, today: Date, calendar: Calendar
+    ) -> (fields: CardPrefill, note: String?) {
+        // 已有金额与原账期必须一起保留，不能单独套用另一期的还款日或账单日。
+        guard currentAmount.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return (CardPrefill(), "已填写应还金额，本次识别结果未应用。原金额和账期均未更改。")
+        }
+        var fields = make(from: parsed, currentTitle: currentTitle, today: today, calendar: calendar)
+        if parsed.hasDateConflict {
+            return (fields, "账期不明确，未应用识别到的日期和金额。请核对账期。")
+        }
+        if usesStatementOffset {
+            // 此模式的首次还款日由账单日和间隔天数决定，不能按识别到的还款日直接写入。
+            guard let firstDueDate, let due = fields.exactStartDate,
+                  calendar.isDate(due, inSameDayAs: firstDueDate) else {
+                return (CardPrefill(), "识别到的还款日与推算日期不符或无法确认，本次识别结果未应用。")
+            }
+            fields.statementDay = nil
+            fields.dueDay = nil
+            fields.exactStartDate = nil
+        }
+        if fields.dueDay != nil && fields.exactStartDate == nil {
+            return (fields, "原还款日已过，未应用原账期和金额。请核对每月还款日。")
+        }
+        if fields.skippedAmount {
+            return (fields, "未识别到有效还款日，应还金额未填入。")
+        }
+        return (fields, parsed.minimumPayment == nil ? nil : "最低还款额仅供核对，未填入新建账单。")
     }
 }
 
@@ -1430,7 +1436,7 @@ private extension ValidationError {
         case .emptyBillName: "请输入账单名称"
         case .invalidRecurrenceInterval: "间隔请填 1 到 999"
         case .invalidReminderTime: "提醒时间无效"
-        case .invalidAmount: "请输入有效金额，最多保留两位小数"
+        case .invalidAmount: "金额必须大于 0，最多保留两位小数"
         case .negativeAmount: "金额不能小于 0"
         case .invalidOccurrenceLimit: "总期数请填 1 到 600，不限期请留空"
         case .invalidDate: "日期无效，请重新选择"

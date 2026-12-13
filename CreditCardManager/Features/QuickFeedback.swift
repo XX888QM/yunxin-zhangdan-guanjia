@@ -33,6 +33,8 @@ struct UndoToastItem: Identifiable, Equatable {
     let id = UUID()
     let message: String
     let undo: BillQuickActions.UndoToken?
+    var billID: UUID? = nil
+    var needsReview = false
 
     static func == (lhs: UndoToastItem, rhs: UndoToastItem) -> Bool { lhs.id == rhs.id }
 }
@@ -40,40 +42,81 @@ struct UndoToastItem: Identifiable, Equatable {
 extension View {
     /// 底部浮层：显示 `item.message`，有撤销凭据时带「撤销」按钮，8 秒后自动消失。
     /// VoiceOver 开着时只播报一次、不自动消失（读完再找「撤销」要时间），可用两指 Z 手势关掉。
-    func undoToast(_ item: Binding<UndoToastItem?>, onUndo: @escaping (BillQuickActions.UndoToken) -> Void) -> some View {
-        overlay(alignment: .bottom) {
+    func undoToast(
+        _ item: Binding<UndoToastItem?>,
+        isBusy: Bool,
+        onViewBill: ((UUID) -> Void)? = nil,
+        onUndo: @escaping (BillQuickActions.UndoToken) -> Void
+    ) -> some View {
+        safeAreaInset(edge: .bottom, spacing: 0) {
             if let current = item.wrappedValue {
-                HStack(spacing: 12) {
-                    Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
-                    Text(current.message)
-                        .font(.subheadline.weight(.semibold))
-                        .lineLimit(2)
-                    Spacer(minLength: 8)
+                VStack(alignment: .leading, spacing: 4) {
+                    let message = HStack(alignment: .top, spacing: 10) {
+                        AppIcon(current.needsReview ? "circle-alert" : "circle-check", size: 21)
+                            .foregroundStyle(current.needsReview ? AppStatusColor.soon : AppStatusColor.paid)
+                        Text(current.message)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(AppStyle.ink)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    // 最大辅助字号和长账单名下只滚动正文，保留两个操作。
+                    ViewThatFits(in: .vertical) {
+                        message
+                        ScrollView { message }.frame(height: 200)
+                    }
+                    .frame(maxHeight: 200)
+                    .fixedSize(horizontal: false, vertical: true)
                     if let undo = current.undo {
-                        Button("撤销") {
-                            item.wrappedValue = nil
-                            onUndo(undo)
+                        let actions = Group {
+                            if let id = current.billID, let onViewBill {
+                                Button {
+                                    guard !isBusy, item.wrappedValue?.id == current.id else { return }
+                                    item.wrappedValue = nil
+                                    onViewBill(id)
+                                } label: {
+                                    Text("查看本期").frame(minHeight: 44).contentShape(Rectangle())
+                                }
+                                .accessibilityIdentifier("toast.viewBill")
+                            }
+                            Button {
+                                guard !isBusy, item.wrappedValue?.id == current.id else { return }
+                                item.wrappedValue = nil
+                                onUndo(undo)
+                            } label: {
+                                Text("撤销").frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+                            }
+                            .accessibilityIdentifier("toast.undo")
                         }
-                        .font(.subheadline.weight(.bold))
-                        .accessibilityIdentifier("toast.undo")
+                        ViewThatFits(in: .horizontal) {
+                            HStack(spacing: 24) { actions }
+                            VStack(alignment: .leading, spacing: 4) { actions }
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isBusy)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(isBusy ? AppStyle.secondary : AppStyle.accent)
+                        .frame(maxWidth: .infinity, alignment: .trailing)
                     }
                 }
+                .appPanel(14)
+                .shadow(color: AppStyle.navy.opacity(0.16), radius: 12, y: 4)
                 .padding(.horizontal, 16)
-                .padding(.vertical, 12)
-                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
-                .shadow(color: .black.opacity(0.15), radius: 8, y: 2)
-                .padding(.horizontal, 16)
-                .padding(.bottom, 16)
+                .padding(.bottom, 8)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
                 .accessibilityElement(children: .contain)
                 .accessibilityAction(.escape) { item.wrappedValue = nil }
                 .accessibilityIdentifier("toast")
+                .onDisappear {
+                    // 离开页面后可能在详情里修改流水，返回时不再展示旧回执。
+                    if item.wrappedValue?.id == current.id { item.wrappedValue = nil }
+                }
                 .task(id: current.id) {
                     if UIAccessibility.isVoiceOverRunning {
                         UIAccessibility.post(notification: .announcement, argument: current.message)
                         return
                     }
-                    try? await Task.sleep(for: .seconds(8))
+                    do { try await Task.sleep(for: .seconds(8)) } catch { return }
                     if item.wrappedValue?.id == current.id { item.wrappedValue = nil }
                 }
             }

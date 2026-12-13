@@ -165,12 +165,14 @@ struct CreditCardManagerApp: App {
         authentication = SystemAuthenticationClient()
 #endif
         appStorageDefaults = defaults
+#if DEBUG
         if isUITesting, arguments.contains("-ui-seed-reminder-coverage") {
             defaults.set(
                 OverdueReminderFrequency.threeTimesDaily.rawValue,
                 forKey: NotificationPreferences.overdueFrequencyKey
             )
         }
+#endif
 
         let configuration = ModelConfiguration(isStoredInMemoryOnly: isUITesting)
         var failsFirstLoad = isUITesting && arguments.contains("-ui-fail-store-once")
@@ -214,24 +216,27 @@ struct CreditCardManagerApp: App {
                     failsToAdd: arguments.contains("-ui-notifications-add-fails")
                 ),
                 preferencesProvider: preferencesProvider,
+                warningDefaults: defaults,
                 capacityWarningPolicy: session.shouldShowReminderCapacityWarning
             )
         } else {
             notificationScheduler = NotificationScheduler(
                 preferencesProvider: preferencesProvider,
+                warningDefaults: defaults,
                 capacityWarningPolicy: session.shouldShowReminderCapacityWarning
             )
         }
 #else
         notificationScheduler = NotificationScheduler(
             preferencesProvider: preferencesProvider,
+            warningDefaults: defaults,
             capacityWarningPolicy: session.shouldShowReminderCapacityWarning
         )
 #endif
         notificationScheduler.setNavigationModel(navigation)
         notificationScheduler.setQuickActionPerformer { [weak notificationScheduler] action in
             guard let notificationScheduler, let container = dataStore.container else {
-                return .init(title: "未能处理", body: "请打开 App 后再试。", undoToken: nil, billID: nil)
+                return .init(title: "未能处理", body: "请重新打开应用后重试。", undoToken: nil, billID: nil)
             }
             return await NotificationQuickActionPerformer.perform(
                 action,
@@ -650,26 +655,28 @@ private struct DataStoreFailureView: View {
 
     private var content: some View {
         ContentUnavailableView {
-            Label("无法打开本地数据", systemImage: "externaldrive.badge.exclamationmark")
+            Label { Text("无法打开本地数据") } icon: {
+                AppIconTile("shield-alert", color: AppStatusColor.soon, size: 64)
+            }
                 .accessibilityIdentifier("store.failure.title")
         } description: {
             Text(message)
                 .accessibilityIdentifier("store.failure.message")
         } actions: {
-            Button("重试", action: retry)
+            Button("重新打开账单", action: retry)
                 .buttonStyle(.borderedProminent)
-            .accessibilityIdentifier("store.failure.retry")
+                .accessibilityIdentifier("store.failure.retry")
         }
     }
 
     private var message: String {
         switch failure?.kind {
         case .migrationFailed:
-            "本地数据升级失败，原数据没有被删除。请保留 App 并重试。"
+            "本地数据升级失败，原数据已保留。请勿卸载应用，稍后重试。"
         case .insufficientStorage:
-            "设备储存空间不足，原数据没有被删除。请释放空间后重试。"
+            "设备储存空间不足，原数据已保留。请释放空间后重试。"
         case .unknownDatabase, nil:
-            "本地数据库暂时无法打开，原数据没有被删除。请稍后重试。"
+            "本地数据库暂时无法打开，原数据已保留。请稍后重试。"
         }
     }
 }

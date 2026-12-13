@@ -26,18 +26,19 @@ struct SettingsView: View {
 
                 Section {
                 } footer: {
-                    VStack(spacing: 4) {
-                        Text("V\(Bundle.main.marketingVersion)")
+                    VStack(spacing: 5) {
+                        Text("云鑫账单管家 \(Bundle.main.marketingVersion)")
                             .accessibilityIdentifier("settings.version")
                         Text("陕ICP备2025060958号-13A")
                             .accessibilityIdentifier("settings.filing")
                     }
                     .font(.footnote)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(AppStyle.secondary)
                     .frame(maxWidth: .infinity)
                     .multilineTextAlignment(.center)
                 }
             }
+            .appListStyle()
             .contentMargins(.bottom, 88, for: .scrollContent)
             .navigationTitle("我的")
             .onAppear { refreshNotificationStatus() }
@@ -45,13 +46,13 @@ struct SettingsView: View {
                 if phase == .active { refreshNotificationStatus() }
             }
             .alert(
-                "提示",
+                "应用锁",
                 isPresented: Binding(
                     get: { message != nil },
                     set: { if !$0 { message = nil } }
                 )
             ) {
-                Button("好", role: .cancel) {}
+                Button("确定", role: .cancel) {}
             } message: {
                 Text(message ?? "")
                     .accessibilityIdentifier("settings.message")
@@ -60,29 +61,36 @@ struct SettingsView: View {
     }
 
     private var reminderAndDataSection: some View {
-        Section("提醒与数据") {
+        Section {
             NavigationLink {
                 ReminderSettingsView(notificationScheduler: notificationScheduler)
             } label: {
-                LabeledContent {
-                    if let notificationStatus {
-                        Text(notificationStatus.title)
-                            .foregroundStyle(notificationStatusTint(notificationStatus))
+                HStack(spacing: 14) {
+                    AppIconTile("bell", color: AppStyle.accent, size: 40)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("通知").font(.headline)
+                        if let notificationStatus {
+                            Text(notificationStatus.title)
+                                .foregroundStyle(notificationStatusTint(notificationStatus))
+                                .font(.subheadline)
+                        }
                     }
-                } label: {
-                    Label("通知", systemImage: "bell")
                 }
+                .padding(.vertical, 4)
             }
             .accessibilityIdentifier("settings.defaultReminder")
 
             NavigationLink {
                 BackupSettingsView(session: session, notificationScheduler: notificationScheduler)
             } label: {
-                LabeledContent {
-                    backupStatusText
-                } label: {
-                    Label("备份与恢复", systemImage: "externaldrive")
+                HStack(spacing: 14) {
+                    AppIconTile("hard-drive", color: AppStyle.accent, size: 40)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("备份与恢复").font(.headline)
+                        backupStatusText.font(.subheadline)
+                    }
                 }
+                .padding(.vertical, 4)
             }
             .accessibilityIdentifier("settings.backup")
         }
@@ -97,7 +105,6 @@ struct SettingsView: View {
         }
     }
 
-    /// 「今天 / 昨天 / 3天前」；从没备份过显示橙色「尚未备份」。
     private var backupStatusText: Text {
         guard let last = session.lastSuccessfulBackupAt else {
             return Text("尚未备份").foregroundStyle(AppStatusColor.soon)
@@ -111,23 +118,13 @@ struct SettingsView: View {
         let text = switch days {
         case ...0: "今天"
         case 1: "昨天"
-        default: "\(days)天前"
+        default: "\(days) 天前"
         }
-        return Text(text).foregroundStyle(.secondary)
+        return Text("上次备份：\(text)").foregroundStyle(AppStyle.secondary)
     }
 
     private var appearanceAndSecuritySection: some View {
         Section("外观与安全") {
-            Toggle(isOn: $elderMode) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("大字模式")
-                    Text("放大全 App 的文字和按钮。")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .accessibilityIdentifier("settings.elderMode")
-
             Picker("主题", selection: $appTheme) {
                 ForEach(AppTheme.allCases, id: \.rawValue) { theme in
                     Text(theme.title).tag(theme.rawValue)
@@ -135,15 +132,19 @@ struct SettingsView: View {
             }
             .accessibilityIdentifier("settings.theme")
 
+            Toggle("大字模式", isOn: $elderMode)
+                .accessibilityHint("放大应用内的文字和按钮")
+                .accessibilityIdentifier("settings.elderMode")
+
             Toggle(isOn: Binding(
                 get: { session.faceIDEnabled },
                 set: { updateFaceID(enabled: $0) }
             )) {
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: 4) {
                     Text("应用锁")
-                    Text("打开 App 时需验证面容 ID、触控 ID 或设备密码。")
+                    Text("打开应用时验证面容 ID、触控 ID 或设备密码。")
                         .font(.footnote)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(AppStyle.secondary)
                 }
             }
             .disabled(isUpdatingFaceID)
@@ -156,7 +157,7 @@ struct SettingsView: View {
             NavigationLink {
                 InterestFreeReferenceView()
             } label: {
-                Label("刷卡免息参考", systemImage: "creditcard")
+                Label { Text("刷卡免息参考") } icon: { AppIcon("credit-card", size: 20) }
             }
             .accessibilityIdentifier("settings.interestFree")
         }
@@ -169,16 +170,16 @@ struct SettingsView: View {
                     openURL(url)
                 }
             } label: {
-                Label("给我们评分", systemImage: "star")
+                Label { Text("在 App Store 评分") } icon: { AppIcon("star", size: 20) }
             }
             .accessibilityIdentifier("settings.rate")
 
             if let appURL = URL(string: "https://apps.apple.com/app/id6790917944") {
                 ShareLink(
                     item: appURL,
-                    message: Text("推荐「云鑫账单管家」：记录信用卡、房租、水电等账单，到期前本地提醒，数据仅保存在本机。")
+                    message: Text("「云鑫账单管家」支持在本机记录信用卡、房租和水电等账单，并设置到期提醒。")
                 ) {
-                    Label("推荐给朋友", systemImage: "person.2")
+                    Label { Text("推荐给朋友") } icon: { AppIcon("share-2", size: 20) }
                 }
                 .accessibilityIdentifier("settings.share")
             }
@@ -192,20 +193,20 @@ struct SettingsView: View {
                     openURL(url)
                 }
             } label: {
-                Label("意见反馈", systemImage: "envelope")
+                Label { Text("意见反馈") } icon: { AppIcon("mail", size: 20) }
             }
             .accessibilityIdentifier("settings.feedback")
 
             NavigationLink {
                 PrivacyPolicyView()
             } label: {
-                Label("隐私政策", systemImage: "hand.raised")
+                Label { Text("隐私政策") } icon: { AppIcon("shield-check", size: 20) }
             }
             .accessibilityIdentifier("settings.privacy")
         } header: {
             Text("关于与反馈")
         } footer: {
-            Text("意见反馈将打开邮件 App，不会附带任何账单数据。")
+            Text("反馈邮件不会自动附带账单数据。")
         }
     }
 
@@ -253,52 +254,49 @@ func fileOperationFailureMessage(_ error: Error, fallback: String) -> String? {
 struct PrivacyPolicyView: View {
     var body: some View {
         List {
-            Section("运营者") {
-                LabeledContent("运营者", value: "陕西云鑫实业有限公司")
-                LabeledContent("联系方式", value: "yunxin@yunxinzc.com")
-            }
-
-            Section("数据处理") {
+            Section("数据存储与使用") {
                 Text("不需要注册账号，无服务器。")
-                Text("所有数据由您主动输入。App 可能保存：账单名称、金额、已还金额、日期、备注、手机号、宽带账号、保单号、收款人、账户尾号、自定义参考信息、最低还款额、「帮谁记」的称呼。")
-                Text("App 默认将数据保存在设备本地（SwiftData），不主动上传、分享或销售数据。")
-                Text("不连接银行、邮箱或短信；不自动抓取账单。")
-                Text("不执行支付、还款或转账。")
-                Text("不保存完整银行卡号、CVV、密码或验证码。界面展示会对手机号、宽带账号、保单号等参考信息脱敏。")
-            }
-
-            Section("备份文件") {
-                Text("导出的 JSON 备份可能包含您输入的上述信息。")
-                Text("若您将备份保存到 iCloud Drive、邮件或其他位置，该文件由相应服务管理，不由本 App 上传或同步。")
+                Text("账单数据默认保存在设备本地（SwiftData）。本应用不会主动上传、分享或销售您的数据。")
+                Text("应用仅处理您主动提供的信息，包括账单名称、金额、已还金额、最低还款额、日期、备注和旧版「帮谁记」中的称呼。")
+                Text("您填写的参考信息可能包括手机号、宽带账号、保单号、收款人、账户尾号和自定义内容。界面会隐藏手机号、宽带账号和保单号等信息的部分字符。")
+                Text("本应用不连接银行、邮箱或短信，不自动获取账单，不执行支付、还款或转账，也不保存完整银行卡号、CVV、密码或验证码。")
             }
 
             Section("截图识别") {
-                Text("只识别您主动选择的图片，使用系统 Vision 在本机识别文字；图片不上传，也不保存。")
+                Text("本应用仅使用系统 Vision 在本机识别您选择的图片，不上传或保存图片。")
             }
 
-            Section("自动备份") {
-                Text("开启后，备份文件只写入您选择的文件夹，文件未加密，包含您录入的账单信息。若该文件夹位于 iCloud 云盘，文件由 Apple / iCloud 管理并可能同步到您的其他设备，本 App 不上传或同步。")
+            Section("备份文件与自动备份") {
+                Text("手动导出和自动备份生成的 JSON 文件均未加密，可能包含上述账单和参考信息。自动备份仅写入您选择的文件夹。")
+                Text("保存到 iCloud 云盘、邮件或其他服务的文件由相应服务管理。Apple 可能通过 iCloud 将文件同步至您的其他设备。本应用不会自行上传或同步文件。")
             }
 
-            Section("分享与反馈") {
-                Text("只有在您点击「推荐给朋友」或「意见反馈」时才会调用系统分享或邮件；邮件由您的邮件 App 发送，不会自动附带账单数据。")
-            }
-
-            Section("应用锁") {
-                Text("可选应用锁使用系统设备身份验证，支持 Face ID、Touch ID 或设备密码；生物识别不可用或失败时可由系统提供设备密码。应用锁不用于支付或联网登录。")
-                Text("通知上的「已还清」「填写金额」「已办」只要求手机已解锁，不经过本 App 的应用锁；如不希望他人在解锁的手机上操作，请在系统设置中关闭本 App 的锁屏通知。")
+            Section("应用锁与通知操作") {
+                Text("开启应用锁后，系统使用面容 ID、触控 ID 或设备密码验证身份。生物识别不可用或验证失败时，系统可提供设备密码验证。应用锁不用于支付或联网登录。")
+                Text("设备解锁后，通知中的「记录全额还款」「填写金额」「标记为已办理」可直接修改账单，无需通过应用锁。如需限制锁屏操作，请在系统设置中关闭本应用的锁屏通知。")
             }
 
             Section("本地通知") {
-                Text("还款提醒由 iOS 在本机安排。逾期后默认每天提醒一次，可改为每两天一次、每天三次或关闭；默认仅显示账单名称，也可不显示名称和金额。")
-                Text("通知不含手机号、卡号、宽带账号、保单号、收款人或自定义参考信息。设置改变后本地提醒会立即差量重排，最多保留 60 条待发提醒并按多账单公平分配。")
-                Text("专注模式、通知摘要或系统通知设置可能影响显示时间。")
+                Text("iOS 在本机安排提醒。逾期后默认每天提醒一次，也可改为每两天一次、每天三次或关闭。专注模式、通知摘要和系统通知设置可能影响显示时间。")
+                Text("通知默认显示账单名称并隐藏金额，也可同时隐藏名称和金额。通知和小组件不会显示单独填写的参考信息。请勿在账单名称中填写卡号、手机号等敏感信息。")
+                Text("修改设置后，应用会更新受影响的提醒。常规待发提醒上限为 60 条，在多笔账单之间分配，优先安排近期到期当天的提醒。")
             }
 
-            Section("您的控制") {
-                Text("可在「我的」中关闭应用锁、导出/导入本地备份，或清空全部本地数据。")
+            Section("分享与反馈") {
+                Text("选择「推荐给朋友」或「意见反馈」后，系统才会打开分享菜单或邮件应用。反馈邮件由您的邮件应用发送，不会自动附带账单数据。")
+            }
+
+            Section("数据管理") {
+                Text("您可在「我的」中关闭应用锁，在「备份与恢复」中导出或导入备份，也可清空本机的账单数据。")
+            }
+
+            Section("运营者与联系方式") {
+                Text("陕西云鑫实业有限公司")
+                Text("yunxin@yunxinzc.com").textSelection(.enabled)
             }
         }
+        .appListStyle()
+        .lineSpacing(4)
         .navigationTitle("隐私政策")
         .navigationBarTitleDisplayMode(.inline)
         .accessibilityIdentifier("privacy.policy")
@@ -356,16 +354,12 @@ private extension Bundle {
     }
 }
 
-/// 设置页统一的「11月11日 09:30」/「11月11日」格式，不随系统 12/24 小时制变化。
+/// 备份时间使用 24 小时制，跨年时补充年份，避免误判备份日期。
 enum SettingsDateText {
     static func monthDayTime(_ date: Date, calendar: Calendar = .current) -> String {
-        let parts = calendar.dateComponents([.month, .day, .hour, .minute], from: date)
-        return String(format: "%d月%d日 %02d:%02d", parts.month ?? 0, parts.day ?? 0, parts.hour ?? 0, parts.minute ?? 0)
-    }
-
-    static func monthDay(_ date: Date, calendar: Calendar = .current) -> String {
-        let parts = calendar.dateComponents([.month, .day], from: date)
-        return "\(parts.month ?? 0)月\(parts.day ?? 0)日"
+        let parts = calendar.dateComponents([.year, .month, .day, .hour, .minute], from: date)
+        let year = parts.year == calendar.component(.year, from: Date()) ? "" : "\(parts.year ?? 0)年"
+        return year + String(format: "%d月%d日 %02d:%02d", parts.month ?? 0, parts.day ?? 0, parts.hour ?? 0, parts.minute ?? 0)
     }
 }
 
@@ -386,38 +380,53 @@ struct InterestFreeReferenceView: View {
     var body: some View {
         let inputs = cardInputs
         let results = InterestFreeCalculator.ranked(inputs, purchaseDate: purchaseDate, calendar: .current)
-        let isToday = Calendar.current.isDateInToday(purchaseDate)
         Form {
             Section {
                 DatePicker("刷卡日期", selection: $purchaseDate, displayedComponents: .date)
                     .accessibilityIdentifier("interestFree.date")
             } footer: {
-                Text("根据已填写的账单日和还款日估算，实际以发卡行规则为准。")
+                Text("按账单日和还款日估算，账单日当天的消费计入当期。实际免息期以发卡行规则为准。")
             }
 
             if results.isEmpty {
                 Section {
-                    Text("暂无已填写账单日的信用卡。在信用卡账单的「修改设置」中设置「账单日」后，此处将显示各卡的免息天数。")
-                        .foregroundStyle(.secondary)
-                        .accessibilityIdentifier("interestFree.empty")
+                    VStack(alignment: .leading, spacing: 8) {
+                        AppIcon("credit-card", size: 26).foregroundStyle(AppStyle.accent)
+                        Text("暂无可估算的信用卡").font(.headline)
+                        Text("请打开信用卡账单，选择「修改计划」并填写账单日。")
+                            .font(.subheadline)
+                            .foregroundStyle(AppStyle.secondary)
+                    }
+                    .padding(.vertical, 8)
+                    .accessibilityElement(children: .combine)
+                    .accessibilityIdentifier("interestFree.empty")
                 }
             } else {
                 Section {
                     ForEach(results, id: \.cardID) { result in
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(result.name).font(.headline)
-                            Text("\(isToday ? "今天" : SettingsDateText.monthDay(purchaseDate))刷，最长免息 \(result.interestFreeDays) 天（\(SettingsDateText.monthDay(result.dueDate))还款）")
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
+                        LabeledContent {
+                            Text("\(result.interestFreeDays) 天")
+                                .font(.title3.weight(.semibold))
+                                .monospacedDigit()
+                                .foregroundStyle(AppStyle.accent)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(result.name).font(.headline)
+                                Text("还款日 \(AppFormat.dueDate(result.dueDate))")
+                                    .font(.subheadline)
+                                    .foregroundStyle(AppStyle.secondary)
+                            }
                         }
+                        .padding(.vertical, 4)
                         .accessibilityElement(children: .combine)
                         .accessibilityIdentifier("interestFree.row")
                     }
                 } header: {
-                    Text("按免息天数从长到短")
+                    Text("预计最长免息期（从长到短）")
                 }
             }
         }
+        .appListStyle()
         .navigationTitle("刷卡免息参考")
         .navigationBarTitleDisplayMode(.inline)
     }

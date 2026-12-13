@@ -9,6 +9,8 @@ struct ParsedBillText: Sendable, Equatable {
     var minimumPayment: Decimal?
     var dueDate: Date?
     var statementDate: Date?
+    /// 账期有冲突或日期无效时，保留识别出的金额供核对，禁止按无日期短信自动填入。
+    var hasDateConflict = false
 
     var isEmpty: Bool {
         bankName == nil && cardLastFour == nil && statementAmount == nil
@@ -20,47 +22,76 @@ struct ParsedBillText: Sendable, Equatable {
 ///
 /// 思路：先把 OCR 噪声归一化（全角转半角、数字串里的 O→0、汉字间空格），再按「标签 → 紧跟的值」逐行匹配；
 /// 标签行后面没有值时，按「表头行 + 下一行数值」的列对齐方式取值（App 账单截图常见）。
-/// 同一字段出现多个候选时取优先级最高的标签；最高优先级里有互相矛盾的值则放弃（nil）。
+/// 金额按标签优先级选取，日期若存在冲突则不自动预填。
 enum BillTextParser {
     static func parse(_ text: String, now: Date, calendar: Calendar) -> ParsedBillText {
         let normalized = normalize(text)
         var collector = Collector()
         let lines = normalized.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
         for (index, line) in lines.enumerated() {
+            let range = NSRange(line.startIndex..., in: line)
+            if let header = accountHeader.firstMatch(in: line, range: range) {
+                collector.foreignAccount = header.range(at: 1).location != NSNotFound
+                continue
+            }
             collectLabelled(line: line, nextLine: index + 1 < lines.count ? lines[index + 1] : nil, into: &collector)
         }
         collectDueDateSuffixes(in: normalized, into: &collector)
 
-        func date(_ field: Field) -> Date? {
-            collector.best(field).flatMap { value -> Date? in
-                guard case let .date(year, month, day) = value else { return nil }
-                return resolveDate(year: year, month: month, day: day, field: field, now: now, calendar: calendar)
-            }
-        }
         func amount(_ field: Field) -> Decimal? {
             guard case let .amount(value)? = collector.best(field) else { return nil }
             return value
         }
-        let statementDate = date(.statementDate)
-        // 还款日没写年份、账单日写了（或已推出）时，还款日是账单日之后的第一个这一天，
-        // 不能按「离今天最近」推：5 月的旧账单在 11 月识别会被推到明年并预填旧金额。
-        var dueDate = date(.dueDate)
-        if let statementDate,
-           case let .date(year, month, day)? = collector.best(.dueDate), year == nil {
-            let statementYear = calendar.component(.year, from: statementDate)
-            dueDate = [statementYear, statementYear + 1].lazy.compactMap { y -> Date? in
-                guard let candidate = calendar.date(from: DateComponents(year: y, month: month, day: day)),
-                      calendar.component(.day, from: candidate) == day else { return nil }
-                return candidate
-            }.first { $0 >= calendar.startOfDay(for: statementDate) } ?? dueDate
+        let monthHints = statementMonthPatterns.flatMap {
+            $0.matches(in: normalized, range: NSRange(normalized.startIndex..., in: normalized))
         }
+        let parsedMonths = monthHints.compactMap { match -> Date? in
+            guard let y = Range(match.range(at: 1), in: normalized), let year = Int(normalized[y]),
+                  let m = Range(match.range(at: 2), in: normalized), let month = Int(normalized[m]),
+                  (1...12).contains(month) else { return nil }
+            return calendar.date(from: DateComponents(year: year, month: month, day: 1))
+        }
+        let months = Set(parsedMonths)
+        // 有账单年月时，缺年的还款日要接在这期之后，不能把旧金额推到明年。
+        func date(_ field: Field, anchor: Date?) -> Date? {
+            guard months.count <= 1, case let .date(year, month, day)? = collector.best(field) else { return nil }
+            var resolvedYear = year
+            if let anchor, year == nil {
+                let rollover = month < calendar.component(.month, from: anchor)
+                resolvedYear = calendar.component(.year, from: anchor) + (rollover ? 1 : 0)
+            } else if field == .statementDate, year == nil,
+                      case let .date(dueYear?, dueMonth, _)? = collector.best(.dueDate) {
+                resolvedYear = dueYear - (month > dueMonth ? 1 : 0)
+            }
+            guard let result = resolveDate(year: resolvedYear, month: month, day: day, field: field,
+                                           now: now, calendar: calendar) else { return nil }
+            guard let anchor else { return result }
+            if field == .statementDate {
+                return calendar.isDate(result, equalTo: anchor, toGranularity: .month) ? result : nil
+            }
+            // 只写账单月份时可能到月底才出账，12 月 31 日后 60 天能到次年 3 月。
+            var latestStatement = anchor
+            if collector.best(.statementDate) == nil, let month = calendar.dateInterval(of: .month, for: anchor) {
+                latestStatement = calendar.date(byAdding: .day, value: -1, to: month.end) ?? anchor
+            }
+            guard let latestDue = calendar.date(
+                byAdding: .day, value: PlanRepaymentRules.dueDaysAfterStatementRange.upperBound, to: latestStatement
+            ), (anchor...latestDue).contains(result) else { return nil }
+            return result
+        }
+        let statementDate = date(.statementDate, anchor: months.first)
+        let dueDate = date(.dueDate, anchor: statementDate ?? months.first)
+        let hasDateConflict = months.count > 1 || monthHints.count != parsedMonths.count
+            || (statementDate == nil && collector.dateFields.contains(.statementDate))
+            || (dueDate == nil && collector.dateFields.contains(.dueDate))
         return ParsedBillText(
             bankName: bankName(in: normalized),
             cardLastFour: cardLastFour(in: normalized),
             statementAmount: amount(.statementAmount),
             minimumPayment: amount(.minimumPayment),
-            dueDate: dueDate,
-            statementDate: statementDate
+            dueDate: hasDateConflict ? nil : dueDate,
+            statementDate: hasDateConflict ? nil : statementDate,
+            hasDateConflict: hasDateConflict
         )
     }
 
@@ -84,7 +115,7 @@ enum BillTextParser {
         (.minimumPayment, ["最低还款额", "最低还款金额", "最低应还款额", "最低应还款", "最低应还", "最低还款"]),
         (.dueDate, [
             "到期还款日期", "到期还款日", "最后还款日期", "最后还款日", "最迟还款日", "还款截止日", "还款到期日",
-            "还款日期", "到期日", "还款日", "请于", "请在", "须于", "需于",
+            "还款日期", "还款日", "到期日",
         ]),
         (.statementDate, ["本期账单日", "账单日期", "账单日", "出账日期", "出账日"]),
         (.ignored, [
@@ -96,8 +127,11 @@ enum BillTextParser {
     /// 标签前紧挨这些词时说明不是本期应还（如「上期账单金额」「最低应还」已由长标签兜住，这里再保险一次）。
     private static let negativePrefixes = ["最低", "上期", "已"]
 
-    /// 金额后紧跟这些词视为外币或贷方余额，不当作人民币应还。
-    private static let rejectedAmountSuffixes = ["美元", "USD", "US$", "港币", "港元", "HKD", "欧元", "EUR", "日元", "JPY", "英镑", "GBP", "CR"]
+    /// 同时检查分栏标题、金额标签前的币种、金额本身的前后缀。
+    private static let foreignCurrency = #"(?:美元|USD|US\$|港币|港元|HKD|欧元|EUR|日元|JPY|英镑|GBP|\$|€|£)"#
+    private static let accountHeader = regex(#"^[ (【]*(?:("# + foreignCurrency + #")|人民币|CNY|RMB)(?:账户|账单|部分)?[ :)】]*$"#)
+    private static let foreignPrefix = regex(foreignCurrency + #"(?:账户|账单|部分)?[ :()【】]*$"#)
+    private static let rejectedSuffix = regex(#"^[ (【]*(?:"# + foreignCurrency + "|CR)")
 
     /// 银行/平台：规范名 + 别名。取正文中最早出现的那个（短信签名【xx银行】通常在最前）。
     /// 中信/广发/光大/民生/兴业/华夏/平安这类可能出现在普通词里的字不单独作别名，必须带「银行/信用卡」，避免「发扬光大」之类误识别。
@@ -135,7 +169,13 @@ enum BillTextParser {
     private static let leadingDate = regex("^" + gapPattern + "(?:" + fullDatePattern + "|" + monthDayPattern + "|" + shortDatePattern + ")")
     private static let anyAmount = regex("(?<![\\d.,])" + amountPattern)
     private static let anyDate = regex("(?<!\\d)(?:" + fullDatePattern + "|" + monthDayPattern + "|" + shortDatePattern + ")")
-    private static let dueSuffix = regex("(?<!\\d)(?:" + fullDatePattern + "|" + monthDayPattern + ") ?(?:之前|前)? ?(?:到期|还款|还清)")
+    private static let yearMonth = #"(?<!\d)(20\d{2}|2100) ?[年/.\-] ?(\d{1,2})(?!\d) ?月?份?"#
+    private static let statementMonthPatterns = [
+        regex(yearMonth + " ?(?:信用卡)?账单"), regex("账单月份? *[:为]? *" + yearMonth)
+    ]
+    private static let dueSuffix = regex("(?<!\\d)(?:" + fullDatePattern + "|" + monthDayPattern + "|" + shortDatePattern
+        + ") ?(?:之前|前)? ?(?:完成)?(?:到期(?!还款日)|还款|还清)(?!日)")
+    private static let marketingPrefix = regex(#"(?:活动|优惠|积分|券|红包|权益|奖励)[^,。;!?\n]*$"#)
     private static let cardLabelled = regex(#"(?:卡号后四位|卡号末四位|末四位|末4位|后四位|后4位|尾号|尾数)(?:为|是|:| )*(\d{4})(?!\d)"#)
     private static let cardMasked = regex(#"[*xX•·]{2,} ?(\d{4})(?!\d)"#)
     private static let hanSpace = regex(#"(?<=\p{Han}) +(?=\p{Han})"#)
@@ -206,15 +246,28 @@ enum BillTextParser {
 
     private struct Collector {
         var candidates: [(field: Field, priority: Int, value: Value)] = []
+        var foreignAccount = false
+        var dateFields = Set<Field>()
 
         mutating func add(_ field: Field, _ priority: Int, _ value: Value) {
-            guard field != .ignored else { return }
+            guard field != .ignored, field.isDate || !foreignAccount else { return }
             candidates.append((field, priority, value))
         }
 
-        /// 最高优先级的唯一值；同优先级出现不同值说明有歧义，返回 nil。
+        /// 日期必须相互印证；金额仍优先使用最明确的标签。
         func best(_ field: Field) -> Value? {
             let matches = candidates.filter { $0.field == field }
+            if field.isDate {
+                guard case let .date(firstYear, month, day)? = matches.first?.value else { return nil }
+                var year = firstYear
+                for match in matches.dropFirst() {
+                    guard case let .date(otherYear, otherMonth, otherDay) = match.value,
+                          month == otherMonth, day == otherDay,
+                          year == nil || otherYear == nil || year == otherYear else { return nil }
+                    year = year ?? otherYear
+                }
+                return .date(year: year, month: month, day: day)
+            }
             guard let top = matches.map(\.priority).min() else { return nil }
             let values = matches.filter { $0.priority == top }.map(\.value)
             return values.allSatisfy { $0 == values[0] } ? values[0] : nil
@@ -240,8 +293,12 @@ enum BillTextParser {
         }
         return kept
             .filter { hit in
-                hit.field.isDate || hit.field == .ignored
-                    || !negativePrefixes.contains { line[..<hit.range.lowerBound].hasSuffix($0) }
+                let prefix = line[..<hit.range.lowerBound]
+                if hit.field == .dueDate, line[hit.range] == "到期日",
+                   marketingPrefix.firstMatch(in: line, range: NSRange(prefix.startIndex..<prefix.endIndex, in: line)) != nil {
+                    return false
+                }
+                return hit.field.isDate || hit.field == .ignored || !negativePrefixes.contains { prefix.hasSuffix($0) }
             }
             .sorted { $0.range.lowerBound < $1.range.lowerBound }
     }
@@ -251,6 +308,10 @@ enum BillTextParser {
         guard !hits.isEmpty else { return }
         var unresolved = 0
         for hit in hits {
+            if hit.field.isDate { collector.dateFields.insert(hit.field) }
+            if !hit.field.isDate, foreignPrefix.firstMatch(
+                in: line, range: NSRange(line.startIndex..<hit.range.lowerBound, in: line)
+            ) != nil { continue }
             switch leadingToken(String(line[hit.range.upperBound...]), isDate: hit.field.isDate) {
             case let .value(value)?: collector.add(hit.field, hit.priority, value)
             case .rejected?: break
@@ -285,6 +346,11 @@ enum BillTextParser {
     /// 「11月25日前还款」「2026年11月25日到期」这类日期在前、动词在后的到期日，优先级低于显式标签。
     private static func collectDueDateSuffixes(in text: String, into collector: inout Collector) {
         for match in dueSuffix.matches(in: text, range: NSRange(text.startIndex..., in: text)) {
+            if let range = Range(match.range, in: text), text[range].hasSuffix("到期"),
+               marketingPrefix.firstMatch(in: text, range: NSRange(text.startIndex..<range.lowerBound, in: text)) != nil {
+                continue
+            }
+            collector.dateFields.insert(.dueDate)
             if let value = dateValue(from: match, in: text, groupOffset: 1) {
                 collector.add(.dueDate, 100, value)
             }
@@ -337,14 +403,17 @@ enum BillTextParser {
         if fraction == nil {
             // 无小数时后面还紧跟数字（如「3 200」），无法确定数字边界，不猜。
             if rest.range(of: #"^ ?[.,]? ?\d"#, options: .regularExpression) != nil { return nil }
-        } else if rest.first?.isASCIIDigit == true {
+        } else if rest.range(of: #"^(?:\d| *[.,]+ *\d)"#, options: .regularExpression) != nil {
             return nil
         }
         let trimmed = rest.drop(while: { $0 == " " })
         if let first = trimmed.first, "年月日号/".contains(first) { return nil }
         if trimmed.range(of: #"^-\d"#, options: .regularExpression) != nil { return nil }
         if group(0) != nil || group(1) != nil { return .rejected } // 负数 = 溢缴/贷方余额
-        if rejectedAmountSuffixes.contains(where: { trimmed.uppercased().hasPrefix($0) }) { return .rejected }
+        if rejectedSuffix.firstMatch(in: text, range: NSRange(end..., in: text)) != nil
+            || foreignPrefix.firstMatch(in: text, range: NSRange(location: 0, length: match.range.location)) != nil {
+            return .rejected
+        }
 
         let digits = integer.filter(\.isASCIIDigit)
         let literal = fraction.map { "\(digits).\($0)" } ?? digits
@@ -368,14 +437,15 @@ enum BillTextParser {
         } else {
             parts = nil
         }
-        guard let (year, month, day) = parts, (1...12).contains(month), (1...31).contains(day) else { return nil }
-        if let year, !(2000...2100).contains(year) { return nil }
+        guard let (year, month, day) = parts else { return nil }
         return .date(year: year, month: month, day: day)
     }
 
     /// 无年份时：到期日取离今天最近的一次（早已过去的旧短信按已过期处理，不推到明年）；
     /// 账单日取「今天往后 7 天」当天或之前最近的一次（账单日通常已经过去）。日期不存在（如 2月30日）返回 nil。
     private static func resolveDate(year: Int?, month: Int, day: Int, field: Field, now: Date, calendar: Calendar) -> Date? {
+        guard (1...12).contains(month), (1...31).contains(day) else { return nil }
+        if let year, !(2000...2100).contains(year) { return nil }
         func make(_ y: Int) -> Date? {
             guard let date = calendar.date(from: DateComponents(year: y, month: month, day: day)) else { return nil }
             let c = calendar.dateComponents([.year, .month, .day], from: date)
@@ -384,13 +454,15 @@ enum BillTextParser {
         if let year { return make(year) }
         let today = calendar.startOfDay(for: now)
         let currentYear = calendar.component(.year, from: today)
-        let years = (currentYear - 4)...(currentYear + 4) // 覆盖 2月29日
+        let years = (currentYear - 1)...(currentYear + 1)
         if field == .dueDate {
             // 取离今天最近的那一年：旧短信里早已过去的还款日应识别成今年（已过期，不预填金额），
             // 不能推到明年当成下一期。跨年（12 月底看 1 月初的还款日）仍会取到明年。
-            return years.compactMap(make).min {
+            guard let closest = years.compactMap(make).min(by: {
                 abs($0.timeIntervalSince(today)) < abs($1.timeIntervalSince(today))
-            }
+            }), let distance = calendar.dateComponents([.day], from: today, to: closest).day,
+               abs(distance) <= 183 else { return nil } // 缺年的 2 月 29 日不能跳到遥远的闰年。
+            return closest
         }
         guard let anchor = calendar.date(byAdding: .day, value: 7, to: today) else { return nil }
         return years.reversed().lazy.compactMap(make).first { $0 <= anchor }

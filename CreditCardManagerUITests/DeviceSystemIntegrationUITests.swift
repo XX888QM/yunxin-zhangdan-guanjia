@@ -110,7 +110,7 @@ final class DeviceSystemIntegrationUITests: XCTestCase {
         ).firstMatch
         XCTAssertTrue(exported.waitForExistence(timeout: 10))
         XCTAssertTrue(exported.label.contains("备份已导出"), exported.label)
-        app.alerts.buttons["好"].tap()
+        app.alerts.buttons["确定"].tap()
         XCTAssertTrue(history.waitForExistence(timeout: 5))
         let after = history.label
         let expectedTimes = [saveStartedAt, Date()].map(monthDayTime)

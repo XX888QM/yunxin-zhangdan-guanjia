@@ -143,6 +143,7 @@ struct BillPlanValues {
     let category: BillCategory
     let amountMode: AmountMode
     let fixedAmount: Decimal?
+    let initialAmount: Decimal?
     let startDate: Date
     let recurrenceUnit: RecurrenceUnit
     let recurrenceInterval: Int
@@ -179,6 +180,9 @@ struct BillPlanDraft {
         let parsedAmount = try amountText.optionalDecimal()
         if amountMode == .fixed, parsedAmount == nil { throw ValidationError.invalidAmount }
         if let parsedAmount, parsedAmount < 0 { throw ValidationError.negativeAmount }
+        if parsedAmount == 0, category != .reminder, !(amountMode == .fixed && legacyFixedAmount == 0) {
+            throw ValidationError.invalidAmount
+        }
         if let parsedAmount,
            !BillInputRules.isAllowedNewAmount(parsedAmount),
            parsedAmount != legacyFixedAmount {
@@ -203,6 +207,7 @@ struct BillPlanDraft {
             category: kind == .creditCard ? .creditCard : category,
             amountMode: amountMode,
             fixedAmount: amountMode == .fixed ? parsedAmount : nil,
+            initialAmount: amountMode == .perOccurrence && category != .reminder ? parsedAmount : nil,
             startDate: Calendar.current.startOfDay(for: startDate),
             recurrenceUnit: recurrenceUnit,
             recurrenceInterval: recurrenceUnit == .none ? 1 : interval,

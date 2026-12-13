@@ -80,6 +80,7 @@ struct BillBackupDocumentModel: Codable {
 // MARK: - 导出/导入
 
 enum BackupError: LocalizedError {
+    case emptyAutomaticBackup
     case unsupportedVersion(Int)
     case backupTooLarge
     case tooManyRecords
@@ -97,6 +98,8 @@ enum BackupError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
+        case .emptyAutomaticBackup:
+            "本机暂无账单或计划，已保留文件夹中的原有备份。"
         case .unsupportedVersion(let version):
             "备份版本不支持（v\(version)），请用同版本 App 打开。"
         case .backupTooLarge:
@@ -154,9 +157,10 @@ enum BillBackupService {
         throw BackupError.backupTooLarge
     }
 
-    static func exportData(modelContext: ModelContext, now: Date) throws -> Data {
+    static func exportData(modelContext: ModelContext, now: Date, allowEmpty: Bool = true) throws -> Data {
         let plans = try modelContext.fetch(FetchDescriptor<BillPlan>())
         let bills = try modelContext.fetch(FetchDescriptor<Bill>())
+        guard allowEmpty || !plans.isEmpty || !bills.isEmpty else { throw BackupError.emptyAutomaticBackup }
         if let tooLong = bills.first(where: { ($0.note?.count ?? 0) > BillInputRules.maximumNoteLength }) {
             throw BackupError.exportNoteTooLong(billName: tooLong.displayName, dueDate: tooLong.dueDate)
         }
@@ -230,17 +234,40 @@ enum BillBackupService {
     /// segment 规则补上，避免落到 reconcile 里用当前规则猜测导致历史账单占用当前 index、后续漏生成。
     @discardableResult
     static func restore(_ document: BillBackupDocumentModel, modelContext: ModelContext) throws -> Int {
+        try restoreWithSummary(document, modelContext: modelContext).added
+    }
+
+    struct RestoreSummary: Equatable {
+        var added = 0
+        var existing = 0
+        var conflictingOccurrences = 0
+        var outdatedFuture = 0
+    }
+
+    private struct RestorePreparation {
+        let planByID: [UUID: BillPlan]
+        let existingIndexFloorByPlan: [UUID: Int]
+        let billIDsToRestore: Set<UUID>
+        let summary: RestoreSummary
+    }
+
+    static func preflight(_ document: BillBackupDocumentModel, modelContext: ModelContext) throws -> RestoreSummary {
+        try prepareRestore(document, modelContext: modelContext).summary
+    }
+
+    /// 检查和实际恢复都按当时的本机数据重新判定，不复用文件选择时的结果。
+    private static func prepareRestore(
+        _ document: BillBackupDocumentModel, modelContext: ModelContext
+    ) throws -> RestorePreparation {
         // 必须整包校验完再触碰 ModelContext，后面的任一非法记录都不能留下前半包数据。
         try validateImportDocument(document)
         let calendar = Calendar.current
-        // 只有 v1 缺账期身份；v2 已有合法 occurrenceKey，升到 v3 后绝不能被误当 v1 重编。
-        let needsLegacyScheduleNormalization = document.version == 1
-        let needsPaymentBackfill = document.version < 3
+        let now = Date()
         let existingPlans = try modelContext.fetch(FetchDescriptor<BillPlan>())
-        var planByID = Dictionary(existingPlans.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let planByID = Dictionary(existingPlans.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let existingBills = try modelContext.fetch(FetchDescriptor<Bill>())
-        var existingBillIDs = Set(existingBills.map(\.id))
-        var existingOccurrenceKeys = Set(existingBills.map(\.occurrenceKey))
+        let existingBillIDs = Set(existingBills.map(\.id))
+        let existingOccurrenceKeys = Set(existingBills.map(\.occurrenceKey))
         let existingPaymentIDs = Set(try modelContext.fetch(FetchDescriptor<PaymentRecord>()).map(\.id))
         try validateNoPaymentIDConflicts(
             in: document,
@@ -260,7 +287,7 @@ enum BillBackupService {
             excludingPlanIDs: Set(existingPlans.map(\.id)),
             existingBillIDs: existingBillIDs,
             existingOccurrenceKeys: existingOccurrenceKeys,
-            now: Date(),
+            now: now,
             calendar: calendar
         )
         // 各计划已有 V2 账单的最小 occurrenceIndex：导入到已存在计划时，负 index 段从它之下继续。
@@ -269,12 +296,46 @@ enum BillBackupService {
             guard let planID = bill.plan?.id else { continue }
             existingIndexFloorByPlan[planID] = min(existingIndexFloorByPlan[planID] ?? 0, bill.occurrenceIndex)
         }
-        var added = 0
+        let today = calendar.startOfDay(for: now)
+        var summary = RestoreSummary()
+        var billIDsToRestore = Set<UUID>()
+        func consider(_ bill: BillBackupRecord, plan: BillPlan?) {
+            if existingBillIDs.contains(bill.id) {
+                summary.existing += 1
+            } else if bill.occurrenceKey.map(existingOccurrenceKeys.contains) == true {
+                summary.conflictingOccurrences += 1
+            } else if let plan, isOutdatedFuture(bill, plan: plan, today: today, calendar: calendar) {
+                summary.outdatedFuture += 1
+            } else {
+                billIDsToRestore.insert(bill.id)
+                summary.added += 1
+            }
+        }
+        for record in document.plans {
+            let existing = planByID[record.id]
+            if existing == nil { summary.added += 1 } else { summary.existing += 1 }
+            for bill in record.bills { consider(bill, plan: existing) }
+        }
+        for bill in document.looseBills { consider(bill, plan: nil) }
+        return RestorePreparation(
+            planByID: planByID, existingIndexFloorByPlan: existingIndexFloorByPlan,
+            billIDsToRestore: billIDsToRestore, summary: summary
+        )
+    }
+
+    static func restoreWithSummary(
+        _ document: BillBackupDocumentModel, modelContext: ModelContext
+    ) throws -> RestoreSummary {
+        let prepared = try prepareRestore(document, modelContext: modelContext)
+        guard prepared.summary.added > 0 else { return prepared.summary }
+        // 只有 v1 缺账期身份；v2 已有合法 occurrenceKey，升到 v3 后绝不能被误当 v1 重编。
+        let needsLegacyScheduleNormalization = document.version == 1
+        let needsPaymentBackfill = document.version < 3
 
         for record in document.plans {
             let plan: BillPlan
             let planIsNew: Bool
-            if let existing = planByID[record.id] {
+            if let existing = prepared.planByID[record.id] {
                 plan = existing
                 planIsNew = false
             } else {
@@ -285,16 +346,10 @@ enum BillBackupService {
                     statementDay: record.statementDay,
                     context: modelContext
                 )
-                planByID[record.id] = plan
                 planIsNew = true
-                added += 1
             }
             var imported: [Bill] = []
-            for billRecord in record.bills where shouldRestore(
-                billRecord,
-                existingBillIDs: existingBillIDs,
-                existingOccurrenceKeys: existingOccurrenceKeys
-            ) {
+            for billRecord in record.bills where prepared.billIDsToRestore.contains(billRecord.id) {
                 let bill = makeBill(
                     from: billRecord,
                     plan: plan,
@@ -308,28 +363,20 @@ enum BillBackupService {
                     importedAt: document.exportedAt,
                     modelContext: modelContext
                 )
-                existingBillIDs.insert(billRecord.id)
-                if let key = billRecord.occurrenceKey { existingOccurrenceKeys.insert(key) }
                 imported.append(bill)
-                added += 1
             }
             if needsLegacyScheduleNormalization, !imported.isEmpty {
                 normalizeLegacyImport(
                     imported,
                     plan: plan,
                     planIsNew: planIsNew,
-                    existingIndexFloor: existingIndexFloorByPlan[record.id] ?? 0,
-                    calendar: calendar,
-                    existingOccurrenceKeys: &existingOccurrenceKeys
+                    existingIndexFloor: prepared.existingIndexFloorByPlan[record.id] ?? 0,
+                    calendar: .current
                 )
             }
         }
 
-        for billRecord in document.looseBills where shouldRestore(
-            billRecord,
-            existingBillIDs: existingBillIDs,
-            existingOccurrenceKeys: existingOccurrenceKeys
-        ) {
+        for billRecord in document.looseBills where prepared.billIDsToRestore.contains(billRecord.id) {
             let bill = makeBill(
                 from: billRecord,
                 plan: nil,
@@ -343,20 +390,15 @@ enum BillBackupService {
                 importedAt: document.exportedAt,
                 modelContext: modelContext
             )
-            existingBillIDs.insert(billRecord.id)
-            if let key = billRecord.occurrenceKey { existingOccurrenceKeys.insert(key) }
-            added += 1
         }
 
-        if added > 0 {
-            do {
-                try modelContext.save()
-            } catch {
-                modelContext.rollback()
-                throw error
-            }
+        do {
+            try modelContext.save()
+        } catch {
+            modelContext.rollback()
+            throw error
         }
-        return added
+        return prepared.summary
     }
 
     /// 给本次导入的 v1 账单套用 legacy segment 身份。全新计划建立正式 segment；导入到已存在
@@ -366,8 +408,7 @@ enum BillBackupService {
         plan: BillPlan,
         planIsNew: Bool,
         existingIndexFloor: Int,
-        calendar: Calendar,
-        existingOccurrenceKeys: inout Set<String>
+        calendar: Calendar
     ) {
         let assignments: [LegacyScheduleSegment.Assignment]
         if planIsNew {
@@ -394,7 +435,6 @@ enum BillBackupService {
             bill.occurrenceIndex = identity.occurrenceIndex
             bill.scheduledDueDate = identity.scheduledDueDate
             bill.occurrenceKey = identity.occurrenceKey
-            existingOccurrenceKeys.insert(identity.occurrenceKey)
         }
     }
 
@@ -628,7 +668,9 @@ enum BillBackupService {
             var occupiedDates = existingDatesByPlan[record.id] ?? []
             for bill in record.bills where !existingBillIDs.contains(bill.id) {
                 let day = calendar.startOfDay(for: bill.dueDate)
-                if occupiedDates.contains(day) || isCurrentPlanOccurrence(on: day, plan: plan, calendar: calendar) {
+                // 一次性计划尚无账期时，导入其唯一旧账期不会再生成第二笔。
+                if occupiedDates.contains(day)
+                    || (plan.recurrenceUnit != .none && isCurrentPlanOccurrence(on: day, plan: plan, calendar: calendar)) {
                     throw BackupError.legacyOccurrenceDateConflict
                 }
                 occupiedDates.insert(day)
@@ -636,13 +678,36 @@ enum BillBackupService {
         }
     }
 
+    /// 本机计划优先。已操作账期（含撤销流水）和历史欠款不能按当前规则筛掉。
+    private static func isOutdatedFuture(
+        _ bill: BillBackupRecord, plan: BillPlan, today: Date, calendar: Calendar
+    ) -> Bool {
+        let day = calendar.startOfDay(for: bill.scheduledDueDate ?? bill.dueDate)
+        guard day > today, !bill.isEdited, !bill.isSkipped, bill.paidAmount == 0,
+              bill.payments?.isEmpty != false, bill.completedAt == nil, bill.minimumPayment == nil else {
+            return false
+        }
+        // 尚无序号的 v1 先核对本机规则，防止把停用或缩期移除的账单重新分配为独立账期。
+        guard let index = bill.occurrenceIndex else {
+            guard !plan.isActive || plan.occurrenceLimit != nil,
+                  let next = RecurrenceCalculator.nextOccurrence(rule: plan.recurrenceRule, onOrAfter: day, calendar: calendar),
+                  calendar.isDate(next, inSameDayAs: day) else { return false }
+            return !isCurrentPlanOccurrence(on: day, plan: plan, calendar: calendar)
+        }
+        guard index >= 0 else { return false }
+        let pending = plan.amountMode == .perOccurrence && plan.category != .reminder
+        return bill.categoryRaw != plan.categoryRaw || bill.amountPending != pending
+            || bill.amount != (plan.fixedAmount ?? 0)
+            || !isCurrentPlanOccurrence(on: day, plan: plan, calendar: calendar, matchingIndex: index)
+    }
+
     private static func isCurrentPlanOccurrence(
         on day: Date,
         plan: BillPlan,
-        calendar: Calendar
+        calendar: Calendar,
+        matchingIndex: Int? = nil
     ) -> Bool {
-        // 一次性计划尚未生成账期时，导入其唯一旧账期不会再生成第二笔；不构成规则冲突。
-        guard plan.isActive, plan.recurrenceUnit != .none else { return false }
+        guard plan.isActive else { return false }
         let effectiveDate = max(plan.startDate, plan.scheduleEffectiveDate)
         let effectiveDay = calendar.startOfDay(for: effectiveDate)
         guard day >= effectiveDay,
@@ -665,7 +730,7 @@ enum BillBackupService {
             return false
         }
         let occurrenceIndex = plan.scheduleBaseIndex + sourceIndex - firstSourceIndex
-        guard occurrenceIndex >= 0 else { return false }
+        guard occurrenceIndex >= 0, matchingIndex == nil || matchingIndex == occurrenceIndex else { return false }
         return plan.occurrenceLimit.map { occurrenceIndex < $0 } ?? true
     }
 

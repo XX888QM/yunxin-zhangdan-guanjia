@@ -32,45 +32,53 @@ struct BackupSettingsView: View {
     var body: some View {
         Form {
             Section {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(session.lastSuccessfulBackupAt.map { "上次备份：\(SettingsDateText.monthDayTime($0))" }
-                         ?? "尚未备份")
-                        .font(.headline)
-                        .accessibilityIdentifier("settings.backup.lastSuccess")
-                    Text("仅记录本机导出成功的时间。")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .accessibilityIdentifier("settings.backup.history.note")
+                HStack(alignment: .top, spacing: 12) {
+                    AppIconTile("hard-drive", color: AppStyle.accent, size: 40)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(session.lastSuccessfulBackupAt.map { "上次备份：\(SettingsDateText.monthDayTime($0))" }
+                             ?? "尚未备份")
+                            .font(.headline)
+                            .monospacedDigit()
+                            .accessibilityIdentifier("settings.backup.lastSuccess")
+                        Text(session.lastSuccessfulBackupAt == nil
+                             ? "更换设备或删除应用前，请先导出备份。"
+                             : "仅记录本机上次成功备份的时间。恢复前请确认文件仍可用。")
+                            .font(.subheadline)
+                            .foregroundStyle(AppStyle.secondary)
+                            .accessibilityIdentifier("settings.backup.history.note")
+                    }
                 }
+                .padding(.top, 6)
+                .listRowSeparator(.hidden)
                 Button {
                     message = nil
                     isExporting = true
                 } label: {
-                    Label("导出备份", systemImage: "square.and.arrow.up")
+                    Label { Text("导出备份") } icon: { AppIcon("file-up", size: 20) }
                 }
                 .buttonStyle(PrimaryButtonStyle())
-                .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
+                .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 16, trailing: 16))
                 .accessibilityIdentifier("settings.export")
             } footer: {
-                Text("账单数据仅保存在本机。更换设备或删除 App 前，请先导出备份并保存至「文件」或 iCloud 云盘。备份文件未加密，请妥善保管。")
+                Text("手动和自动备份的文件均未加密，包含账单名称、金额和参考信息。请保存至可信位置。")
             }
 
             autoBackupSection
 
             Section {
                 Button {
-                    showsImporter = true
-                } label: {
-                    Label("从备份恢复", systemImage: "square.and.arrow.down")
-                }
-                .accessibilityIdentifier("settings.import")
-
-                Button {
                     showsBackupVerifier = true
                 } label: {
-                    Label("检查备份文件", systemImage: "checkmark.shield")
+                    Label { Text("检查备份文件") } icon: { AppIcon("file-check", size: 20) }
                 }
                 .accessibilityIdentifier("settings.backup.verify")
+
+                Button {
+                    showsImporter = true
+                } label: {
+                    Label { Text("从备份恢复") } icon: { AppIcon("file-down", size: 20) }
+                }
+                .accessibilityIdentifier("settings.import")
 #if DEBUG
                 if ProcessInfo.processInfo.arguments.contains("-ui-testing"),
                    ProcessInfo.processInfo.arguments.contains("-ui-seed-legacy-backup-conflict") {
@@ -79,32 +87,37 @@ struct BackupSettingsView: View {
                 }
 #endif
             } header: {
-                Text("恢复")
+                Text("检查与恢复")
             } footer: {
-                Text("恢复时不会覆盖本机已有的账单。「检查备份文件」仅校验文件是否可用，不写入任何数据。")
+                Text("检查时仅预览可恢复的记录，不写入数据。恢复时不会覆盖本机记录。未关联计划的旧账单无法恢复原卡片关联。")
             }
 
             Section {
-                Button("清空全部数据", role: .destructive) {
+                Button(role: .destructive) {
                     showsDeleteConfirmation = true
+                } label: {
+                    Label { Text("清空全部数据") } icon: { AppIcon("trash-2", size: 20) }
                 }
                 .disabled(isDeleting)
                 .accessibilityIdentifier("settings.clearData")
+            } header: {
+                Text("本机数据")
             } footer: {
-                Text("将删除本机的全部账单及提醒，已导出的备份文件不受影响。")
+                Text("清空后无法撤销。已有备份文件会保留，自动备份将关闭。")
             }
         }
+        .appListStyle()
         .navigationTitle("备份与恢复")
         .navigationBarTitleDisplayMode(.inline)
         .backupExporter(isPresented: $isExporting, session: session) { message = $0 }
         .alert(
-            "提示",
+            "备份与恢复",
             isPresented: Binding(
                 get: { message != nil },
                 set: { if !$0 { message = nil } }
             )
         ) {
-            Button("好", role: .cancel) {}
+            Button("确定", role: .cancel) {}
         } message: {
             Text(message ?? "")
                 .accessibilityIdentifier("settings.message")
@@ -116,9 +129,8 @@ struct BackupSettingsView: View {
             Button("清空全部数据", role: .destructive) { clearAllData() }
             Button("取消", role: .cancel) {}
         } message: {
-            Text(needsBackupBeforeClearing
-                 ? "将永久删除所有信用卡、账单和还款记录，且无法撤销。近期尚未导出备份，建议先导出。"
-                 : "将永久删除所有信用卡、账单和还款记录，且无法撤销。")
+            Text("将永久删除本机所有信用卡、账单、还款记录和提醒。此操作无法撤销。"
+                 + (needsBackupBeforeClearing ? "近 30 天内没有成功备份的记录，建议先导出备份。" : ""))
         }
         .fileImporter(
             isPresented: $showsImporter,
@@ -149,36 +161,38 @@ struct BackupSettingsView: View {
             Button("导入") { performRestore(document) }
             Button("取消", role: .cancel) {}
         } message: { document in
-            Text("将导入 \(Self.contentsText(document))；本机已有的记录将跳过，不会被覆盖。如旧版备份中存在与本机同日且无法区分的账期，将停止导入，数据保持不变。")
+            Text("文件包含 \(Self.contentsText(document))。\n\n导入时将保留本机已有记录。尚未操作的未来账期如与本机计划不符，将跳过。若旧版备份中存在无法区分的同日账期，将停止导入。\(Self.legacyCardNotice(document))")
         }
     }
 
     private var autoBackupSection: some View {
         Section {
             if autoBackup.isEnabled {
-                LabeledContent("备份位置") {
+                VStack(alignment: .leading, spacing: 5) {
                     Text(autoBackup.folderDisplayName ?? "所选文件夹")
+                        .font(.headline)
                         .accessibilityIdentifier("settings.autoBackup.folder")
+                    Text(autoBackup.lastAutoBackupAt.map { "上次自动备份：\(SettingsDateText.monthDayTime($0))" }
+                         ?? "尚未自动备份")
+                        .font(.subheadline)
+                        .foregroundStyle(AppStyle.secondary)
+                        .accessibilityIdentifier("settings.autoBackup.lastSuccess")
                 }
-                Text(autoBackup.lastAutoBackupAt.map { "上次自动备份：\(SettingsDateText.monthDayTime($0))" }
-                     ?? "尚未自动备份")
-                    .foregroundStyle(.secondary)
-                    .accessibilityIdentifier("settings.autoBackup.lastSuccess")
                 if let failure = autoBackup.lastFailureMessage {
                     Text(failure)
-                        .foregroundStyle(.red)
+                        .foregroundStyle(AppStatusColor.overdue)
                         .accessibilityIdentifier("settings.autoBackup.failure")
                 }
                 Button {
                     runAutoBackupNow()
                 } label: {
-                    Label("立即备份", systemImage: "arrow.clockwise")
+                    Label { Text("立即备份") } icon: { AppIcon("refresh-cw", size: 20) }
                 }
                 .accessibilityIdentifier("settings.autoBackup.runNow")
                 Button {
                     showsAutoBackupFolderPicker = true
                 } label: {
-                    Label("更换文件夹", systemImage: "folder")
+                    Label { Text("更换文件夹") } icon: { AppIcon("folder", size: 20) }
                 }
                 .accessibilityIdentifier("settings.autoBackup.changeFolder")
                 Button("关闭自动备份", role: .destructive) {
@@ -189,14 +203,14 @@ struct BackupSettingsView: View {
                 Button {
                     showsAutoBackupFolderPicker = true
                 } label: {
-                    Label("自动备份到文件夹", systemImage: "folder.badge.plus")
+                    Label { Text("选择文件夹并开启") } icon: { AppIcon("folder-plus", size: 20) }
                 }
                 .accessibilityIdentifier("settings.autoBackup.enable")
             }
         } header: {
             Text("自动备份")
         } footer: {
-            Text("开启后，每天首次打开 App 时将在所选文件夹中自动保存一份备份，最多保留 5 份；可选择 iCloud 云盘中的文件夹。备份文件未加密，包含账单名称、金额及参考信息，请存放在可信的位置。本 App 不联网。")
+            Text("可选择本机或 iCloud 云盘文件夹。每天首次打开应用时自动备份，最多保留 5 份。没有账单和计划时暂停备份。")
         }
     }
 
@@ -220,7 +234,7 @@ struct BackupSettingsView: View {
     private func runAutoBackupNow() {
         let now = Date()
         let outcome = autoBackup.runNow(
-            makeData: { try BillBackupService.exportData(modelContext: modelContext, now: now) },
+            makeData: { try BillBackupService.exportData(modelContext: modelContext, now: now, allowEmpty: false) },
             now: now
         )
         switch outcome {
@@ -245,17 +259,21 @@ struct BackupSettingsView: View {
             }
             return
         }
+        // 先解析校验，弹确认框预览条数，用户确认后再写入。
+        pendingImport = readBackup(url)
+    }
+
+    private func readBackup(_ url: URL) -> BillBackupDocumentModel? {
         let didAccess = url.startAccessingSecurityScopedResource()
         defer { if didAccess { url.stopAccessingSecurityScopedResource() } }
         do {
-            let data = try BillBackupService.readImportData(from: url)
-            // 先解析校验（含版本校验），弹确认框预览条数，用户确认后再写入
-            pendingImport = try BillBackupService.decode(data)
+            return try BillBackupService.decode(BillBackupService.readImportData(from: url))
         } catch let error as BackupError {
             message = error.errorDescription
         } catch {
-            message = "无法读取该备份，请确认是本 App 导出的文件。"
+            message = "无法读取备份。请选择由本应用导出的 JSON 文件。"
         }
+        return nil
     }
 
     private func verifyBackup(_ result: Result<URL, Error>) {
@@ -269,15 +287,16 @@ struct BackupSettingsView: View {
             }
             return
         }
-        let didAccess = url.startAccessingSecurityScopedResource()
-        defer { if didAccess { url.stopAccessingSecurityScopedResource() } }
+        guard let document = readBackup(url) else { return }
         do {
-            let document = try BillBackupService.decode(BillBackupService.readImportData(from: url))
-            message = "备份文件检查通过：包含 \(Self.contentsText(document))，未写入任何数据。导入时将跳过本机已有的记录；如旧版备份中存在无法区分的同日账期，将停止导入。"
+            let summary = try BillBackupService.preflight(document, modelContext: modelContext)
+            message = "备份文件检查通过，包含 \(Self.contentsText(document))。\n\n预计新增 \(summary.added) 条记录。"
+                + Self.skipDetails(summary) + "\n\n本次检查未写入任何数据。导入时会重新核对旧版备份中的账期冲突。"
+                + Self.legacyCardNotice(document)
         } catch let error as BackupError {
             message = error.errorDescription
         } catch {
-            message = "无法读取该备份，请确认是本 App 导出的文件。"
+            message = "无法读取本机账单，未能完成恢复检查。未写入任何数据，请稍后重试。"
         }
     }
 
@@ -287,45 +306,62 @@ struct BackupSettingsView: View {
         return "\(document.plans.count + document.looseBills.count) 笔账单（共 \(billCount) 期）"
     }
 
+    private static func legacyCardNotice(_ document: BillBackupDocumentModel) -> String {
+        document.looseBills.isEmpty ? "" : "未关联计划的旧账单无法恢复原卡片关联。"
+    }
+
+    private static func skipDetails(_ summary: BillBackupService.RestoreSummary) -> String {
+        var text = ""
+        if summary.existing > 0 { text += "跳过本机已有的 \(summary.existing) 条记录。" }
+        if summary.conflictingOccurrences > 0 {
+            text += "另有 \(summary.conflictingOccurrences) 期与本机账期冲突，保留本机记录，不合并还款流水。"
+        }
+        if summary.outdatedFuture > 0 {
+            text += "因本机计划已停用或规则不同，跳过 \(summary.outdatedFuture) 期未操作的未来账单。"
+        }
+        return text
+    }
+
     private func performRestore(_ document: BillBackupDocumentModel) {
         message = nil
         do {
-            let added = try BillBackupService.restore(document, modelContext: modelContext)
-            let recordCount = document.plans.count
-                + document.plans.reduce(0) { $0 + $1.bills.count }
-                + document.looseBills.count
-            let skipped = max(0, recordCount - added)
+            let summary = try BillBackupService.restoreWithSummary(document, modelContext: modelContext)
             // 刚从备份文件恢复，用户手里已有备份；导入的账单保留原创建时间，不要立刻弹「还没有备份」。
-            if added > 0 {
+            if summary.added > 0 {
                 session.snoozeBackupReminder(until: Calendar.current.date(
                     byAdding: .day, value: BackupReminderPolicy.repeatReminderDays, to: Date()
                 ) ?? Date())
             }
             Task {
-                do {
-                    try BillPlanCoordinator(modelContext: modelContext).reconcile()
-                } catch {
-                    message = "已导入 \(added) 条记录，但账单更新失败，请重新打开 App 后重试。"
-                    return
-                }
-                let reminderErrors = await NotificationCoordinator(
-                    modelContext: modelContext,
-                    scheduler: notificationScheduler
-                ).reconcile()
-                let result = added > 0
-                    ? "已恢复 \(added) 条记录，\(skipped) 条本机已存在，已跳过"
-                    : "没有需要恢复的记录，\(skipped) 条本机已存在，已跳过"
-                if notificationScheduler.shouldPresentCapacityWarning(for: reminderErrors) {
-                    message = "\(result)。\(reminderErrors.capacityDescription)"
-                } else if reminderErrors.isSuccessful || reminderErrors.failedOnlyForAuthorization {
-                    message = "\(result)。"
-                } else {
-                    message = "\(result)；提醒未能更新，请稍后重试。"
-                }
+                message = await Self.finishRestore(
+                    summary, coordinator: NotificationCoordinator(modelContext: modelContext, scheduler: notificationScheduler)
+                )
             }
         } catch {
             message = "导入失败，数据未更改。\(error.localizedDescription)"
         }
+    }
+
+    static func finishRestore(
+        _ summary: BillBackupService.RestoreSummary, coordinator: NotificationCoordinator
+    ) async -> String {
+        var result = summary.added > 0 ? "已恢复 \(summary.added) 条记录。" : "没有新增记录。"
+        result += skipDetails(summary)
+        do {
+            try BillPlanCoordinator(modelContext: coordinator.modelContext).reconcile()
+        } catch {
+            // 恢复已经提交。补期失败也要按已入库的账期刷新小组件和提醒。
+            result += "未能补齐账期，请重新打开应用后重试。"
+        }
+        let report = await coordinator.reconcile()
+        if coordinator.scheduler.shouldPresentCapacityWarning(for: report) {
+            result += report.capacityDescription
+        } else if report.failures.contains(where: { $0.stage == .fetch }) {
+            result += "未能读取账期，提醒和小组件未更新。"
+        } else if !report.isSuccessful && !report.failedOnlyForAuthorization {
+            result += "提醒未能更新，请稍后重试。"
+        }
+        return result
     }
 
     private func clearAllData() {

@@ -1,4 +1,5 @@
 import Foundation
+import SwiftData
 import XCTest
 @testable import CreditCardManager
 
@@ -53,6 +54,41 @@ final class AutoBackupServiceTests: XCTestCase {
         XCTAssertEqual(calls, 0, "跳过时不应生成备份数据")
 
         XCTAssertTrue(service.shouldRun(now: day(2026, 11, 12, hour: 0)))
+    }
+
+    func testEmptyLedgerCannotOverwriteOrRotateBackupsAfterReselectingFolder() async throws {
+        let service = try enabledService()
+        let now = day(2026, 11, 11, hour: 9)
+        let original = Data("existing".utf8)
+        let file = backupDirectory.appendingPathComponent("云鑫账单备份-20261111.json")
+        service.runNow(makeData: { original }, now: now)
+        try service.setFolder(folder)
+        let empty = try ModelContainer(
+            for: CreditCard.self, Bill.self, BillPlan.self, PaymentRecord.self,
+            configurations: ModelConfiguration(isStoredInMemoryOnly: true)
+        )
+        let makeData = { try BillBackupService.exportData(modelContext: empty.mainContext, now: now, allowEmpty: false) }
+        guard case .failed(let message) = service.runNow(makeData: makeData, now: now) else {
+            return XCTFail("重选同一文件夹不能用空账本覆盖旧备份")
+        }
+        XCTAssertTrue(message.contains("暂无账单"))
+        let next = await service.runIfNeededInBackground(makeData: makeData, now: day(2026, 11, 12, hour: 9))
+        guard case .failed = next else { return XCTFail("空账本不得在次日轮换备份") }
+        XCTAssertNil(service.lastAutoBackupAt)
+        XCTAssertEqual(try Data(contentsOf: file), original)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: backupDirectory.path), [file.lastPathComponent])
+        XCTAssertNoThrow(try BillBackupService.exportData(modelContext: empty.mainContext, now: now))
+    }
+
+    func testClockRollbackKeepsJustWrittenBackupAndFourLatestOtherDates() throws {
+        let service = try enabledService()
+        for date in [11, 12, 13, 14, 15, 7] {
+            let outcome = service.runNow(makeData: { Data([UInt8(date)]) }, now: day(2026, 11, date, hour: 9))
+            guard case .succeeded = outcome else { return XCTFail("写入失败") }
+        }
+        let names = try FileManager.default.contentsOfDirectory(atPath: backupDirectory.path)
+        XCTAssertEqual(names.sorted(), ["07", "12", "13", "14", "15"].map { "云鑫账单备份-202611\($0).json" })
+        XCTAssertEqual(try Data(contentsOf: backupDirectory.appendingPathComponent("云鑫账单备份-20261107.json")), Data([7]))
     }
 
     func testRotationKeepsFiveNewestAndLeavesUnrelatedFiles() throws {

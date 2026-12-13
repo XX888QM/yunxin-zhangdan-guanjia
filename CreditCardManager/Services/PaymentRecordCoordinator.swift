@@ -27,9 +27,9 @@ enum PaymentRecordError: Error, Equatable, LocalizedError {
         case .futurePaymentDate:
             "还款日期不能晚于今天"
         case .missingBill:
-            "还款记录没有对应账单"
+            "未找到对应的账单"
         case .alreadyVoided:
-            "这笔还款已撤销"
+            "该笔还款已撤销"
         case .ledgerMismatch:
             "还款流水与账单已还金额不一致，无法安全保存"
         }
@@ -130,7 +130,8 @@ struct PaymentRecordCoordinator {
         let newPaidAmount = bill.paidAmount - record.amount + amount
         guard newPaidAmount <= bill.amount else { throw PaymentRecordError.exceedsRemaining }
 
-        let timestamp = now()
+        // 即使时钟回拨或两次写入同一时刻，也不能复用旧撤销凭据的版本。
+        let timestamp = max(now(), Date(timeIntervalSinceReferenceDate: record.updatedAt.timeIntervalSinceReferenceDate.nextUp))
         let cleanNote = try normalizedNote(note)
         let billSnapshot = BillPaymentSnapshot(bill)
         let recordSnapshot = PaymentRecordSnapshot(record)

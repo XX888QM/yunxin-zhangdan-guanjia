@@ -10,7 +10,8 @@ final class BillEntryUITests: XCTestCase {
         XCTAssertTrue(filterMenu.waitForExistence(timeout: 5))
         chooseFilter("状态", option: "已逾期", in: app)
 
-        XCTAssertTrue(app.staticTexts["没有符合条件的账单"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["bills.empty"].waitForExistence(timeout: 5))
+        XCTAssertEqual(app.staticTexts["bills.empty"].label, "未找到符合条件的账单")
         XCTAssertTrue(filterMenu.exists, "无匹配账单时仍应可调整筛选")
         let clear = app.descendants(matching: .any).matching(identifier: "bills.clearFilters").firstMatch
         XCTAssertTrue(clear.exists, "无匹配账单时应有恢复全部账单的入口")
@@ -23,7 +24,8 @@ final class BillEntryUITests: XCTestCase {
         XCTAssertTrue(searchField.waitForExistence(timeout: 3), "搜索框应常驻在账单页顶部")
         searchField.tap()
         searchField.typeText("没有这笔账单")
-        XCTAssertTrue(app.staticTexts["没有符合条件的账单"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["bills.empty"].waitForExistence(timeout: 5))
+        XCTAssertEqual(app.staticTexts["bills.empty"].label, "未找到符合条件的账单")
         let clearSearch = app.descendants(matching: .any).matching(identifier: "bills.clearFilters").firstMatch
         XCTAssertTrue(clearSearch.exists, "无搜索结果时应能一键回到全部账单")
         clearSearch.tap()
@@ -52,21 +54,86 @@ final class BillEntryUITests: XCTestCase {
     }
 
     @MainActor
+    func testPaidShortcutShowsOnlyPaidBillsAndCanReturnToAll() {
+        let app = launchCompletedApp(arguments: ["-ui-testing", "-ui-seed-dashboard"])
+        app.tabBars.buttons["账单"].tap()
+
+        let paid = app.buttons["bills.paid"]
+        XCTAssertTrue(paid.waitForExistence(timeout: 5))
+        paid.tap()
+        XCTAssertTrue(app.staticTexts["找到 1 笔"].waitForExistence(timeout: 5))
+        let row = app.buttons.matching(identifier: "bills.row").firstMatch
+        XCTAssertTrue(row.label.contains("已还清"), row.label)
+        XCTAssertTrue(row.label.contains("200"), row.label)
+        row.tap()
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "已还清 ¥200"))
+            .firstMatch.waitForExistence(timeout: 5))
+
+        app.navigationBars.buttons.firstMatch.tap()
+        XCTAssertTrue(paid.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["找到 1 笔"].exists, "从已还清详情返回应保留筛选")
+        paid.tap()
+        XCTAssertTrue(app.staticTexts["找到 1 笔"].waitForNonExistence(timeout: 5))
+        let rent = app.buttons.matching(identifier: "bills.row")
+            .matching(NSPredicate(format: "label BEGINSWITH %@", "房租")).firstMatch
+        scrollToHittable(rent, in: app)
+    }
+
+    @MainActor
+    func testCompletedBillCanBeEditedOrDeletedWithoutAffectingOtherPaidBills() {
+        let app = launchCompletedApp(arguments: ["-ui-testing", "-ui-seed-dashboard", "-ui-notifications-authorized"])
+        let repay = app.buttons.matching(identifier: "dashboard.bill.repay")
+            .matching(NSPredicate(format: "label CONTAINS %@", "日常卡")).firstMatch
+        scrollToHittable(repay, in: app)
+        repay.tap()
+        let viewBill = app.buttons["toast.viewBill"]
+        XCTAssertTrue(viewBill.waitForExistence(timeout: 5))
+        viewBill.tap()
+        let edit = app.buttons["bill.occurrence.edit"]
+        XCTAssertTrue(edit.waitForExistence(timeout: 5))
+        XCTAssertTrue(edit.isHittable)
+        edit.tap()
+        XCTAssertTrue(app.descendants(matching: .any)["bill.edit.dueDate"].waitForExistence(timeout: 5))
+        app.buttons["取消"].tap()
+        let delete = app.buttons["bill.occurrence.delete"]
+        XCTAssertTrue(delete.waitForExistence(timeout: 5))
+        XCTAssertTrue(delete.isHittable)
+        delete.tap()
+        let prompt = app.alerts["删除账单？"]
+        XCTAssertTrue(prompt.waitForExistence(timeout: 5))
+        XCTAssertTrue(prompt.staticTexts.matching(
+            NSPredicate(format: "label CONTAINS %@ AND label CONTAINS %@", "日常卡", "还款记录")
+        ).firstMatch.exists)
+        prompt.buttons["取消"].tap()
+        XCTAssertTrue(delete.waitForExistence(timeout: 5))
+        delete.tap()
+        prompt.buttons["删除"].tap()
+        XCTAssertTrue(delete.waitForNonExistence(timeout: 5))
+        app.tabBars.buttons["账单"].tap()
+        app.buttons["bills.paid"].tap()
+        XCTAssertTrue(app.staticTexts["找到 1 笔"].waitForExistence(timeout: 5))
+        let other = app.buttons.matching(identifier: "bills.row").firstMatch
+        XCTAssertTrue(other.label.contains("200"), other.label)
+    }
+
+    @MainActor
     func testWeekSectionOpensMatchingBillDetails() {
         let app = launchCompletedApp(arguments: ["-ui-testing", "-ui-seed-dashboard"])
 
         // 原「7 天内要还」弹层已并入首页「7 天内 · N 笔」区块，卡片直接点开单期详情。
-        let week = app.descendants(matching: .any)["home.section.week"].firstMatch
-        XCTAssertTrue(week.waitForExistence(timeout: 5))
-        XCTAssertTrue(week.label.contains("1 笔"), week.label)
+        let daysLeft = seededDashboardDaysUntilMonthEnd
+        let section = app.staticTexts[daysLeft == 0 ? "home.section.today" : "home.section.week"]
+        XCTAssertTrue(section.waitForExistence(timeout: 5))
+        let expectedCount = daysLeft == 0 ? 3 : (daysLeft <= 7 ? 2 : 1)
+        XCTAssertTrue(section.label.contains("\(expectedCount) 笔"), section.label)
         let card = app.buttons.matching(identifier: "home.bill.open")
             .matching(NSPredicate(format: "label CONTAINS %@", "日常卡")).firstMatch
-        XCTAssertTrue(card.waitForExistence(timeout: 5))
+        scrollToHittable(card, in: app)
         card.tap()
 
         XCTAssertTrue(app.descendants(matching: .any)["bill.occurrence.summary"].firstMatch.waitForExistence(timeout: 5))
         app.navigationBars.buttons.firstMatch.tap()
-        XCTAssertTrue(week.waitForExistence(timeout: 5))
+        XCTAssertTrue(section.waitForExistence(timeout: 5))
         XCTAssertTrue(app.tabBars.buttons["待办"].isSelected)
     }
 
@@ -85,8 +152,9 @@ final class BillEntryUITests: XCTestCase {
         XCTAssertTrue(app.navigationBars["修改本期账单"].waitForExistence(timeout: 5), "首页编辑计划账期应打开本期金额编辑")
         app.buttons["取消"].tap()
         XCTAssertTrue(rentCard.waitForExistence(timeout: 5))
-        let rentCardTitle = app.staticTexts.matching(NSPredicate(format: "label == %@", "房租")).firstMatch
-        rentCardTitle.tap()
+        let rentCardLink = rentCard.buttons["home.bill.open"]
+        XCTAssertTrue(rentCardLink.isHittable)
+        rentCardLink.tap()
 
         let summary = app.descendants(matching: .any)["bill.occurrence.summary"].firstMatch
         XCTAssertTrue(summary.waitForExistence(timeout: 5))
@@ -101,7 +169,7 @@ final class BillEntryUITests: XCTestCase {
         scrollToHittable(managePlan, in: app)
         managePlan.tap()
 
-        XCTAssertTrue(app.buttons["plan.detail.menu"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["plan.detail.edit"].waitForExistence(timeout: 5))
         let instance = app.buttons.matching(identifier: "plan.detail.instance").firstMatch
         XCTAssertTrue(instance.exists)
         // 从账单详情再点进单期，不再显示回到账单详情的链接，避免一层套一层。
@@ -109,7 +177,7 @@ final class BillEntryUITests: XCTestCase {
         XCTAssertTrue(summary.waitForExistence(timeout: 5))
         XCTAssertFalse(app.buttons["bill.occurrence.managePlan"].exists)
         app.navigationBars.buttons.firstMatch.tap()
-        XCTAssertTrue(app.buttons["plan.detail.menu"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["plan.detail.edit"].waitForExistence(timeout: 5))
         app.navigationBars.buttons.firstMatch.tap()
         XCTAssertTrue(summary.waitForExistence(timeout: 5), "返回账单详情应回到原来那一期")
     }
@@ -129,7 +197,7 @@ final class BillEntryUITests: XCTestCase {
         XCTAssertTrue(rows.firstMatch.waitForExistence(timeout: 5))
         XCTAssertGreaterThanOrEqual(rows.count, 2, "重复账单需包含下一个未来那期")
         let futureOccurrence = rows.element(boundBy: 1)
-        XCTAssertTrue(futureOccurrence.label.contains("待还"), futureOccurrence.label)
+        XCTAssertTrue(futureOccurrence.label.contains("待还款"), futureOccurrence.label)
         futureOccurrence.tap()
         let summary = app.descendants(matching: .any)["bill.occurrence.summary"].firstMatch
         XCTAssertTrue(summary.waitForExistence(timeout: 5), "点开未来那期应进入单期详情")
@@ -137,10 +205,8 @@ final class BillEntryUITests: XCTestCase {
         let managePlan = app.buttons["bill.occurrence.managePlan"]
         scrollToHittable(managePlan, in: app)
         managePlan.tap()
-        let stop = app.buttons["plan.detail.stop"]
-        scrollToHittable(stop, in: app)
-        stop.tap()
-        app.alerts.buttons["不再继续"].tap()
+        planManagementAction("plan.detail.stop", in: app).tap()
+        app.alerts.buttons["确认停止"].tap()
 
         // 未来那期被移除，它的单期详情会自己退出；还停在账单详情就返回一层。
         for _ in 0..<3 where !rows.firstMatch.waitForExistence(timeout: 4) {
@@ -163,11 +229,19 @@ final class BillEntryUITests: XCTestCase {
         let managePlan = app.buttons["bill.occurrence.managePlan"]
         scrollToHittable(managePlan, in: app)
         managePlan.tap()
-        let delete = app.buttons["plan.detail.delete"]
-        scrollToHittable(delete, in: app)
+        let delete = planManagementAction("plan.detail.delete", in: app)
         XCTAssertTrue(delete.label.contains("共 4 期"), delete.label)
+        capture("账单计划管理", in: app)
         delete.tap()
         let confirmation = app.alerts["删除「房租」？"]
+        XCTAssertTrue(confirmation.waitForExistence(timeout: 5))
+        XCTAssertTrue(confirmation.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "全部 4 期"))
+            .firstMatch.exists)
+        confirmation.buttons["取消"].tap()
+        XCTAssertTrue(app.buttons["plan.detail.delete"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons.matching(identifier: "plan.detail.instance").element(boundBy: 1).exists,
+                      "取消整笔删除应保留已有账期")
+        planManagementAction("plan.detail.delete", in: app).tap()
         XCTAssertTrue(confirmation.waitForExistence(timeout: 5))
         confirmation.buttons["删除"].tap()
 
@@ -188,9 +262,7 @@ final class BillEntryUITests: XCTestCase {
         XCTAssertTrue(summary.waitForExistence(timeout: 5), "账单详情里的那期应先进入单期详情")
         app.navigationBars.buttons.firstMatch.tap()
 
-        let delete = app.buttons["plan.detail.delete"]
-        scrollToHittable(delete, in: app)
-        delete.tap()
+        planManagementAction("plan.detail.delete", in: app).tap()
         app.alerts.buttons["删除"].tap()
 
         XCTAssertTrue(app.descendants(matching: .any)["bills.empty"].firstMatch.waitForExistence(timeout: 8), "删除后应回到账单列表")
@@ -210,9 +282,11 @@ final class BillEntryUITests: XCTestCase {
         let repay = app.buttons["plan.detail.repay"]
         XCTAssertTrue(repay.waitForExistence(timeout: 5))
         // 好几期没还时写明只还最早那一期。
-        XCTAssertTrue(repay.label.contains("一期 ¥6,500"), repay.label)
+        XCTAssertTrue(repay.label.contains("全额还款 · 最早一期 ¥6,500"), repay.label)
         repay.tap()
-        XCTAssertTrue(app.descendants(matching: .any)["toast"].firstMatch.waitForExistence(timeout: 5))
+        let toast = app.descendants(matching: .any)["toast"].firstMatch
+        XCTAssertTrue(toast.waitForExistence(timeout: 5))
+        XCTAssertLessThan(toast.frame.height, 170, "普通字号短回执应随内容收紧")
         XCTAssertTrue(repay.label.contains("¥4,500"), "还清最早一期后轮到下一期，实际：\(repay.label)")
         capture("plan-detail-repay-toast", in: app)
 
@@ -234,12 +308,12 @@ final class BillEntryUITests: XCTestCase {
         let delete = app.buttons["bill.occurrence.delete"]
         scrollToHittable(delete, in: app)
         delete.tap()
-        let confirmation = app.alerts["删除这笔账单？"]
+        let confirmation = app.alerts["删除账单？"]
         XCTAssertTrue(confirmation.waitForExistence(timeout: 5))
         confirmation.buttons["取消"].tap()
         XCTAssertTrue(delete.waitForExistence(timeout: 5), "取消删除应留在详情")
         delete.tap()
-        app.alerts["删除这笔账单？"].buttons["删除"].tap()
+        confirmation.buttons["删除"].tap()
 
         XCTAssertTrue(app.buttons["bills.filterMenu"].waitForExistence(timeout: 8), "删除后应退回账单列表")
         XCTAssertTrue(app.buttons.matching(identifier: "bills.row").firstMatch.waitForExistence(timeout: 5))

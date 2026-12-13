@@ -100,7 +100,7 @@ final class SettingsConfidenceUITests: XCTestCase {
 
         let failure = testResult(in: app)
         XCTAssertTrue(failure.waitForExistence(timeout: 5))
-        XCTAssertTrue(failure.label.contains("测试通知安排失败"), failure.label)
+        XCTAssertTrue(failure.label.contains("未能安排测试通知"), failure.label)
         XCTAssertFalse(failure.label.contains("已安排"))
         keepScreenshot(of: app, named: "测试提醒安排失败")
     }
@@ -117,8 +117,25 @@ final class SettingsConfidenceUITests: XCTestCase {
         XCTAssertTrue(kinds.contains { rows.firstMatch.label.contains($0) }, rows.firstMatch.label)
         let summary = app.staticTexts["notification.settings.nextSummary"]
         XCTAssertTrue(summary.label.hasPrefix("下一条提醒："), summary.label)
-        XCTAssertTrue(app.staticTexts["notification.settings.scheduledCount"].label.contains("系统上限 60 条"))
+        XCTAssertTrue(app.staticTexts["notification.settings.scheduledCount"].label.contains("本应用上限 60 条"))
         keepScreenshot(of: app, named: "通知页待发送的提醒")
+
+        let showAll = app.buttons["notification.settings.showAll"]
+        scrollUntilHittable(showAll, in: app)
+        showAll.tap()
+        let all = app.navigationBars["全部待发提醒"]
+        XCTAssertTrue(all.waitForExistence(timeout: 5))
+        let fourth = app.buttons.matching(identifier: "notification.settings.allRow").element(boundBy: 3)
+        scrollUntilHittable(fourth, in: app)
+        XCTAssertTrue(kinds.contains { fourth.label.contains($0) }, fourth.label)
+        fourth.tap()
+        XCTAssertTrue(app.descendants(matching: .any)["bill.occurrence.summary"].waitForExistence(timeout: 5),
+                      "完整列表应能打开对应账期")
+        app.navigationBars.buttons.firstMatch.tap()
+        XCTAssertTrue(all.waitForExistence(timeout: 5))
+        all.buttons.firstMatch.tap()
+        XCTAssertTrue(app.navigationBars["通知"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["notification.settings.showAll"].exists, "返回后保留完整列表入口")
     }
 
     @MainActor
@@ -136,14 +153,15 @@ final class SettingsConfidenceUITests: XCTestCase {
         option.tap()
 
         scrollUntilHittable(apply, in: app)
-        XCTAssertTrue(apply.label.contains("2 笔账单同步为：提前1天"), apply.label)
+        XCTAssertTrue(apply.label.contains("同步至现有 2 笔账单"), apply.label)
+        XCTAssertTrue(apply.label.contains("提前1天"), apply.label)
         apply.tap()
         let confirm = app.alerts.buttons["同步"]
         XCTAssertTrue(confirm.waitForExistence(timeout: 5), "改已有账单前要二次确认")
         confirm.tap()
         let done = alertText(app, containing: "已将 2 笔账单的提醒同步为提前1天")
         XCTAssertTrue(done.waitForExistence(timeout: 5))
-        app.alerts.buttons["好"].tap()
+        app.alerts.buttons["确定"].tap()
         XCTAssertTrue(apply.waitForNonExistence(timeout: 5), "改完后按钮消失")
     }
 
@@ -160,7 +178,7 @@ final class SettingsConfidenceUITests: XCTestCase {
         let warning = alertText(app, containing: "笔账单暂未安排提醒")
         XCTAssertTrue(warning.waitForExistence(timeout: 10), "首次容量超限应明确告知用户")
         XCTAssertTrue(warning.label.contains("「我的」→「通知」"))
-        app.alerts.buttons["好"].tap()
+        app.alerts.buttons["确定"].tap()
         XCTAssertTrue(app.tabBars.buttons["待办"].waitForExistence(timeout: 5))
 
         XCUIDevice.shared.press(.home)
@@ -168,11 +186,20 @@ final class SettingsConfidenceUITests: XCTestCase {
         XCTAssertTrue(app.tabBars.buttons["待办"].waitForExistence(timeout: 5))
         XCTAssertFalse(app.alerts.firstMatch.exists, "同一容量状态回到前台不能重复打断用户")
 
+        let dueDayRisk = app.buttons["home.notification.missingDueDays"]
+        scrollUntilHittable(dueDayRisk, in: app)
+        XCTAssertTrue(dueDayRisk.label.contains("未安排到期当天的提醒"), dueDayRisk.label)
+        dueDayRisk.tap()
+        let notificationPage = app.navigationBars["通知"]
+        XCTAssertTrue(notificationPage.waitForExistence(timeout: 5), "待办的风险提示可直接打开通知设置")
+        notificationPage.buttons.firstMatch.tap()
+        XCTAssertTrue(app.navigationBars["待办"].waitForExistence(timeout: 5))
+
         app.tabBars.buttons["我的"].tap()
         openNotificationPage(in: app)
         let capacity = app.staticTexts["notification.settings.capacity"]
         XCTAssertTrue(capacity.waitForExistence(timeout: 10), "容量状态应在通知页完成异步对账后显示")
-        XCTAssertTrue(capacity.label.contains("受系统 60 条上限限制"))
+        XCTAssertTrue(capacity.label.contains("受本应用 60 条上限限制"))
         XCTAssertTrue(capacity.label.contains("笔账单暂未安排提醒"))
         XCTAssertFalse(app.alerts.firstMatch.exists, "自动同步不应因容量已满打断用户")
 
@@ -380,7 +407,7 @@ final class SettingsConfidenceUITests: XCTestCase {
         let exported = alertText(app, containing: "备份已导出")
         XCTAssertTrue(exported.waitForExistence(timeout: 10))
         XCTAssertTrue(exported.label.contains(filename), "导出后要告诉用户文件名：\(exported.label)")
-        app.alerts.buttons["好"].tap()
+        app.alerts.buttons["确定"].tap()
         XCTAssertTrue(app.staticTexts["settings.backup.lastSuccess"].label.hasPrefix("上次备份："))
 
         let backupCheck = app.buttons["settings.backup.verify"]
@@ -426,7 +453,7 @@ final class SettingsConfidenceUITests: XCTestCase {
         XCTAssertTrue(checked.label.contains("未写入任何数据"))
         XCTAssertTrue(checked.label.contains("旧版备份"))
         keepScreenshot(of: app, named: "备份文件只读检查通过")
-        app.alerts.buttons["好"].tap()
+        app.alerts.buttons["确定"].tap()
         XCTAssertTrue(backupCheck.waitForExistence(timeout: 5), "检查后应留在设置页，未进入导入确认")
     }
 
@@ -465,7 +492,7 @@ final class SettingsConfidenceUITests: XCTestCase {
         navigation.buttons["保存"].tap()
 
         XCTAssertTrue(alertText(app, containing: "备份已导出").waitForExistence(timeout: 10))
-        app.alerts.buttons["好"].tap()
+        app.alerts.buttons["确定"].tap()
 
         let importButton = app.buttons["settings.import"]
         scrollUntilExists(importButton, in: app)
@@ -503,7 +530,7 @@ final class SettingsConfidenceUITests: XCTestCase {
         XCTAssertTrue(failure.waitForExistence(timeout: 10))
         XCTAssertTrue(failure.label.contains("未导入任何数据"))
         keepScreenshot(of: app, named: "旧备份同日账期冲突被拒绝")
-        app.alerts.buttons["好"].tap()
+        app.alerts.buttons["确定"].tap()
         XCTAssertEqual(count.label, "测试账单数 1", "冲突导入不得新增账单")
     }
 
@@ -514,7 +541,7 @@ final class SettingsConfidenceUITests: XCTestCase {
 
         let result = app.staticTexts["notification.settings.reconcileResult"]
         XCTAssertTrue(result.waitForExistence(timeout: 10), "进入页面会自动对账")
-        XCTAssertEqual(result.label, "所有提醒均已安排。")
+        XCTAssertEqual(result.label, "可在下方设置新账单的默认提醒。")
         XCTAssertFalse(app.buttons["notification.settings.reconcile"].exists, "都排好时不显示「重新安排提醒」")
         XCTAssertTrue(app.staticTexts["notification.settings.next.empty"].exists)
         XCTAssertFalse(app.alerts.firstMatch.exists)
@@ -522,7 +549,7 @@ final class SettingsConfidenceUITests: XCTestCase {
         scrollUntilHittable(learnMore, in: app)
         learnMore.tap()
         let explanation = app.staticTexts.matching(
-            NSPredicate(format: "label CONTAINS %@", "建议每月至少打开一次")
+            NSPredicate(format: "label CONTAINS %@", "建议每月打开应用核对")
         ).firstMatch
         scrollUntilHittable(explanation, in: app)
         keepScreenshot(of: app, named: "通知页都已排好")

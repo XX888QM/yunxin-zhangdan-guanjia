@@ -134,6 +134,10 @@ struct AppRootView: View {
         .onChange(of: scenePhase, initial: true) { _, newPhase in
             handleScenePhase(newPhase)
         }
+        .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in
+            // 一直停留在前台跨日时也要补齐新账期并更新待办和角标。
+            if scenePhase == .active, session.hasCompletedOnboarding { refreshReminders() }
+        }
         .onChange(of: elderMode) { applyElderTextSize() }
         .onReceive(NotificationCenter.default.publisher(for: UIContentSizeCategory.didChangeNotification)) { _ in
             applyElderTextSize()
@@ -172,20 +176,24 @@ struct AppRootView: View {
         }
     }
 
+    private func refreshReminders() {
+        Task {
+            if let message = await NotificationLifecycle.reconcileIfActive(
+                scenePhase,
+                modelContext: modelContext,
+                scheduler: notificationScheduler
+            ) {
+                navigation.showMessage(message)
+            }
+        }
+    }
+
     private func handleScenePhase(_ newPhase: ScenePhase) {
         switch newPhase {
         case .active:
             privacyWindow.hide()
             AppBackgroundRefresh.scheduleNext(isUITesting: !requestsSystemPermission)
-            Task {
-                if let message = await NotificationLifecycle.reconcileIfActive(
-                    newPhase,
-                    modelContext: modelContext,
-                    scheduler: notificationScheduler
-                ) {
-                    navigation.showMessage(message)
-                }
-            }
+            refreshReminders()
             if session.hasCompletedOnboarding,
                unlockPrompt.shouldAutoPrompt(
                 appLockEnabled: session.faceIDEnabled,
@@ -223,7 +231,7 @@ struct AppRootView: View {
         Task { @MainActor in
             let now = Date()
             let outcome = await autoBackup.runIfNeededInBackground(
-                makeData: { try BillBackupService.exportData(modelContext: modelContext, now: now) },
+                makeData: { try BillBackupService.exportData(modelContext: modelContext, now: now, allowEmpty: false) },
                 now: now
             )
             if case .succeeded = outcome {
@@ -251,39 +259,36 @@ struct AppRootView: View {
     }
 
     private var lockView: some View {
-        VStack(spacing: 20) {
-            Spacer()
-            Image(systemName: "lock.fill")
-                .font(.system(size: 44))
-                .foregroundStyle(.secondary)
-                .accessibilityHidden(true)
-            Text("已锁定")
-                .font(.title2.bold())
-            Text("使用设备身份验证解锁后查看账单")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
+        GeometryReader { proxy in
+            ScrollView {
+                VStack(spacing: 18) {
+                    AppIconTile("lock-keyhole", size: 72)
+                    Text("已锁定").font(.title.bold()).foregroundStyle(AppStyle.ink)
+                    Text("使用设备身份验证解锁后查看账单")
+                        .font(.body)
+                        .foregroundStyle(AppStyle.secondary)
+                    if let message = appLock.lockErrorMessage {
+                        Text(message)
+                            .font(.subheadline)
+                            .foregroundStyle(AppStatusColor.overdue)
+                            .accessibilityIdentifier("lock.error")
+                    }
+                    Button("验证身份并解锁") { startUnlock(manual: true) }
+                        .buttonStyle(PrimaryButtonStyle())
+                        .disabled(unlockRequestID != nil || appLock.isAuthenticating)
+                        .accessibilityIdentifier("lock.unlock")
+                        .padding(.top, 8)
+                }
                 .multilineTextAlignment(.center)
-                .padding(.horizontal, 24)
-            if let message = appLock.lockErrorMessage {
-                Text(message)
-                    .font(.footnote)
-                    .foregroundStyle(.red)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 24)
-                    .accessibilityIdentifier("lock.error")
+                .frame(maxWidth: 420)
+                .padding(26)
+                .frame(maxWidth: .infinity, minHeight: proxy.size.height)
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("lock.screen")
             }
-            Button("使用设备身份验证解锁") {
-                startUnlock(manual: true)
-            }
-            .buttonStyle(.borderedProminent)
-            .frame(minHeight: 44)
-            .disabled(unlockRequestID != nil || appLock.isAuthenticating)
-            .accessibilityIdentifier("lock.unlock")
-            Spacer()
+            .scrollBounceBehavior(.basedOnSize)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("lock.screen")
+        .background(AppStyle.canvas)
     }
 
     private func startUnlock(manual: Bool) {
@@ -331,10 +336,9 @@ struct PrivacyShieldView: View {
 
     var body: some View {
         ZStack {
-            Color.black.ignoresSafeArea()
+            AppStyle.navy.ignoresSafeArea()
             VStack(spacing: 16) {
-                Image(systemName: "lock.shield.fill")
-                    .font(.system(size: 44))
+                AppIcon("shield-check", size: 46)
                     .foregroundStyle(.white.opacity(0.85))
                     .accessibilityHidden(true)
                 Text(AppIdentity.displayName)
@@ -362,14 +366,14 @@ struct RootTabView: View {
         TabView(selection: $navigation.selectedTab) {
             HomeView(session: session, notificationScheduler: notificationScheduler)
                 .tabItem {
-                    Label("待办", systemImage: "checklist")
+                    Label("待办", image: "Lucide-list-todo")
                         .accessibilityIdentifier("tab.todo")
                 }
                 .tag(AppTab.todo)
 
             BillHistoryView(notificationScheduler: notificationScheduler)
                 .tabItem {
-                    Label("账单", systemImage: "list.bullet.rectangle")
+                    Label("账单", image: "Lucide-receipt-text")
                         .accessibilityIdentifier("tab.bills")
                 }
                 .tag(AppTab.bills)
@@ -379,7 +383,7 @@ struct RootTabView: View {
                 notificationScheduler: notificationScheduler
             )
                 .tabItem {
-                    Label("我的", systemImage: "person.crop.circle")
+                    Label("我的", image: "Lucide-user-round")
                         .accessibilityIdentifier("tab.profile")
                 }
                 .tag(AppTab.profile)
@@ -392,7 +396,7 @@ struct RootTabView: View {
                 set: { if !$0 { navigation.transientMessage = nil } }
             )
         ) {
-            Button("好", role: .cancel) {}
+            Button("确定", role: .cancel) {}
         } message: {
             Text(navigation.transientMessage ?? "")
         }

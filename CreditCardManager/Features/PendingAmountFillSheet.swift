@@ -7,9 +7,10 @@ struct PendingAmountFillSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.modelContext) private var modelContext
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     let bill: Bill
     let notificationScheduler: NotificationScheduler
-    /// 传入时多一个「保存并记为已还清」：弹层只校验本期金额和选填的最低还款并关闭，写账由调用方走
+    /// 提供「保存并记录全额还款」时，弹层只校验本期金额和选填的最低还款并关闭，写账由调用方走
     /// `BillQuickActions.fillAmountAndMarkPaid` 一次保存完成（不能先在这里存金额再还款，否则会半成功、撤销也只能撤一半）。
     var onSaveAndPay: ((Decimal, Decimal?) -> Void)?
 
@@ -17,12 +18,11 @@ struct PendingAmountFillSheet: View {
     @State private var minimumText = ""
     @State private var errorMessage: String?
     @State private var isSaving = false
-    /// 金额已经存进去了（弹层因提示没关）：不能再点「保存并记为已还清」，那条路径要求金额还没填，必然失败。
+    /// 金额已保存时隐藏组合操作，该操作只适用于尚未填写金额的账期。
     @State private var amountSaved = false
     @FocusState private var amountFocused: Bool
 
-    /// 每期金额基本不变的分类才给「同上期」。信用卡、先享后付每期差得多，
-    /// 顺手点了再点「保存并记为已还清」会按错金额记成还清，这期提醒也停了。
+    /// 只对金额稳定的分类提供沿用上期金额的选项，避免误记全额还款。
     static let sameAsLastCategories: Set<BillCategory> = [.phone, .broadband, .utilities, .rent, .property]
 
     /// 同一计划里序号更小、金额已填且大于 0 的最近一期金额；没有就不显示按钮。
@@ -43,39 +43,40 @@ struct PendingAmountFillSheet: View {
         NavigationStack {
             Form {
                 Section {
-                    TextField("本期应还金额", text: $amountText)
-                        .keyboardType(.decimalPad)
-                        .font(.title2)
+                    BillEntrySummary(bill: bill)
+                        .padding(.vertical, 4)
+                    TextField("0.00", text: $amountText)
                         .focused($amountFocused)
                         .accessibilityIdentifier("bill.fill.amount")
+                        .billAmountField("本期应还金额")
                     if let last = Self.sameAsLastAmount(for: bill) {
-                        Button("同上期 \(AppFormat.currency(last))") {
+                        Button("沿用上期金额 \(AppFormat.currency(last))") {
                             amountText = NSDecimalNumber(decimal: last).stringValue
                             errorMessage = nil
                         }
-                        .buttonStyle(.bordered)
-                        .buttonBorderShape(.roundedRectangle(radius: 10))
+                        .foregroundStyle(AppStyle.accent)
                         .accessibilityIdentifier("bill.fill.sameAsLast")
                     }
                     if bill.category == .creditCard {
-                        TextField("最低还款（选填）", text: $minimumText)
-                            .keyboardType(.decimalPad)
-                            .accessibilityIdentifier("bill.fill.minimum")
+                        MinimumPaymentField(text: $minimumText, identifier: "bill.fill.minimum")
                     }
-                } header: {
-                    Text("\(bill.displayName) · 还款日 \(AppFormat.dueDate(bill.dueDate))")
+                } footer: {
+                    if onSaveAndPay != nil, !amountSaved {
+                        Text("仅保存金额会保留还款提醒。记录全额还款后，本期提醒将停止，不会实际扣款。")
+                    }
                 }
                 BillTextRecognitionSection { parsed in
-                    if let amount = parsed.statementAmount { amountText = NSDecimalNumber(decimal: amount).stringValue }
-                    if let minimum = parsed.minimumPayment { minimumText = NSDecimalNumber(decimal: minimum).stringValue }
+                    errorMessage = parsed.fillAmountFields(
+                        for: bill.dueDate, category: bill.category, amount: &amountText, minimum: &minimumText
+                    )
                 }
-                if let errorMessage {
-                    Text(errorMessage)
-                        .font(.footnote)
-                        .foregroundStyle(AppStatusColor.overdue)
-                        .accessibilityIdentifier("bill.fill.error")
+                if scrollsActions {
+                    bottomButtons
+                        .listRowInsets(EdgeInsets())
                 }
             }
+            .appListStyle()
+            .scrollDismissesKeyboard(.interactively)
             .navigationTitle("填写本期金额")
             .navigationBarTitleDisplayMode(.inline)
             .accessibilityIdentifier("amount.fill.sheet")
@@ -85,41 +86,41 @@ struct PendingAmountFillSheet: View {
                         .disabled(isSaving)
                 }
             }
-            .safeAreaInset(edge: .bottom) { bottomButtons }
+            .safeAreaInset(edge: .bottom) {
+                if !scrollsActions { bottomButtons }
+            }
         }
         .onAppear { amountFocused = true }
-        // 辅助大字号时半屏放不下输入框和两个按钮，直接全屏。
-        .presentationDetents(dynamicTypeSize.isAccessibilitySize ? [.large] : [.medium, .large])
+        .presentationDetents([.large])
         .presentationDragIndicator(.visible)
+    }
+
+    // 横屏或辅助字号下，两个固定按钮与键盘可能占满屏幕。
+    private var scrollsActions: Bool {
+        dynamicTypeSize.isAccessibilitySize || verticalSizeClass == .compact
     }
 
     private var bottomButtons: some View {
         VStack(spacing: 10) {
-            Text(onSaveAndPay == nil
-                 ? "保存后将按还款日提醒还款。"
-                 : "仅保存金额将继续按还款日提醒；如已还款，请选择「保存并记为已还清」。")
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            Button("保存金额", action: save)
+            if let errorMessage {
+                Text(errorMessage)
+                    .font(.subheadline)
+                    .foregroundStyle(AppStatusColor.overdue)
+                    .accessibilityIdentifier("bill.fill.error")
+            }
+            Button("保存本期金额", action: save)
                 .buttonStyle(PrimaryButtonStyle())
                 .disabled(isSaving)
                 .accessibilityIdentifier("bill.fill.save")
             if onSaveAndPay != nil, !amountSaved {
-                Button(action: saveAndPay) {
-                    Text("保存并记为已还清")
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.5)
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.large)
-                .disabled(isSaving)
-                .accessibilityIdentifier("bill.fill.saveAndPay")
+                Button("保存并记录全额还款", action: saveAndPay)
+                    .buttonStyle(SecondaryButtonStyle())
+                    .disabled(isSaving)
+                    .accessibilityIdentifier("bill.fill.saveAndPay")
             }
         }
         .padding(16)
-        .background(.bar)
+        .background(AppStyle.canvas)
     }
 
     private func validAmount() -> Decimal? {

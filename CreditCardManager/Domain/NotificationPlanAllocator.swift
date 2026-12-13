@@ -20,6 +20,9 @@ struct ReminderPlan: Sendable, Equatable {
     var isReminderItem: Bool = false
     /// 金额待填：所有提醒都用「填写金额」按钮，「已还清」对它没意义。
     var isAmountPending: Bool = false
+    var revision: String?
+
+    var isDueDay: Bool { kind == .preDue && identifier.hasSuffix(".day.0") }
 }
 
 /// 桌面角标 = 某时刻「已逾期 + 当天到期」且仍需处理的账期数。
@@ -34,12 +37,7 @@ enum BadgeCounter {
 enum NotificationPlanAllocator {
     static let defaultLimit = 60
 
-    /// - 第一轮：每笔账单保证最近一条（优先到期前，否则逾期）
-    /// - 第二轮起：按账单轮询补到期前提醒
-    /// - 最后：轮询补逾期提醒
-    /// 传入 `nearTermCutoff` 时，先给每笔「当前」账单保留一条，再优先安排截止时间前的重复提醒，
-    /// 最后才轮到 `deferredBillIDs`（计划里第二期以后的纯净远期账期）。
-    /// 这样近期催还不会挤掉另一笔账单唯一的到期提醒，几个月后的账期也不会挤掉本期的提醒。
+    /// 先保近期到期当天，再给每笔当前账单保留到期提醒或首次催还。催填不能替代还款提醒。
     static func select(
         plans: [ReminderPlan],
         limit: Int = defaultLimit,
@@ -49,38 +47,43 @@ enum NotificationPlanAllocator {
         guard let nearTermCutoff else { return select(plans: plans, limit: limit) }
         guard limit > 0, !plans.isEmpty else { return [] }
 
-        let guaranteed = Dictionary(grouping: plans.filter { !deferredBillIDs.contains($0.billID) }, by: \.billID)
-            .values
-            .compactMap { candidates in
-                candidates.min {
-                    ($0.fireDate, kindPriority($0.kind), $0.identifier)
-                        < ($1.fireDate, kindPriority($1.kind), $1.identifier)
-                }
-            }
-            .sorted {
-                ($0.fireDate, kindPriority($0.kind), $0.identifier)
-                    < ($1.fireDate, kindPriority($1.kind), $1.identifier)
-            }
-            .prefix(limit)
-            .map { $0 }
+        let current = Dictionary(grouping: plans.filter {
+            !deferredBillIDs.contains($0.billID) || $0.fireDate < nearTermCutoff
+        }, by: \.billID)
+        func earlier(_ a: ReminderPlan, _ b: ReminderPlan) -> Bool {
+            (a.fireDate, kindPriority(a.kind), a.identifier) < (b.fireDate, kindPriority(b.kind), b.identifier)
+        }
+        let first = current.values.compactMap { group in
+            group.first(where: \.isDueDay) ?? group.min(by: earlier)
+        }
+        let guaranteed = Array(first.sorted { a, b in
+            let aUrgent = a.isDueDay && a.fireDate < nearTermCutoff
+            let bUrgent = b.isDueDay && b.fireDate < nearTermCutoff
+            return aUrgent != bUrgent ? aUrgent : earlier(a, b)
+        }.prefix(limit))
         guard guaranteed.count < limit else { return guaranteed }
 
-        let guaranteedIDs = Set(guaranteed.map(\.identifier))
-        let remaining = plans.filter { !guaranteedIDs.contains($0.identifier) }
+        // 给本期再保留一次提前提醒，避免重复逾期把还款日前的预警全部挤掉。
+        let advance = guaranteed.filter(\.isDueDay).compactMap { due in
+            current[due.billID]?.filter { $0.kind == .preDue && $0.fireDate < due.fireDate }.min(by: earlier)
+        }.sorted(by: earlier).prefix(limit - guaranteed.count)
+        let reserved = guaranteed + advance
+        let reservedIDs = Set(reserved.map(\.identifier))
+        let remaining = plans.filter { !reservedIDs.contains($0.identifier) }
         let nearTerm = select(
             plans: remaining.filter { $0.fireDate < nearTermCutoff },
-            limit: limit - guaranteed.count
+            limit: limit - reserved.count
         )
         let laterPlans = remaining.filter { $0.fireDate >= nearTermCutoff }
         let laterCurrent = select(
             plans: laterPlans.filter { !deferredBillIDs.contains($0.billID) },
-            limit: limit - guaranteed.count - nearTerm.count
+            limit: limit - reserved.count - nearTerm.count
         )
         let laterDeferred = select(
             plans: laterPlans.filter { deferredBillIDs.contains($0.billID) },
-            limit: limit - guaranteed.count - nearTerm.count - laterCurrent.count
+            limit: limit - reserved.count - nearTerm.count - laterCurrent.count
         )
-        return guaranteed + nearTerm + laterCurrent + laterDeferred
+        return reserved + nearTerm + laterCurrent + laterDeferred
     }
 
     static func select(plans: [ReminderPlan], limit: Int = defaultLimit) -> [ReminderPlan] {
@@ -102,8 +105,8 @@ enum NotificationPlanAllocator {
             let all = byBill[billID]!
             let preDue = all.filter { $0.kind == .preDue || $0.kind == .fillAmount }
                 .sorted {
-                    let lhsPriority = $0.kind == .preDue ? 0 : 1
-                    let rhsPriority = $1.kind == .preDue ? 0 : 1
+                    let lhsPriority = $0.isDueDay ? 0 : ($0.kind == .preDue ? 1 : 2)
+                    let rhsPriority = $1.isDueDay ? 0 : ($1.kind == .preDue ? 1 : 2)
                     return (lhsPriority, $0.fireDate, $0.identifier)
                         < (rhsPriority, $1.fireDate, $1.identifier)
                 }

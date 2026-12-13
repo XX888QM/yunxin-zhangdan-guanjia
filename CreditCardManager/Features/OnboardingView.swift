@@ -10,73 +10,72 @@ struct OnboardingView: View {
     @State private var showsQuickCard = false
 
     var body: some View {
-        // 开大字后内容会超过一屏，必须能滚，否则小屏手机上按钮被挤出去、进不了 App。
         GeometryReader { proxy in
             ScrollView {
-                VStack(spacing: 24) {
-                    Image("AppLogo")
-                        .resizable()
-                        .scaledToFit()
-                        .frame(width: 80, height: 80)
-                        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-                        .shadow(color: .black.opacity(0.14), radius: 10, y: 4)
-                        .accessibilityHidden(true)
-
-                    VStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 24) {
+                    Spacer(minLength: 0)
+                    VStack(alignment: .leading, spacing: 15) {
+                        Image("AppLogo")
+                            .resizable().scaledToFit()
+                            .frame(width: 70, height: 70)
+                            .clipShape(RoundedRectangle(cornerRadius: 17, style: .continuous))
+                            .accessibilityHidden(true)
                         Text(AppIdentity.displayName)
                             .font(.largeTitle.bold())
-                        Text("账单到期提醒 · 数据仅保存在本机")
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(AppStyle.ink)
+                            .accessibilityAddTraits(.isHeader)
+                        Text("集中管理信用卡与生活账单，按期接收还款提醒。")
+                            .font(.body)
+                            .foregroundStyle(AppStyle.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
-                    .multilineTextAlignment(.center)
+
+                    VStack(spacing: 18) {
+                        feature("calendar-clock", title: "还款提醒", detail: "按还款日设置提前提醒和到期提醒。")
+                        feature("receipt-text", title: "还款记录", detail: "支持记录全额或部分还款，不发起扣款。")
+                        feature("shield-check", title: "本地存储", detail: "无需注册，账单数据保存在本机。")
+                    }
+                    .appPanel(18)
 
                     Toggle(isOn: $elderMode) {
-                        VStack(alignment: .leading, spacing: 2) {
+                        Label {
                             Text("大字模式")
-                                .font(.headline)
-                            Text("放大文字和按钮")
-                                .font(.footnote)
-                                .foregroundStyle(.secondary)
+                                .font(.body.weight(.medium))
+                                .foregroundStyle(AppStyle.ink)
+                        } icon: {
+                            AppIcon("type").foregroundStyle(AppStyle.accent)
                         }
                     }
-                    .padding(16)
-                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16))
+                    .accessibilityHint("放大应用内的文字和按钮")
                     .accessibilityIdentifier("onboarding.elderMode")
+                    .padding(.horizontal, 4)
 
-                    VStack(spacing: 12) {
-                        Label("系统将请求通知权限，请选择「允许」以接收还款提醒", systemImage: "bell.badge")
+                    Spacer(minLength: 0)
+                    VStack(spacing: 10) {
+                        Text("请在系统提示时允许发送通知。未授权时，仍可记录账单。")
                             .font(.footnote)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(AppStyle.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                             .frame(maxWidth: .infinity, alignment: .leading)
-
-                        Button("添加第一张信用卡") { showsQuickCard = true }
+                            .padding(.bottom, 4)
+                        Button("添加信用卡") { showsQuickCard = true }
                             .buttonStyle(PrimaryButtonStyle())
                             .disabled(isStarting)
                             .accessibilityIdentifier("onboarding.quickCard")
-
-                        Button {
-                            start()
-                        } label: {
-                            Text("暂不添加")
-                                .font(.headline)
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.5)
-                                .frame(maxWidth: .infinity, minHeight: 44)
-                        }
-                        .buttonStyle(.bordered)
-                        .disabled(isStarting)
-                        .accessibilityIdentifier("onboarding.start")
+                        Button("进入应用", action: start)
+                            .buttonStyle(SecondaryButtonStyle())
+                            .disabled(isStarting)
+                            .accessibilityIdentifier("onboarding.start")
                     }
                 }
                 .padding(.horizontal, 24)
-                .padding(.vertical, 32)
-                .frame(maxWidth: 560)
+                .padding(.vertical, 20)
+                .frame(maxWidth: 540)
                 .frame(maxWidth: .infinity, minHeight: proxy.size.height)
             }
             .scrollBounceBehavior(.basedOnSize)
         }
-        .background(Color(.systemGroupedBackground))
+        .background(AppStyle.canvas)
         .sheet(isPresented: $showsQuickCard) {
             OnboardingQuickCardSheet(
                 notificationScheduler: notificationScheduler,
@@ -84,17 +83,32 @@ struct OnboardingView: View {
                 onSaved: { session.persistOnboardingCompletion() }
             ) {
                 showsQuickCard = false
-                // 加卡页点「跳过」时还没问过通知权限：和「暂不添加」一样先问再进。已问过的不会再弹。
+                // 加卡页点「跳过」时还没问过通知权限：和「进入应用」一样先问再进。已问过的不会再弹。
                 start()
             }
         }
+    }
+
+    private func feature(_ icon: String, title: String, detail: String) -> some View {
+        HStack(alignment: .top, spacing: 14) {
+            AppIconTile(icon, size: 40)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title).font(.headline).foregroundStyle(AppStyle.ink)
+                Text(detail)
+                    .font(.subheadline)
+                    .foregroundStyle(AppStyle.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 0)
+        }
+        .accessibilityElement(children: .combine)
     }
 
     private func start() {
         guard !isStarting else { return }
         isStarting = true
         Task {
-            // 用户读过用途说明、主动点「暂不添加」后，才请求系统通知权限
+            // 用户读过用途说明、主动点「进入应用」后，才请求系统通知权限
             if requestsSystemPermission {
                 _ = try? await notificationScheduler.requestPermission()
             }

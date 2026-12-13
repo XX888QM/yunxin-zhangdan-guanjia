@@ -14,7 +14,7 @@ struct CreditCardManagerWidget: Widget {
             WidgetView(date: entry.date, snapshot: entry.snapshot)
         }
         .configurationDisplayName("账单提醒")
-        .description("查看已逾期和未来 7 天要还的账单")
+        .description("查看逾期账单和未来 7 天的到期安排")
         .supportedFamilies([
             .systemSmall, .systemMedium,
             .accessoryRectangular, .accessoryInline, .accessoryCircular
@@ -106,7 +106,7 @@ private struct LockScreenWidgetView: View {
                 Text("\(first.name ?? "账单") \(dueSentence(from: date, to: first.dueDate))")
                     .privacySensitive()
             } else {
-                Text(snapshot.isStale ? "请打开 App 更新账单" : "未来 7 天没有要还的")
+                Text(snapshot.isStale ? "请打开应用更新账单" : "未来 7 天暂无待办")
             }
         case .accessoryCircular:
             ZStack {
@@ -156,7 +156,7 @@ private struct LockScreenWidgetView: View {
                         .privacySensitive()
                 }
             } else {
-                Text(snapshot.isStale ? "请打开 App 更新账单" : "没有要还的")
+                Text(snapshot.isStale ? "请打开应用更新账单" : "暂无待办")
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -173,7 +173,7 @@ private enum WidgetColor {
     static let overdue = Color(hex: 0xFF6961)
     static let soon = Color(hex: 0xFF9F0A)
     static let paid = Color(hex: 0x30D158)
-    static let ink = [Color(hex: 0x1C2142), Color(hex: 0x2E3566)]
+    static let ink = [Color(hex: 0x142E50), Color(hex: 0x1E436D)]
 }
 
 private extension Color {
@@ -227,8 +227,8 @@ private struct WidgetHeader: View {
         .foregroundStyle(.white)
         .accessibilityElement(children: .combine)
         .accessibilityLabel(overdue > 0
-            ? "已逾期\(overdue)笔，共\(snapshot.totalCount)笔要还"
-            : "未来七天共\(snapshot.totalCount)笔要还")
+            ? "已逾期\(overdue)笔，共\(snapshot.totalCount)笔待处理"
+            : "未来七天共\(snapshot.totalCount)笔待处理")
         .privacySensitive()
     }
 }
@@ -245,9 +245,9 @@ private struct SmallWidgetView: View {
                 WidgetHeader(snapshot: snapshot, compact: compact, showsIcon: compact)
                 Spacer(minLength: 0)
                 VStack(alignment: .leading, spacing: 0) {
-                    // 「共需还」单独一行，大字号下金额才放得下。
+                    // 「合计待还」单独一行，大字号下金额才放得下。
                     if let total = payableTotal(snapshot) {
-                        Text("共需还")
+                        Text("合计待还")
                             .font(.caption)
                             .foregroundStyle(.white.opacity(0.7))
                         Text(currency(total))
@@ -364,7 +364,7 @@ private struct Summary: View {
 
     var body: some View {
         HStack(spacing: 5) {
-            Image(systemName: "sparkles")
+            Image(systemName: "list.bullet")
             Text(text)
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
@@ -385,20 +385,20 @@ private struct EmptyWidgetView: View {
                 .font(.system(size: 34, weight: .semibold))
                 .foregroundStyle(isStale ? WidgetColor.soon : WidgetColor.paid)
                 .widgetAccentable()
-            Text(isStale ? "账单可能不是最新的" : "未来 7 天没有要还的")
+            Text(isStale ? "账单数据待更新" : "未来 7 天暂无待办")
                 .font(.headline)
                 .foregroundStyle(.white)
                 .multilineTextAlignment(.center)
                 .minimumScaleFactor(0.8)
             if isStale {
-                Text("请打开 App 更新")
+                Text("请打开应用更新")
                     .font(.caption)
                     .foregroundStyle(.white.opacity(0.7))
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .accessibilityElement(children: .combine)
-        .accessibilityLabel(isStale ? "账单数据较久未更新，请打开 App" : "未来七天没有要还的账单")
+        .accessibilityLabel(isStale ? "账单数据待更新，请打开应用" : "未来七天暂无待办事项")
     }
 }
 
@@ -414,12 +414,12 @@ private func payableTotal(_ snapshot: WidgetDisplaySnapshot) -> Decimal? {
 private func summaryFooter(_ snapshot: WidgetDisplaySnapshot, shownCount: Int) -> String? {
     let extra = snapshot.totalCount - shownCount
     if let total = payableTotal(snapshot) {
-        let text = "共需还 \(currency(total))"
+        let text = "合计待还 \(currency(total))"
         return extra > 0 ? "\(text) · 另有 \(extra) 笔" : text
     }
-    if extra > 0 { return "另有 \(extra) 笔，打开 App 查看" }
+    if extra > 0 { return "另有 \(extra) 笔，打开应用查看" }
     // 走到这里时所有账单都已列出，可以据此判断合计为什么没有显示。
-    if snapshot.bills.contains(where: \.amountPending) { return "有金额待填，打开 App 填写" }
+    if snapshot.bills.contains(where: \.amountPending) { return "部分账单金额待填" }
     if snapshot.bills.contains(where: { $0.remainingAmount == nil }) { return "金额已按隐私设置隐藏" }
     return nil
 }
@@ -451,8 +451,8 @@ private func dueText(from date: Date, to dueDate: Date) -> String {
     let days = dueDays(from: date, to: dueDate)
     return switch days {
     case ..<0: "逾期\(-days)天"
-    case 0: "今天"
-    case 1: "明天"
+    case 0: "今日"
+    case 1: "明日"
     default: "\(days)天后"
     }
 }

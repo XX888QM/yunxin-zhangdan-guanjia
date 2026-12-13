@@ -28,10 +28,15 @@ final class PlanClarityUITests: XCTestCase {
 
         let instances = app.buttons.matching(identifier: "plan.detail.instance")
         XCTAssertTrue(instances.firstMatch.waitForExistence(timeout: 5))
-        // List 懒加载屏幕外的行，不能数行；分组标题写明预排了几期。
-        XCTAssertTrue(app.staticTexts["以后的 12 期"].exists, "应提前生成当前期和 12 个未来那期")
         XCTAssertTrue(instances.firstMatch.label.contains("3,000"), "首期应排在最前：\(instances.firstMatch.label)")
         XCTAssertFalse(instances.firstMatch.label.contains("金额待填"), "首项不能是未来金额待填的那期")
+        let later = app.buttons["plan.detail.later"]
+        XCTAssertTrue(later.waitForExistence(timeout: 5))
+        XCTAssertEqual(later.label, "未来账期（12 期）", "应提前生成当前期和 12 个未来账期")
+        XCTAssertEqual(later.value as? String, "已收起")
+        XCTAssertFalse(instances.element(boundBy: 1).exists)
+        openFuturePeriods(in: app)
+        XCTAssertTrue(instances.element(boundBy: 1).waitForExistence(timeout: 5))
         XCTAssertTrue(instances.element(boundBy: 1).label.contains("金额待填"), "首期后应紧接最近的未来那期")
         capture("credit-card-independent-periods", in: app)
     }
@@ -63,7 +68,81 @@ final class PlanClarityUITests: XCTestCase {
         revealInForm(mode, in: app)
         XCTAssertEqual(mode.value as? String, "1")
         app.buttons["plan.form.save"].tap()
-        XCTAssertTrue(app.buttons["plan.detail.menu"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["plan.detail.edit"].waitForExistence(timeout: 5))
+    }
+
+    @MainActor
+    func testClearingStatementDayDoesNotSilentlyReactivateOffset() {
+        let app = launchApp()
+        app.buttons["bill.add"].tap()
+        app.buttons["bill.category.creditCard"].tap()
+        chooseDueDay(20, in: app)
+        let statement = app.buttons["plan.form.statementDay"]
+        revealInForm(statement, in: app)
+        pickDay(5, from: statement, in: app)
+        openMoreSettings(in: app)
+        let offset = app.switches["plan.form.dueRule"]
+        revealInForm(offset, in: app)
+        offset.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5)).tap()
+        XCTAssertEqual(offset.value as? String, "1")
+        let days = app.textFields["plan.form.dueDaysAfterStatement"]
+        revealInForm(days, in: app)
+        days.tap()
+        days.typeText("20")
+        dismissKeyboardIfNeeded(in: app)
+        revealInForm(statement, in: app)
+        statement.tap()
+        let none = app.buttons["未设置"].firstMatch
+        XCTAssertTrue(none.waitForExistence(timeout: 4))
+        none.tap()
+        XCTAssertTrue(statement.waitForExistence(timeout: 4))
+        pickDay(5, from: statement, in: app)
+        XCTAssertTrue(app.buttons["plan.form.dueDay"].waitForExistence(timeout: 4))
+        revealInForm(offset, in: app)
+        XCTAssertEqual(offset.value as? String, "0", "重新填入账单日不能恢复上次未显示的推算规则")
+        XCTAssertFalse(days.exists)
+    }
+
+    @MainActor
+    func testSecondTapOnIdenticalInstallmentsOnlyOpensNextPeriod() {
+        let app = launchApp()
+        app.buttons["bill.add"].tap()
+        app.buttons["bill.category.rent"].tap()
+        let amount = app.textFields["plan.form.amount"]
+        amount.tap()
+        amount.typeText("6500")
+        chooseDueDay(in: app)
+        savePlanForm(in: app)
+        openFirstPlan(in: app)
+        let action = app.buttons["plan.detail.repay"]
+        XCTAssertTrue(action.waitForExistence(timeout: 5))
+        XCTAssertTrue(action.label.contains("¥6,500"))
+        let originalTitle = action.label
+        action.tap()
+        XCTAssertTrue(app.buttons["toast.undo"].waitForExistence(timeout: 5))
+        XCTAssertTrue(action.label.contains("查看下一期"), action.label)
+        XCTAssertTrue(action.label.contains("¥6,500"), action.label)
+        XCTAssertNotEqual(action.label, originalTitle)
+        XCTAssertTrue(app.buttons["toast.undo"].waitForNonExistence(timeout: 12))
+        XCTAssertTrue(action.label.contains("查看下一期"), "撤销条消失后不应自动切换到记录下一期还款")
+        action.tap()
+        let next = app.buttons["bill.occurrence.quickPay"]
+        XCTAssertTrue(next.waitForExistence(timeout: 5), "再次点击只应打开下一期，不能把下一期记为已还清")
+        XCTAssertTrue(next.label.contains("¥6,500"), next.label)
+
+        app.navigationBars.buttons.firstMatch.tap()
+        let paid = app.buttons.matching(identifier: "plan.detail.instance")
+            .matching(NSPredicate(format: "label CONTAINS %@", "已还清")).firstMatch
+        XCTAssertTrue(paid.waitForExistence(timeout: 5))
+        paid.tap()
+        let void = app.buttons["payment.void"].firstMatch
+        XCTAssertTrue(void.waitForExistence(timeout: 5))
+        void.tap()
+        app.alerts["撤销还款？"].buttons["撤销还款"].tap()
+        XCTAssertTrue(next.waitForExistence(timeout: 5))
+        app.navigationBars.buttons.firstMatch.tap()
+        XCTAssertTrue(action.waitForExistence(timeout: 5))
+        XCTAssertEqual(action.label, originalTitle, "原账期重新待还后，不能再把它标为下一期")
     }
 
     @MainActor
@@ -78,10 +157,10 @@ final class PlanClarityUITests: XCTestCase {
         openFirstPlan(in: app)
         assertPlanRetainsMultipleInstances(in: app)
         tapPlanAction("plan.detail.stop", in: app)
-        let confirmation = app.alerts["不再继续这笔账单？"]
+        let confirmation = app.alerts["停止后续账期？"]
         XCTAssertTrue(confirmation.waitForExistence(timeout: 3))
         XCTAssertTrue(confirmation.staticTexts.matching(
-            NSPredicate(format: "label CONTAINS %@", "移除尚未到期且未处理的以后各期及其提醒")
+            NSPredicate(format: "label CONTAINS %@", "移除尚未到期且未处理的账期及其提醒")
         ).firstMatch.exists)
         capture("stop-plan-confirmation", in: app)
         confirmation.buttons["取消"].tap()
@@ -89,15 +168,18 @@ final class PlanClarityUITests: XCTestCase {
         app.swipeDown()
         assertPlanRetainsMultipleInstances(in: app)
         tapPlanAction("plan.detail.stop", in: app)
-        app.alerts.buttons["不再继续"].tap()
+        app.alerts.buttons["确认停止"].tap()
         app.swipeDown()
         app.swipeDown()
         XCTAssertTrue(app.staticTexts["plan.detail.stopped"].waitForExistence(timeout: 5))
         XCTAssertEqual(app.buttons.matching(identifier: "plan.detail.instance").count, 1)
-        XCTAssertFalse(app.buttons["plan.detail.stop"].exists, "已不再继续后不再显示这个按钮")
+        XCTAssertFalse(app.buttons["plan.detail.later"].exists, "未处理的未来期已经移除")
         let repay = app.buttons["plan.detail.repay"]
         XCTAssertTrue(repay.exists && repay.isHittable, "不再继续不代表欠款已还清")
         capture("stopped-plan-retained-debt", in: app)
+        let edit = planManagementAction("plan.detail.edit", in: app)
+        XCTAssertTrue(edit.exists)
+        XCTAssertFalse(app.buttons["plan.detail.stop"].exists, "已停止时不再提供停止操作")
     }
 
     @MainActor
@@ -174,6 +256,8 @@ final class PlanClarityUITests: XCTestCase {
         savePlanForm(in: app)
 
         openFirstPlan(in: app)
+        openFuturePeriods(in: app)
+        XCTAssertTrue(app.buttons.matching(identifier: "plan.detail.instance").element(boundBy: 1).waitForExistence(timeout: 5))
         XCTAssertEqual(app.buttons.matching(identifier: "plan.detail.instance").count, 2)
         tapPlanAction("plan.detail.edit", in: app)
         XCTAssertTrue(limit.waitForExistence(timeout: 5))
@@ -183,13 +267,13 @@ final class PlanClarityUITests: XCTestCase {
         let confirmation = app.alerts["确认调整总期数？"]
         XCTAssertTrue(confirmation.waitForExistence(timeout: 5))
         XCTAssertTrue(confirmation.staticTexts.matching(
-            NSPredicate(format: "label CONTAINS %@", "已还、已改的不受影响")
+            NSPredicate(format: "label CONTAINS %@", "已还款或已修改的账期不受影响")
         ).firstMatch.exists)
         capture("shorten-installments-confirmation", in: app)
         confirmation.buttons["取消"].tap()
         XCTAssertTrue(limit.waitForExistence(timeout: 5), "取消确认后应留在编辑页，不能保存")
         app.navigationBars.buttons["BackButton"].tap()
-        XCTAssertTrue(app.buttons.matching(identifier: "plan.detail.instance").firstMatch.waitForExistence(timeout: 5))
+        assertPlanRetainsMultipleInstances(in: app)
         XCTAssertEqual(app.buttons.matching(identifier: "plan.detail.instance").count, 2,
                        "取消缩期不能删除未来账期")
 
@@ -199,8 +283,70 @@ final class PlanClarityUITests: XCTestCase {
         app.buttons["plan.form.save"].tap()
         XCTAssertTrue(confirmation.waitForExistence(timeout: 5))
         confirmation.buttons["继续保存"].tap()
-        XCTAssertTrue(app.buttons["plan.detail.menu"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["plan.detail.edit"].waitForExistence(timeout: 5))
         XCTAssertEqual(app.buttons.matching(identifier: "plan.detail.instance").count, 1)
+        XCTAssertFalse(app.buttons["plan.detail.later"].exists)
+    }
+
+    @MainActor
+    func testMonthlyThirtyFirstSurvivesSwitchingThroughOneTime() {
+        let app = launchApp()
+        app.buttons["bill.add"].tap()
+        app.buttons["bill.category.rent"].tap()
+        chooseDueDay(31, in: app)
+        let preview = app.staticTexts["plan.form.firstDueHint"]
+        XCTAssertTrue(preview.waitForExistence(timeout: 5))
+        let firstDue = preview.label.components(separatedBy: " · ").first
+        XCTAssertTrue(firstDue?.contains("首次缴费日") == true, preview.label)
+        openMoreSettings(in: app)
+        let recurrence = app.buttons["plan.form.recurrence"]
+        revealInForm(recurrence, in: app)
+        recurrence.tap()
+        app.buttons["仅一次"].tap()
+        let date = app.descendants(matching: .any).matching(identifier: "plan.form.startDate").firstMatch
+        revealInForm(date, in: app)
+        XCTAssertFalse(app.buttons["plan.form.dueDay"].exists)
+
+        revealInForm(recurrence, in: app)
+        recurrence.tap()
+        app.buttons["每月"].tap()
+        let dueDay = app.buttons["plan.form.dueDay"]
+        revealInForm(dueDay, in: app)
+        let selectedDay = dueDay.label + " " + (dueDay.value as? String ?? "")
+        XCTAssertTrue(selectedDay.contains("31 号"), selectedDay)
+        XCTAssertTrue(preview.waitForExistence(timeout: 5))
+        XCTAssertEqual(preview.label.components(separatedBy: " · ").first, firstDue)
+        if let length = Calendar.current.range(of: .day, in: .month, for: Date())?.count, length < 31 {
+            XCTAssertTrue(preview.label.contains("下期") && preview.label.contains("31日"), preview.label)
+        }
+    }
+
+    @MainActor
+    func testInsuranceCanChangeFromYearlyToMonthlyInMainForm() {
+        let app = launchApp()
+        app.buttons["bill.add"].tap()
+        let insurance = app.buttons["bill.category.insurance"]
+        for _ in 0..<4 where !insurance.isHittable { app.swipeUp() }
+        XCTAssertTrue(insurance.isHittable)
+        insurance.tap()
+        let recurrence = app.buttons.matching(identifier: "plan.form.recurrence")
+        XCTAssertTrue(recurrence.firstMatch.waitForExistence(timeout: 5))
+        XCTAssertTrue(recurrence.firstMatch.label.contains("每年"))
+        XCTAssertFalse(app.switches["plan.form.repeatYearly"].exists)
+        openMoreSettings(in: app)
+        XCTAssertEqual(recurrence.count, 1, "同一个表单只应有一个重复周期入口")
+        let picker = recurrence.firstMatch
+        revealInForm(picker, in: app)
+        picker.tap()
+        app.buttons["每月"].tap()
+        XCTAssertTrue(picker.label.contains("每月"), picker.label)
+
+        let more = app.buttons["plan.form.more"]
+        revealInForm(more, in: app)
+        more.tap()
+        revealInForm(picker, in: app)
+        XCTAssertTrue(picker.label.contains("每月"), picker.label)
+        XCTAssertEqual(recurrence.count, 1)
     }
 
     @MainActor
@@ -222,16 +368,10 @@ final class PlanClarityUITests: XCTestCase {
         firstPlan.tap()
     }
 
-    /// 「修改设置 / 不再继续 / 删除」在账单详情最下面，期数多时要先滑下去。
     @MainActor
     private func tapPlanAction(_ identifier: String, in app: XCUIApplication) {
         waitForNotificationBanner()
-        let button = app.buttons[identifier]
-        for _ in 0..<8 where !(button.exists && button.isHittable) {
-            app.swipeUp()
-        }
-        XCTAssertTrue(button.exists && button.isHittable, "账单详情底部应有 \(identifier)")
-        button.tap()
+        planManagementAction(identifier, in: app).tap()
     }
 
     @MainActor
@@ -278,8 +418,9 @@ final class PlanClarityUITests: XCTestCase {
     private func assertPlanRetainsMultipleInstances(in app: XCUIApplication) {
         let instances = app.buttons.matching(identifier: "plan.detail.instance")
         XCTAssertTrue(instances.firstMatch.waitForExistence(timeout: 5))
-        // 详情页是懒加载 List；这里只验证取消停止后仍可进入多期账单，总期数由「以后的 12 期」标题覆盖。
-        XCTAssertGreaterThan(instances.count, 1, "取消停止不能删除未来账期")
+        let later = app.buttons["plan.detail.later"]
+        if later.value as? String != "已展开" { openFuturePeriods(in: app) }
+        XCTAssertTrue(instances.element(boundBy: 1).waitForExistence(timeout: 5), "取消不能删除未来账期")
     }
 
     @MainActor
@@ -293,6 +434,46 @@ final class PlanClarityUITests: XCTestCase {
 
 /// 账单表单的共用步骤：CreditCardManagerUITests、PlanClarityUITests、BillEntryUITests 都用。
 extension XCTestCase {
+    /// 首页种子使用模拟器的本地时间，把所有日期限制在当前月份。
+    var seededDashboardDaysUntilMonthEnd: Int {
+        let calendar = Calendar.current
+        let today = Date()
+        return (calendar.range(of: .day, in: .month, for: today)?.count ?? 0) - calendar.component(.day, from: today)
+    }
+
+    var seededRentDueLabel: String {
+        let offset = min(8, seededDashboardDaysUntilMonthEnd)
+        return monthDayLabel(for: Calendar.current.date(byAdding: .day, value: offset, to: Date())!)
+    }
+
+    func monthDayLabel(for date: Date) -> String {
+        let parts = Calendar.current.dateComponents([.month, .day], from: date)
+        return "\(parts.month ?? 0)月\(parts.day ?? 0)日"
+    }
+
+    @MainActor
+    func planManagementAction(_ identifier: String, in app: XCUIApplication) -> XCUIElement {
+        let action = app.buttons[identifier].firstMatch
+        XCTAssertTrue(action.waitForExistence(timeout: 5), "账单详情应直接显示 \(identifier)")
+        if !action.isHittable { app.swipeDown() }
+        XCTAssertTrue(action.isHittable)
+        return action
+    }
+
+    @MainActor
+    func openFuturePeriods(in app: XCUIApplication) {
+        let later = app.buttons["plan.detail.later"]
+        for _ in 0..<6 where !later.isHittable { app.swipeUp() }
+        XCTAssertTrue(later.isHittable, "计划详情应能展开未来账期")
+        XCTAssertEqual(later.value as? String, "已收起")
+        later.tap()
+        let expanded = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "value == %@", "已展开"),
+            object: later
+        )
+        XCTAssertEqual(XCTWaiter.wait(for: [expanded], timeout: 5), .completed)
+    }
+
     /// 点「每月几号」选一天；默认选今天的号，新账单今天到期，首页马上能看到。
     @MainActor
     func chooseDueDay(_ day: Int = Calendar.current.component(.day, from: Date()), in app: XCUIApplication) {

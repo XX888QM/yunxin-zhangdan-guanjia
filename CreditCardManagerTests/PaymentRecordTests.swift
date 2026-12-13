@@ -947,6 +947,7 @@ final class PaymentRecordTests: XCTestCase {
         try context.save()
         try PaymentRecordCoordinator(modelContext: context).add(to: bill, amount: 1_000, paidAt: Date())
         let paid = try await actions.markFullyPaid(bill)
+        XCTAssertTrue(paid.isCurrentFullPayment)
         XCTAssertEqual(bill.paidAmount, 3_200)
         XCTAssertFalse(bill.isOpen)
         let token = try XCTUnwrap(paid.undo)
@@ -1001,6 +1002,194 @@ final class PaymentRecordTests: XCTestCase {
         XCTAssertEqual(NotificationQuickActionPerformer.normalizedAmountText("１２３．４"), "123.4")
         XCTAssertEqual(NotificationQuickActionPerformer.normalizedAmountText("1,234"), "1234")
         XCTAssertEqual(NotificationQuickActionPerformer.normalizedAmountText("12,50"), "12,50", "逗号小数点留给本地解析")
+        XCTAssertEqual(NotificationQuickActionPerformer.normalizedAmountText(" ￥ １，２３０．５０ 元 "), "1230.50")
+        let german = Locale(identifier: "de_DE")
+        XCTAssertEqual(BillInputRules.decimal(
+            from: NotificationQuickActionPerformer.normalizedAmountText("￥12,50元"), locale: german
+        ), Decimal(string: "12.50"))
+        for raw in ["10元5", "１０￥５", "3¥200", "¥¥100", "100元元", "1,23元4"] {
+            let normalized = NotificationQuickActionPerformer.normalizedAmountText(raw)
+            XCTAssertNil(BillInputRules.decimal(from: normalized), raw)
+            XCTAssertNil(BillInputRules.decimal(from: normalized, locale: german), raw)
+        }
+    }
+
+    @MainActor
+    func testNotificationRequiresCurrentBillRevisionAndMatchingAction() async throws {
+        let container = try makeContainer()
+        let context = container.mainContext
+        let actions = BillQuickActions(modelContext: context, notificationScheduler: NotificationScheduler(center: PaymentNotificationCenter()))
+        let due = Date().addingTimeInterval(3 * 86_400)
+        let bill = Bill(billingMonth: due, amount: 100, dueDate: due, title: "私密名称", card: nil)
+        let pending = Bill(billingMonth: due, amount: 0, dueDate: due, amountPending: true, card: nil)
+        let item = Bill(billingMonth: due, amount: 0, dueDate: due, category: .reminder, card: nil)
+        context.insert(bill)
+        context.insert(pending)
+        context.insert(item)
+        try context.save()
+        let stale = NotificationQuickActionPerformer.revision(for: bill.updatedAt)
+        try BillEditTransaction.perform(bill: bill, modelContext: context) {
+            bill.amount = 250
+            bill.updatedAt = bill.updatedAt.addingTimeInterval(1)
+        }
+        let current = NotificationQuickActionPerformer.revision(for: bill.updatedAt)
+        let rejected: [NotificationScheduler.QuickAction] = [
+            .markPaid(billID: bill.id, revision: nil),
+            .markPaid(billID: bill.id, revision: stale),
+            .markDone(billID: bill.id, revision: current),
+            .markDone(billID: item.id, revision: nil),
+            .fillAmount(billID: pending.id, text: "250", revision: nil),
+            .fillAmount(billID: pending.id, text: "10元5", revision: NotificationQuickActionPerformer.revision(for: pending.updatedAt))
+        ]
+        for action in rejected {
+            let result = await NotificationQuickActionPerformer.perform(action, actions: actions)
+            XCTAssertEqual(result.title, "未能处理")
+            XCTAssertNil(result.undoToken)
+            XCTAssertFalse(result.privateBody.contains("私密名称"))
+        }
+        XCTAssertEqual(bill.paidAmount, 0)
+        XCTAssertTrue(bill.payments.isEmpty)
+        XCTAssertTrue(pending.amountPending)
+        XCTAssertNil(item.completedAt)
+        let paid = await NotificationQuickActionPerformer.perform(.markPaid(billID: bill.id, revision: current), actions: actions)
+        XCTAssertNotNil(paid.undoToken)
+        XCTAssertEqual(bill.paidAmount, 250)
+    }
+
+    @MainActor
+    func testPaymentUndoCannotVoidEditMadeDuringReconciliation() async throws {
+        let container = try makeContainer()
+        let context = container.mainContext
+        let center = PaymentNotificationCenter()
+        let now = Date()
+        let actions = BillQuickActions(modelContext: context, notificationScheduler: NotificationScheduler(center: center), now: { now })
+        let bill = Bill(billingMonth: now, amount: 0, dueDate: now, amountPending: true, card: nil)
+        context.insert(bill)
+        try context.save()
+        center.onPendingRead = {
+            do {
+                let record = try XCTUnwrap(bill.payments.first)
+                try PaymentRecordCoordinator(modelContext: context, now: { now })
+                    .update(record, amount: 60, paidAt: now, note: "已修改")
+            } catch { XCTFail("编辑流水失败") }
+        }
+        let paid = try await actions.fillAmountAndMarkPaid(bill, amount: 100)
+        XCTAssertEqual(paid.message, "记录已变更，请核对")
+        XCTAssertFalse(paid.isCurrentFullPayment)
+        XCTAssertNil(paid.undo)
+        let record = try XCTUnwrap(bill.payments.first)
+        let token = BillQuickActions.UndoToken.payment(
+            billID: bill.id, paymentID: record.id,
+            revision: NotificationQuickActionPerformer.revision(for: record.createdAt)
+        )
+        XCTAssertEqual(record.amount, 60)
+        XCTAssertNotEqual(record.createdAt, record.updatedAt)
+        XCTAssertNil(BillQuickActions.UndoToken(encoded: "payment:\(record.id.uuidString)"))
+        XCTAssertNil(BillQuickActions.UndoToken(encoded: "filled:\(bill.id.uuidString):\(record.id.uuidString)"))
+        let result = await NotificationQuickActionPerformer.perform(.undo(token: token.encoded), actions: actions)
+        XCTAssertEqual(result.title, "未能处理")
+        XCTAssertFalse(record.isVoided)
+        XCTAssertEqual(bill.paidAmount, 60)
+        XCTAssertEqual(PaymentRecordCoordinator.activeTotal(for: bill), 60)
+    }
+
+    @MainActor
+    func testNotificationDoesNotReportPaidAfterBillChangesOrDisappearsDuringReconciliation() async throws {
+        let container = try makeContainer()
+        let context = container.mainContext
+        let center = PaymentNotificationCenter()
+        let actions = BillQuickActions(modelContext: context, notificationScheduler: NotificationScheduler(center: center))
+        let due = Date().addingTimeInterval(3 * 86_400)
+        for delete in [false, true] {
+            let bill = Bill(billingMonth: due, amount: 100, dueDate: due, title: "私密名称", card: nil)
+            context.insert(bill)
+            try context.save()
+            center.onPendingRead = {
+                if delete {
+                    context.delete(bill)
+                } else {
+                    bill.amount = 150
+                    bill.updatedAt = bill.updatedAt.addingTimeInterval(1)
+                }
+                do { try context.save() } catch { XCTFail("修改账单失败") }
+            }
+            let result = await NotificationQuickActionPerformer.perform(.markPaid(
+                billID: bill.id, revision: NotificationQuickActionPerformer.revision(for: bill.updatedAt)
+            ), actions: actions)
+            XCTAssertEqual(result.title, "记录已变更，请核对")
+            XCTAssertFalse(result.body.contains("已还清"))
+            XCTAssertFalse(result.privateBody.contains("私密名称"))
+            XCTAssertNil(result.undoToken)
+        }
+    }
+
+    @MainActor
+    func testNotificationUndoWarnsWhenAuthorizationPreventsReminderRestore() async throws {
+        let container = try makeContainer()
+        let context = container.mainContext
+        let center = PaymentNotificationCenter()
+        let actions = BillQuickActions(modelContext: context, notificationScheduler: NotificationScheduler(center: center))
+        let due = Date().addingTimeInterval(3 * 86_400)
+        let bill = Bill(billingMonth: due, amount: 100, dueDate: due, title: "私密名称", card: nil)
+        context.insert(bill)
+        try context.save()
+        let paid = try await actions.markFullyPaid(bill)
+        let token = try XCTUnwrap(paid.undo)
+        center.authorization = .denied
+        let result = await NotificationQuickActionPerformer.perform(.undo(token: token.encoded), actions: actions)
+        XCTAssertTrue(result.body.contains("已撤销"))
+        XCTAssertTrue(result.body.contains("通知权限未开启"))
+        XCTAssertTrue(result.privateBody.contains("提醒未更新"))
+        XCTAssertFalse(result.privateBody.contains("私密名称"))
+        XCTAssertEqual(bill.paidAmount, 0)
+    }
+
+    @MainActor
+    func testNotificationRevisionsSurviveDiskReloadAndReportFailedReminderAfterUndo() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("payment.store")
+        func openStore() throws -> ModelContainer {
+            try ModelContainer(for: Schema(versionedSchema: AppSchemaV5.self), configurations: [ModelConfiguration(url: url)])
+        }
+        let center = PaymentNotificationCenter()
+        center.failAdds = true
+        let scheduler = NotificationScheduler(center: center)
+        let due = Date().addingTimeInterval(3 * 86_400)
+        let billID = UUID()
+        let revision: String
+        do {
+            let container = try openStore()
+            let bill = Bill(id: billID, billingMonth: due, amount: 0, dueDate: due, title: "私密名称", amountPending: true, card: nil)
+            container.mainContext.insert(bill)
+            try container.mainContext.save()
+            let actions = BillQuickActions(modelContext: container.mainContext, notificationScheduler: scheduler)
+            let filled = await NotificationQuickActionPerformer.perform(.fillAmount(
+                billID: billID, text: "￥１，２３０．５０元", revision: NotificationQuickActionPerformer.revision(for: bill.updatedAt)
+            ), actions: actions)
+            XCTAssertEqual(bill.amount, Decimal(string: "1230.50"))
+            XCTAssertTrue(filled.body.contains("提醒未能安排"))
+            XCTAssertTrue(filled.privateBody.contains("提醒未能安排"))
+            XCTAssertFalse(filled.privateBody.contains("私密名称"))
+            revision = NotificationQuickActionPerformer.revision(for: bill.updatedAt)
+        }
+        let undo: String
+        do {
+            let container = try openStore()
+            let actions = BillQuickActions(modelContext: container.mainContext, notificationScheduler: scheduler)
+            let paid = await NotificationQuickActionPerformer.perform(.markPaid(billID: billID, revision: revision), actions: actions)
+            undo = try XCTUnwrap(paid.undoToken)
+        }
+        let reopened = try openStore()
+        let actions = BillQuickActions(modelContext: reopened.mainContext, notificationScheduler: scheduler)
+        let result = await NotificationQuickActionPerformer.perform(.undo(token: undo), actions: actions)
+        XCTAssertTrue(result.body.contains("已撤销"))
+        XCTAssertTrue(result.privateBody.contains("提醒未能安排"))
+        XCTAssertFalse(result.privateBody.contains("私密名称"))
+        let stored = try XCTUnwrap(actions.bill(id: billID))
+        XCTAssertEqual(stored.paidAmount, 0)
+        XCTAssertEqual(stored.payments.first?.isVoided, true)
     }
 
     @MainActor
@@ -1060,14 +1249,23 @@ private enum PaymentTestError: Error, Equatable {
 @MainActor
 private final class PaymentNotificationCenter: NotificationCenterClient {
     private(set) var pending: [UNNotificationRequest] = []
+    var authorization: UNAuthorizationStatus = .authorized
+    var failAdds = false
+    var onPendingRead: (() -> Void)?
 
-    func authorizationStatus() async -> UNAuthorizationStatus { .authorized }
+    func authorizationStatus() async -> UNAuthorizationStatus { authorization }
     func requestAuthorization(options: UNAuthorizationOptions) async throws -> Bool { true }
     func add(_ request: UNNotificationRequest) async throws {
+        if failAdds { throw PaymentTestError.saveFailed }
         pending.removeAll { $0.identifier == request.identifier }
         pending.append(request)
     }
-    func pendingRequests() async -> [UNNotificationRequest] { pending }
+    func pendingRequests() async -> [UNNotificationRequest] {
+        let callback = onPendingRead
+        onPendingRead = nil
+        callback?()
+        return pending
+    }
     func removePending(ids: [String]) { pending.removeAll { ids.contains($0.identifier) } }
     func removeDelivered(ids: [String]) {}
     func removeAllPending() { pending.removeAll() }

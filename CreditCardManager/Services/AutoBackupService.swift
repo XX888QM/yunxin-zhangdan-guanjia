@@ -16,7 +16,7 @@ enum AutoBackupOutcome: Equatable {
 ///   `.withSecurityScope` 仅 macOS）；每次访问前解析书签，过期则用解析出的 URL 重建。
 /// - 每个自然日最多自动成功一次（`shouldRun`）：App 回到前台时调用 `runIfNeeded`；失败不记成功时间，下次回前台重试。
 /// - 写入 `<所选文件夹>/云鑫账单备份/云鑫账单备份-yyyyMMdd.json`，同一天重复写覆盖当天文件（原子写入）。
-/// - 只保留最新 `retainedFileCount` 份严格匹配上述文件名的备份；文件夹里其他任何文件都不碰。
+/// - 保留刚写入的文件和其余日期最新的 4 份；文件夹里其他任何文件都不碰。
 /// - 所选文件夹本身不存在时直接失败，不会替用户重新创建。
 /// - 不引用 App 业务类型：备份内容由调用方的 `makeData`（如 `BillBackupService.exportData`）提供，抛错则不写任何文件。
 @MainActor
@@ -181,7 +181,7 @@ final class AutoBackupService: ObservableObject {
             return .failed(message: Self.writeFailureMessage(error))
         }
         // ponytail: 轮换失败不影响本次备份成功，下次成功时会再清。
-        Self.pruneOldBackups(in: directory)
+        Self.pruneOldBackups(in: directory, keeping: fileName)
         return .succeeded(fileName: fileName)
     }
 
@@ -204,17 +204,18 @@ final class AutoBackupService: ObservableObject {
         return url
     }
 
-    private nonisolated static func pruneOldBackups(in directory: URL) {
+    private nonisolated static func pruneOldBackups(in directory: URL, keeping fileName: String) {
         guard let names = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else { return }
-        // yyyyMMdd 字典序即时间序。
+        // 时钟回拨后当天文件可能最旧，仍要为本次成功写入保留一个位置。
         // 只轮换普通文件：用户放进来的同名文件夹不能被当成旧备份删掉。
         let backups = names.filter(Self.isManagedBackupFileName).filter { name in
+            guard name != fileName else { return false }
             var isDirectory: ObjCBool = false
             return FileManager.default.fileExists(
                 atPath: directory.appendingPathComponent(name).path, isDirectory: &isDirectory
             ) && !isDirectory.boolValue
         }.sorted(by: >)
-        for name in backups.dropFirst(Self.retainedFileCount) {
+        for name in backups.dropFirst(Self.retainedFileCount - 1) {
             try? Self.coordinate(writing: directory.appendingPathComponent(name), options: .forDeleting) { url in
                 try FileManager.default.removeItem(at: url)
             }

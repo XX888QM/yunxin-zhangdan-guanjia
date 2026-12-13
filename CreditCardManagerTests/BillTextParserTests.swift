@@ -217,6 +217,63 @@ final class BillTextParserTests: XCTestCase {
         XCTAssertNil(parse("本期应还 USD 20.00").statementAmount)
     }
 
+    func testForeignCurrencyBeforeLabelDoesNotOutrankRenminbi() {
+        for foreign in ["美元", "USD ", "港币账户：", "欧元（"] {
+            let parsed = parse("\(foreign)本期应还123.45，人民币应还300元，最后还款日11月25日")
+            XCTAssertEqual(parsed.statementAmount, 300)
+        }
+        XCTAssertNil(parse("美元应还款额123.45，美元最低还款额12.34").statementAmount)
+        XCTAssertNil(parse("美元应还款额123.45，美元最低还款额12.34").minimumPayment)
+        XCTAssertEqual(parse("本期应还123.45（美元），人民币应还300元").statementAmount, 300)
+        XCTAssertEqual(parse("美元账户\n本期应还123.45\n人民币账户\n应还300元").statementAmount, 300)
+        XCTAssertNil(parse("应还金额\t最低还款额\nUSD 123.45\tUSD 12.00").statementAmount)
+    }
+
+    func testStatementDateBesideRepaymentLabelDoesNotConflictWithDueDate() {
+        for raw in [
+            "本期应还300元，账单日11月5日 到期还款日11月25日",
+            "本期应还300元，账单日2026年11月5日到期还款日2026年11月25日"
+        ] {
+            let parsed = parse(raw)
+            XCTAssertFalse(parsed.hasDateConflict)
+            XCTAssertEqual(parsed.dueDate, date(2026, 11, 25))
+            XCTAssertEqual(parsed.statementAmount, 300)
+        }
+    }
+
+    func testMarketingDatesNeedRepaymentContext() {
+        let now = date(2026, 12, 12)
+        for offer in ["请于12月25日前领取积分", "请在12月25日前参加活动", "活动到期日12月25日", "优惠券12/25到期"] {
+            XCTAssertNil(parse(offer, now: now).dueDate)
+            XCTAssertEqual(parse("\(offer)，本期应还100元，请于1月10日前还款", now: now).dueDate, date(2027, 1, 10))
+        }
+        XCTAssertNil(parse("本期应还300元，优惠券12/25到期", now: now).dueDate)
+        XCTAssertEqual(parse("本期应还300元，优惠券12/25到期，最后还款日1月10日", now: now).dueDate, date(2027, 1, 10))
+        XCTAssertEqual(parse("请在11/26之前完成还款").dueDate, date(2026, 11, 26))
+    }
+
+    func testTruncatedDecimalsAndAmbiguousLeapDaysAreRejected() {
+        for invalid in ["12.34.56", "12.34,56", "12.345", "12.34 . 56", "12.34..56"] {
+            XCTAssertNil(parse("本期应还\(invalid)元").statementAmount)
+        }
+        XCTAssertNil(parse("还款日2月29日").dueDate)
+        XCTAssertNil(parse("2026年12月账单，还款日2月29日").dueDate)
+        XCTAssertEqual(parse("还款日2月29日", now: date(2028, 2, 10)).dueDate, date(2028, 2, 29))
+        XCTAssertEqual(parse("还款日2028年2月29日").dueDate, date(2028, 2, 29))
+    }
+
+    func testStatementMonthAnchorsYearlessDatesAndAllowsYearRollover() {
+        let old = parse("2025年12月账单，账单日12月25日，还款日1月10日")
+        XCTAssertEqual(old.statementDate, date(2025, 12, 25))
+        XCTAssertEqual(old.dueDate, date(2026, 1, 10))
+        XCTAssertEqual(parse("2026年12月账单，还款日1月10日").dueDate, date(2027, 1, 10))
+        XCTAssertEqual(parse("2026年12月账单，还款日3月1日").dueDate, date(2027, 3, 1))
+        XCTAssertNil(parse("2026年12月账单，还款日3月2日").dueDate)
+        XCTAssertEqual(parse("账单月份：2026年1月，最后还款日1月20日").dueDate, date(2026, 1, 20))
+        XCTAssertNil(parse("2026年1月账单，账单日2026年12月3日，1月3日前还款").dueDate)
+        XCTAssertNil(parse("2026年1月账单，2026年11月账单，还款日11月20日").dueDate)
+    }
+
     func testUnrelatedTextIsEmpty() {
         XCTAssertTrue(parse("今天天气不错，记得买菜。").isEmpty)
         XCTAssertTrue(parse("").isEmpty)

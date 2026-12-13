@@ -25,7 +25,7 @@ struct ReminderSettingsView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Query private var bills: [Bill]
     @Query private var plans: [BillPlan]
-    let notificationScheduler: NotificationScheduler
+    @ObservedObject var notificationScheduler: NotificationScheduler
 
     @AppStorage(ReminderDefaults.offsetKey) private var offset = 3
     @AppStorage(ReminderDefaults.hourKey) private var hour = 9
@@ -41,7 +41,6 @@ struct ReminderSettingsView: View {
     @State private var isSchedulingTestReminder = false
     @State private var testResult: String?
     @State private var upcoming: [UpcomingBillReminder]?
-    @State private var scheduledCount = 0
     @State private var latestReport: NotificationReconcileReport?
     @State private var isUpdating = false
     @State private var updateGeneration = 0
@@ -69,6 +68,7 @@ struct ReminderSettingsView: View {
                 privacyModeRaw = newValue.rawValue
                 // 顺序不能动：先要求清掉已送达的旧通知，再对账。
                 if newValue.hidesMore(than: current) {
+                    WidgetSnapshotStore.clear()
                     notificationScheduler.requestDeliveredPurgeForPrivacyChange()
                 }
                 schedulePreferenceReconcile()
@@ -93,12 +93,25 @@ struct ReminderSettingsView: View {
         )
     }
 
-    /// 找不到对应账单的提醒（已删除、尚未同步）不显示。
-    private var upcomingRows: [(reminder: UpcomingBillReminder, name: String)] {
-        let names = Dictionary(bills.map { ($0.id, $0.displayName) }, uniquingKeysWith: { first, _ in first })
-        return (upcoming ?? []).compactMap { reminder in
-            names[reminder.billID].map { (reminder, $0) }
+    private var upcomingRows: [(reminder: UpcomingBillReminder, bill: Bill)] {
+        Self.visibleRows(upcoming ?? [], bills: bills, authorization: notificationStatus)
+    }
+
+    static func visibleRows(
+        _ reminders: [UpcomingBillReminder], bills: [Bill], authorization: UNAuthorizationStatus, now: Date = Date()
+    ) -> [(reminder: UpcomingBillReminder, bill: Bill)] {
+        guard authorization.isAuthorized else { return [] }
+        let byID = Dictionary(bills.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        return reminders.compactMap { reminder in
+            guard reminder.fireDate > now, let bill = byID[reminder.billID], bill.isOpen else { return nil }
+            return (reminder, bill)
         }
+    }
+
+    private var missingDueBills: [Bill] {
+        guard let missing = latestReport?.missingDueDays, !missing.isEmpty else { return [] }
+        let now = Date()
+        return bills.filter { $0.isOpen && (missing[$0.id] ?? .distantPast) > now }.sorted { $0.dueDate < $1.dueDate }
     }
 
     private var plansToUpdateCount: Int {
@@ -109,7 +122,18 @@ struct ReminderSettingsView: View {
         "\(offset == 0 ? "当天" : "提前\(offset)天") \(String(format: "%02d:%02d", hour, minute))"
     }
 
+    private var refreshDates: [Date] {
+        let times = (upcoming ?? []).map(\.fireDate) + Array((latestReport?.missingDueDays ?? [:]).values)
+        return [.distantPast] + times.sorted()
+    }
+
     var body: some View {
+        TimelineView(.explicit(refreshDates)) { _ in
+            settingsForm
+        }
+    }
+
+    private var settingsForm: some View {
         Form {
             permissionSection
             upcomingSection
@@ -118,26 +142,31 @@ struct ReminderSettingsView: View {
             privacySection
             Section {
                 DisclosureGroup("通知快捷操作") {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("长按或下拉通知，可使用以下快捷操作：")
-                        Text("「已还清」：按剩余应还金额记录一笔还款，完成后发送一条可撤销的结果通知。")
-                        Text("「填写金额」：账单出账后，直接在通知中填写本期金额。")
-                        Text("「已办」：将年检、续费等到期事项标记为已办理。")
-                        Text("「1小时后提醒」：1 小时后再次提醒。")
-                        Text("「打开账单」：打开 App 查看该账单。")
-                        Text("快捷操作需设备解锁后使用，不经过 App 应用锁；如需限制，可在系统设置中关闭本 App 的锁屏通知。")
-                            .foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("长按或下拉通知可查看可用操作。")
+                        Text("「记录全额还款」按剩余应还金额记录还款，不会实际扣款。")
+                        Text("「填写金额」可直接录入本期账单金额。")
+                        Text("「标记为已办理」用于确认年检、续费等事项已完成。")
+                        Text("以上操作在设备解锁后即可修改账单，无需通过应用锁。全额还款和办理记录可在结果通知中撤销。若需限制锁屏操作，请在系统设置中关闭本应用的锁屏通知。")
+                            .foregroundStyle(AppStyle.secondary)
+                        Text("「1 小时后提醒」可延后提醒。「打开账单」可进入应用查看详情，仍受应用锁保护。")
                     }
                     .font(.subheadline)
                 }
                 .accessibilityIdentifier("notification.settings.actionsHelp")
             }
         }
+        .appListStyle()
         .navigationTitle("通知")
         .navigationBarTitleDisplayMode(.inline)
         .task {
             await refreshNotificationStatus()
             schedulePreferenceReconcile()
+        }
+        .onChange(of: notificationScheduler.queueRevision) {
+            guard scenePhase == .active else { return }
+            latestReport = notificationScheduler.lastReconcileReport
+            if !isUpdating { Task { await refreshUpcoming() } }
         }
         .onChange(of: scenePhase) { _, phase in
             // 从系统设置回来时更新权限，并重新对账（串行，结束后刷新结果和待发列表），不留打开前的失败结果。
@@ -157,16 +186,16 @@ struct ReminderSettingsView: View {
             Button("同步") { applyDefaultsToExistingPlans() }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("将 \(plansToUpdateCount) 笔账单的最早一次提醒改为\(defaultsText)，其余较晚的提醒保留。金额和还款日不变，已不再继续的账单不受影响。")
+            Text("将 \(plansToUpdateCount) 笔账单的首次提醒改为\(defaultsText)，保留更晚的提醒日期，并统一提醒时间。金额和还款日不变，已停用的计划不受影响。")
         }
         .alert(
-            "提示",
+            "同步提醒",
             isPresented: Binding(
                 get: { message != nil },
                 set: { if !$0 { message = nil } }
             )
         ) {
-            Button("好", role: .cancel) {}
+            Button("确定", role: .cancel) {}
         } message: {
             Text(message ?? "")
         }
@@ -177,45 +206,32 @@ struct ReminderSettingsView: View {
     private var permissionSection: some View {
         Section {
             HStack(alignment: .top, spacing: 12) {
-                Image(systemName: statusSymbol)
-                    .font(.title2)
-                    .foregroundStyle(statusTint)
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 4) {
+                AppIconTile(statusSymbol, color: statusTint, size: 40)
+                VStack(alignment: .leading, spacing: 6) {
                     Text(statusHeadline)
-                        .font(.headline)
+                        .font(.title3.weight(.semibold))
+                        .foregroundStyle(AppStyle.ink)
                         .accessibilityIdentifier(notificationStatus == .denied
                             ? "settings.notification.denied"
                             : "settings.notification.status")
                     Text(statusDetail)
                         .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                        .foregroundStyle(AppStyle.secondary)
                         .accessibilityIdentifier("notification.settings.nextSummary")
                 }
             }
-            .padding(.vertical, 4)
+            .padding(.vertical, 6)
 
             switch notificationStatus {
             case .notDetermined:
-                Button {
-                    enableNotifications()
-                } label: {
-                    Text("开启通知").frame(maxWidth: .infinity, minHeight: 36)
-                }
-                .buttonStyle(.borderedProminent)
-                .accessibilityIdentifier("settings.notification.enable")
-                .lineLimit(1)
-                .minimumScaleFactor(0.5)
+                Button("开启通知") { enableNotifications() }
+                    .buttonStyle(PrimaryButtonStyle())
+                    .accessibilityIdentifier("settings.notification.enable")
             case .denied:
-                Button {
-                    openNotificationSettings()
-                } label: {
-                    Text("前往设置").frame(maxWidth: .infinity, minHeight: 36)
-                }
-                .buttonStyle(.borderedProminent)
-                .accessibilityIdentifier("settings.notification.openSystemSettings")
-                .lineLimit(1)
-                .minimumScaleFactor(0.5)
+                Button("前往设置") { openNotificationSettings() }
+                    .buttonStyle(PrimaryButtonStyle())
+                    .accessibilityIdentifier("settings.notification.openSystemSettings")
             default:
                 EmptyView()
             }
@@ -227,7 +243,7 @@ struct ReminderSettingsView: View {
                     LabeledContent {
                         Text("前往设置")
                     } label: {
-                        Text("横幅已关闭，提醒不会弹出")
+                        Text("通知横幅已关闭")
                             .foregroundStyle(AppStatusColor.soon)
                     }
                 }
@@ -242,10 +258,10 @@ struct ReminderSettingsView: View {
                         Text("前往设置")
                     } label: {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("App 图标角标").foregroundStyle(.primary)
-                            Text("开启后，App 图标将显示逾期及今日到期的账单数量。")
+                            Text("应用角标未开启").foregroundStyle(AppStyle.ink)
+                            Text("角标显示逾期和今日到期的未结账单数。")
                                 .font(.footnote)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(AppStyle.secondary)
                         }
                     }
                 }
@@ -255,7 +271,7 @@ struct ReminderSettingsView: View {
             Button {
                 scheduleTestReminder()
             } label: {
-                Label("发送测试通知", systemImage: "paperplane")
+                Label { Text("发送测试通知") } icon: { AppIcon("send") }
             }
             .disabled(isSchedulingTestReminder)
             .accessibilityIdentifier("settings.notification.test")
@@ -263,28 +279,26 @@ struct ReminderSettingsView: View {
             if let testResult {
                 Text(testResult)
                     .font(.subheadline)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(AppStyle.secondary)
                     .accessibilityIdentifier("settings.notification.testResult")
             }
-        } header: {
-            Text("通知状态")
         } footer: {
-            Text("测试通知约 5 秒后送达，显示内容遵循「通知内容」设置；测试通知不包含快捷操作。")
+            Text("测试通知使用当前的显示方式，不含快捷操作。")
         }
     }
 
     private var statusHeadline: String {
         switch notificationStatus {
-        case .provisional, .ephemeral: "通知为临时授权"
+        case .provisional, .ephemeral: "通知已获临时授权"
         default: "通知\(notificationStatus.title)"
         }
     }
 
     private var statusSymbol: String {
         switch notificationStatus {
-        case .denied: "bell.slash.fill"
-        case .notDetermined: "bell.badge"
-        default: alertSetting == .disabled ? "exclamationmark.triangle.fill" : "checkmark.circle.fill"
+        case .denied: "bell-off"
+        case .notDetermined: "bell"
+        default: alertSetting == .disabled ? "triangle-alert" : "bell-ring"
         }
     }
 
@@ -300,46 +314,67 @@ struct ReminderSettingsView: View {
     private var statusDetail: String {
         switch notificationStatus {
         case .denied:
-            return "App 无法发送还款提醒，账单记录不受影响。"
+            return "系统已停用提醒，账单记录不受影响。"
         case .notDetermined:
-            return "开启后，App 将在到期前和到期当天发送提醒。"
+            return "允许通知后，可安排到期前和到期当天的提醒。"
         default:
             guard upcoming != nil else { return "正在读取已安排的提醒…" }
-            guard let next = upcomingRows.first else { return "暂无待发送的提醒" }
-            return "下一条提醒：\(Self.timeText(next.reminder.fireDate)) · \(next.name)"
+            guard let next = upcomingRows.first else { return "专注模式和通知摘要可能影响提醒的显示时间。" }
+            return "下一条提醒：\(Self.timeText(next.reminder.fireDate))"
         }
     }
 
     // MARK: - ② 待发送的提醒
 
     private var upcomingSection: some View {
-        Section {
+        let rows = upcomingRows
+        let missing = missingDueBills
+        return Section {
+            if notificationScheduler.lostSnooze {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("部分延后提醒无法按新设置隐藏信息，已取消。请核对「待办」中的账单。")
+                        .foregroundStyle(AppStatusColor.overdue)
+                    Button("关闭提示") { notificationScheduler.acknowledgeLostSnooze() }
+                        .buttonStyle(.borderless)
+                }
+                .accessibilityIdentifier("notification.settings.lostSnooze")
+            }
             if !notificationStatus.isAuthorized {
-                Text("开启通知后，此处将显示待发送的提醒。")
-                    .foregroundStyle(.secondary)
+                Text("开启通知后可查看待发提醒。")
+                    .foregroundStyle(AppStyle.secondary)
                     .accessibilityIdentifier("notification.settings.next.off")
             } else {
-                Text("已安排 \(scheduledCount) 条（系统上限 60 条）")
-                    .accessibilityIdentifier("notification.settings.scheduledCount")
-                ForEach(Array(upcomingRows.prefix(3).enumerated()), id: \.offset) { _, row in
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(Self.timeText(row.reminder.fireDate))
-                        Text("\(row.name) · \(row.reminder.kind.title)")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                    }
-                    .accessibilityElement(children: .combine)
-                    .accessibilityIdentifier("notification.settings.next")
+                if !missing.isEmpty {
+                    missingDueLink(missing)
                 }
-                if upcoming != nil, upcomingRows.isEmpty {
-                    Text("暂无待发送的提醒")
-                        .foregroundStyle(.secondary)
+                if upcoming != nil {
+                    Text(rows.contains(where: { $0.reminder.kind == .snoozed })
+                         ? "已安排 \(rows.count) 条（含延后提醒，常规提醒上限 60 条）"
+                         : "已安排 \(rows.count) 条（本应用上限 60 条）")
+                        .font(.subheadline.weight(.medium))
+                        .monospacedDigit()
+                        .foregroundStyle(AppStyle.secondary)
+                        .accessibilityIdentifier("notification.settings.scheduledCount")
+                }
+                ForEach(Array(rows.prefix(3).enumerated()), id: \.offset) { _, row in
+                    Self.reminderLabel(row.reminder, bill: row.bill)
+                        .accessibilityIdentifier("notification.settings.next")
+                }
+                if !rows.isEmpty {
+                    NavigationLink("查看全部待发提醒") {
+                        ReminderQueuePage(scheduler: notificationScheduler, missingOnly: false)
+                    }
+                    .accessibilityIdentifier("notification.settings.showAll")
+                } else if upcoming != nil {
+                    Text("暂无待发提醒")
+                        .foregroundStyle(AppStyle.secondary)
                         .accessibilityIdentifier("notification.settings.next.empty")
                 }
                 // 只因没授权而失败的旧结果：现在已经授权了，等重新对账的新结果。
                 if let latestReport, !latestReport.failedOnlyForAuthorization {
                     reportText(latestReport)
-                    if !latestReport.isSuccessful || latestReport.isAtCapacity {
+                        .font(.subheadline)
+                    if latestReport.requiresAttention || !missing.isEmpty {
                         Button("重新安排提醒") {
                             schedulePreferenceReconcile()
                         }
@@ -354,10 +389,10 @@ struct ReminderSettingsView: View {
                     }
                     .accessibilityIdentifier("notification.settings.updating")
                 }
-                DisclosureGroup("关于提醒数量上限") {
-                    Text("提醒由系统在本机按时发送，无需联网。系统最多保留 60 条待发送通知，App 优先保证每笔账单至少有一条提醒，再安排重复提醒。长期未打开 App 时，后续提醒可能无法安排，建议每月至少打开一次。专注模式和通知摘要也可能影响提醒的显示。")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
+                DisclosureGroup("提醒数量与送达时间") {
+                    Text("常规待发提醒最多 60 条，优先安排近期到期当天的提醒。名额不足时，应用会在后续刷新时尝试补排。建议每月打开应用核对。\n\n「已安排」表示系统已接受请求。专注模式、通知摘要或系统设置可能影响显示时间。")
+                        .font(.subheadline)
+                        .foregroundStyle(AppStyle.secondary)
                 }
                 .accessibilityIdentifier("notification.settings.learnMore")
             }
@@ -366,24 +401,130 @@ struct ReminderSettingsView: View {
         }
     }
 
+    private func missingDueLink(_ missing: [Bill]) -> some View {
+        NavigationLink {
+            ReminderQueuePage(scheduler: notificationScheduler, missingOnly: true)
+        } label: {
+            Label {
+                Text("\(missing.count) 笔账单未安排到期当天提醒")
+                    .font(.headline)
+            } icon: {
+                AppIcon("triangle-alert")
+            }
+            .foregroundStyle(AppStatusColor.soon)
+        }
+        .accessibilityIdentifier("notification.settings.missingDue")
+    }
+
+    private static func reminderLabel(_ reminder: UpcomingBillReminder, bill: Bill) -> some View {
+        HStack(spacing: 12) {
+            AppIcon("clock", size: 18).foregroundStyle(AppStyle.accent)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(Self.timeText(reminder.fireDate))
+                    .font(.headline)
+                    .monospacedDigit()
+                Text("\(bill.homeName) · \(reminder.kind.title)")
+                    .font(.subheadline)
+                    .foregroundStyle(AppStyle.secondary)
+            }
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    /// 详情页独立观察权限和队列。导航后父页面可能暂停刷新，不能复用进入时的列表。
+    private struct ReminderQueuePage: View {
+        @Environment(\.scenePhase) private var phase
+        @Environment(\.openURL) private var openURL
+        @Query private var bills: [Bill]
+        @ObservedObject var scheduler: NotificationScheduler
+        let missingOnly: Bool
+        @State private var authorization: UNAuthorizationStatus?
+        @State private var reminders: [UpcomingBillReminder] = []
+
+        var body: some View {
+            let missing = scheduler.lastReconcileReport?.missingDueDays ?? [:]
+            let dates = missingOnly ? Array(missing.values) : reminders.map(\.fireDate)
+            TimelineView(.explicit([.distantPast] + dates.sorted())) { _ in
+                List {
+                    if phase != .active || authorization == nil {
+                        ProgressView("正在核对提醒安排")
+                    } else if let authorization, authorization.isAuthorized {
+                        if missingOnly {
+                            let now = Date()
+                            let open = bills.filter { $0.isOpen && (missing[$0.id] ?? .distantPast) > now }
+                            if open.isEmpty { Text("暂无缺少到期当天提醒的账单") }
+                            ForEach(open.sorted { $0.dueDate < $1.dueDate }) { bill in
+                                NavigationLink {
+                                    BillOccurrenceDetailView(bill: bill, notificationScheduler: scheduler)
+                                } label: {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text(bill.homeName).font(.headline)
+                                        Text(AppFormat.dueDate(bill.dueDate) + " 到期")
+                                            .font(.subheadline).foregroundStyle(AppStyle.secondary)
+                                    }
+                                }
+                            }
+                        } else {
+                            let rows = ReminderSettingsView.visibleRows(reminders, bills: bills, authorization: authorization)
+                            if rows.isEmpty { Text("暂无待发提醒").foregroundStyle(AppStyle.secondary) }
+                            ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                                NavigationLink {
+                                    BillOccurrenceDetailView(bill: row.bill, notificationScheduler: scheduler)
+                                } label: {
+                                    ReminderSettingsView.reminderLabel(row.reminder, bill: row.bill)
+                                }
+                                .accessibilityIdentifier("notification.settings.allRow")
+                            }
+                        }
+                    } else {
+                        Text("通知已关闭，无法发送提醒。")
+                            .foregroundStyle(AppStatusColor.overdue)
+                            .accessibilityIdentifier("notification.settings.queue.off")
+                        if let url = URL(string: UIApplication.openNotificationSettingsURLString) {
+                            Button("前往设置") { openURL(url) }
+                        }
+                    }
+                }
+                .appListStyle()
+            }
+            .navigationTitle(missingOnly ? "缺少到期当天提醒" : "全部待发提醒")
+            .task(id: phase == .active ? scheduler.queueRevision : nil) {
+                guard phase == .active else {
+                    authorization = nil
+                    reminders = []
+                    return
+                }
+                let status = await scheduler.authorizationStatus()
+                let requests = status.isAuthorized && !missingOnly ? await scheduler.upcomingBillReminders(limit: 200) : []
+                guard !Task.isCancelled else { return }
+                authorization = status
+                reminders = requests
+            }
+        }
+    }
+
     @ViewBuilder
     private func reportText(_ report: NotificationReconcileReport) -> some View {
         if !report.isSuccessful {
-            Text("部分提醒未能安排，请点击「重新安排提醒」重试。")
+            Text("未能完成提醒更新，请重新安排提醒。")
                 .foregroundStyle(AppStatusColor.overdue)
                 .accessibilityIdentifier("notification.settings.reconcileFailed")
         } else if report.isAtCapacity {
             // 只看 report.isAtCapacity：shouldPresentCapacityWarning 会写 UserDefaults，不能在这里调。
-            Text("受系统 60 条上限限制，近 \(NotificationReconcileReport.nearTermDays) 天内有 \(report.nearTermUncoveredBillCount) 笔账单暂未安排提醒。建议在下方「逾期提醒」中降低提醒频率。")
+            Text("受本应用 60 条上限限制，近 \(NotificationReconcileReport.nearTermDays) 天内有 \(report.nearTermUncoveredBillCount) 笔账单暂未安排提醒或缺少到期当天提醒。请核对下方逾期提醒频率。")
                 .foregroundStyle(AppStatusColor.soon)
                 .accessibilityIdentifier("notification.settings.capacity")
         } else if report.droppedCount > 0 {
-            Text("每笔近期账单均已安排至少一条提醒；另有 \(report.droppedCount) 条重复提醒暂未安排，App 下次打开时将尝试补排。")
-                .foregroundStyle(.secondary)
+            Text("每笔近期账单均已安排至少一条提醒。另有 \(report.droppedCount) 条远期或重复提醒暂未安排，下次打开应用时将尝试补排。")
+                .foregroundStyle(AppStyle.secondary)
                 .accessibilityIdentifier("notification.settings.capacity")
-        } else {
-            Text("所有提醒均已安排。")
-                .foregroundStyle(.secondary)
+        } else if report.unverifiedDeliveryCount > 0 {
+            Text("核对期间有提醒已到预定时间，无法确认是否送达。请查看「待办」。")
+                .foregroundStyle(AppStatusColor.soon)
+                .accessibilityIdentifier("notification.settings.reconcileResult")
+        } else if !notificationScheduler.lostSnooze {
+            Text(report.candidateCount == 0 ? "可在下方设置新账单的默认提醒。" : "本次提醒均已安排，实际显示时间以系统为准。")
+                .foregroundStyle(AppStyle.secondary)
                 .accessibilityIdentifier("notification.settings.reconcileResult")
         }
     }
@@ -401,18 +542,24 @@ struct ReminderSettingsView: View {
             DatePicker("提醒时间", selection: timeBinding, displayedComponents: .hourAndMinute)
                 .accessibilityIdentifier("defaultReminder.time")
             if defaultsEdited, plansToUpdateCount > 0 {
-                Button("将现有 \(plansToUpdateCount) 笔账单同步为：\(defaultsText)") {
+                Button {
                     showsApplyConfirmation = true
+                } label: {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("同步至现有 \(plansToUpdateCount) 笔账单")
+                        Text(defaultsText)
+                            .font(.subheadline)
+                            .monospacedDigit()
+                            .foregroundStyle(AppStyle.secondary)
+                    }
                 }
+                .accessibilityLabel("同步至现有 \(plansToUpdateCount) 笔账单，\(defaultsText)")
                 .accessibilityIdentifier("defaultReminder.applyToExisting")
-                // 按钮文字一行，放不下时缩小字号而不折行。
-                .lineLimit(1)
-                .minimumScaleFactor(0.5)
             }
         } header: {
             Text("默认提醒")
         } footer: {
-            Text("仅对新建账单生效，修改后可同步至现有账单；到期当天会再次提醒。")
+            Text("新建账单使用此设置。选择提前提醒时，也会安排到期当天的提醒。修改后可同步至现有账单。")
         }
     }
 
@@ -438,7 +585,7 @@ struct ReminderSettingsView: View {
         } header: {
             Text("逾期提醒")
         } footer: {
-            Text("不影响到期前的提醒。")
+            Text("此设置不影响到期前和到期当天的提醒。")
         }
     }
 
@@ -456,24 +603,21 @@ struct ReminderSettingsView: View {
             .accessibilityValue(
                 (NotificationPrivacyMode(rawValue: privacyModeRaw) ?? .hideAmount).title
             )
-            VStack(alignment: .leading, spacing: 6) {
-                Text("预览")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
+            HStack(alignment: .top, spacing: 12) {
+                AppIconTile("bell", size: 34)
                 VStack(alignment: .leading, spacing: 4) {
+                    Text("通知预览").font(.footnote).foregroundStyle(AppStyle.secondary)
                     Text(preview.title).font(.headline)
-                    Text(preview.body).font(.subheadline).foregroundStyle(.secondary)
+                    Text(preview.body).font(.subheadline).foregroundStyle(AppStyle.secondary)
                 }
-                .padding(12)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 12))
-                .accessibilityElement(children: .combine)
-                .accessibilityIdentifier("notification.settings.preview")
             }
+            .padding(.vertical, 6)
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier("notification.settings.preview")
         } header: {
             Text("通知内容")
         } footer: {
-            Text("切换为更隐私的方式后，已送达的通知将被清除。")
+            Text("小组件也使用此显示方式。改为隐藏更多信息时，应用会清除通知中心内已送达的本应用通知。")
         }
     }
 
@@ -498,8 +642,7 @@ struct ReminderSettingsView: View {
     }
 
     private func refreshUpcoming() async {
-        upcoming = await notificationScheduler.upcomingBillReminders(limit: 3)
-        scheduledCount = await notificationScheduler.scheduledBillReminderCount()
+        upcoming = await notificationScheduler.upcomingBillReminders(limit: 200)
     }
 
     private func enableNotifications() {
@@ -524,7 +667,7 @@ struct ReminderSettingsView: View {
                 if askedForPermission, isAuthorized { schedulePreferenceReconcile() }
                 guard isAuthorized else {
                     testResult = notificationStatus == .denied
-                        ? "通知已关闭，未安排测试通知。请点击「前往设置」开启通知后重试。"
+                        ? "通知已关闭，未安排测试通知。请在系统设置中开启通知后重试。"
                         : "通知未开启，未安排测试通知。"
                     return
                 }
@@ -533,11 +676,11 @@ struct ReminderSettingsView: View {
                 let isTemporaryAuthorization = notificationStatus == .provisional
                     || notificationStatus == .ephemeral
                 testResult = isTemporaryAuthorization
-                    ? "测试通知已安排，约 5 秒后将静默送达通知中心（无声音、无横幅）。如需正常弹出，请在系统设置中将本 App 的通知改为「立即传送」。"
-                    : "测试通知已安排，约 5 秒后送达。如未显示，请在系统设置中检查本 App 的通知、横幅及专注模式。"
+                    ? "测试通知已安排，预定 5 秒后触发。临时授权下通知可能静默显示，请在通知中心查看。"
+                    : "测试通知已安排，预定 5 秒后触发。如未显示，请检查系统通知设置、横幅和专注模式。"
             } catch {
                 await refreshNotificationStatus()
-                testResult = "测试通知安排失败，请检查通知权限后重试。"
+                testResult = "未能安排测试通知。请检查通知权限，稍后重试。"
             }
         }
     }

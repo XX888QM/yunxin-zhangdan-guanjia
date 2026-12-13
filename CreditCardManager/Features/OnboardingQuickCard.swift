@@ -3,13 +3,13 @@ import SwiftUI
 import UIKit
 import UserNotifications
 
-/// 引导页「添加第一张信用卡」：只问银行、尾号、每月几号还款、每月几号出账，加完告诉用户第一次提醒在什么时候。
+/// 引导页记录首张信用卡，保存后核对首期实际待发提醒。
 struct OnboardingQuickCardSheet: View {
     @Environment(\.modelContext) private var modelContext
     @Environment(\.openURL) private var openURL
     let notificationScheduler: NotificationScheduler
     let requestsSystemPermission: Bool
-    /// 卡已存入数据库（还没点「进入首页」）时调用。
+    /// 卡已存入数据库（还没点「查看待办」）时调用。
     var onSaved: () -> Void = {}
     let onFinish: () -> Void
 
@@ -19,19 +19,20 @@ struct OnboardingQuickCardSheet: View {
     @State private var statementDay = 0
     @State private var errorMessage: String?
     @State private var isSaving = false
-    /// 保存成功后的完成页内容：提醒结果和第一次提醒的说法（只有 `.scheduled` 才有）。
+    /// 存库和对账成功后，再核对系统里本期的待发提醒。
     @State private var saved: (outcome: ReminderOutcome, reminderText: String?)?
 
     enum ReminderOutcome: Equatable {
         case notificationsOff
         case failed
-        case scheduled
+        case reconciled
+        case noReminder
     }
 
     /// 完成页只在提醒真的排上时写「首次提醒」；通知没开或已授权但对账失败都要如实说明。
     static func reminderOutcome(_ report: NotificationReconcileReport, isAuthorized: Bool) -> ReminderOutcome {
         if report.failedOnlyForAuthorization || !isAuthorized { return .notificationsOff }
-        return report.isSuccessful ? .scheduled : .failed
+        return report.isSuccessful ? .reconciled : .failed
     }
     @FocusState private var isTyping: Bool
 
@@ -40,29 +41,35 @@ struct OnboardingQuickCardSheet: View {
             Form {
                 if let saved {
                     Section {
-                        Label("已添加 \(cardTitle)", systemImage: "checkmark.circle.fill")
-                            .foregroundStyle(AppStatusColor.paid)
+                        HStack(spacing: 14) {
+                            AppIconTile("circle-check", color: AppStatusColor.paid, size: 46)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(cardTitle).font(.headline).foregroundStyle(AppStyle.ink)
+                                Text("信用卡已添加").font(.subheadline).foregroundStyle(AppStatusColor.paid)
+                            }
+                        }
+                        .padding(.vertical, 8)
                         if saved.outcome == .notificationsOff {
                             // 点了「不允许」：一条都不会发，不能再写「第一次提醒」。
-                            Text("通知未开启，到期时无法提醒；可在「我的」→「通知」打开")
+                            Text("通知权限未开启，无法发送还款提醒。")
                                 .foregroundStyle(AppStatusColor.overdue)
                                 .accessibilityIdentifier("onboarding.quick.notificationsOff")
-                            Button("前往设置开启通知") {
+                            Button("前往系统设置") {
                                 guard let url = URL(string: UIApplication.openNotificationSettingsURLString) else { return }
                                 openURL(url)
                             }
                             .accessibilityIdentifier("onboarding.quick.openSystemSettings")
                         } else if saved.outcome == .failed {
-                            // 已授权但对账失败：系统里没有待发提醒，不能再写「首次提醒」。
-                            Text("提醒未能安排，请稍后在「我的」→「通知」中点「重新安排提醒」。")
+                            Text("提醒未能全部安排。请前往「我的 → 通知」重新安排提醒。")
                                 .foregroundStyle(AppStatusColor.overdue)
                                 .accessibilityIdentifier("onboarding.quick.reminderFailed")
                         } else {
                             if let reminderText = saved.reminderText {
                                 Text(reminderText)
-                                    .accessibilityIdentifier("onboarding.quick.firstReminder")
+                                    .accessibilityIdentifier(saved.outcome == .noReminder
+                                        ? "onboarding.quick.noReminder" : "onboarding.quick.firstReminder")
                             }
-                            Text("还款日当天将再次提醒。其他账单可在「账单」中添加。")
+                            Text("可在「我的 → 通知」查看待发提醒。")
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
                         }
@@ -83,11 +90,13 @@ struct OnboardingQuickCardSheet: View {
                             .accessibilityIdentifier("onboarding.quick.dueDay")
                         DayOfMonthPicker(title: "账单日", noneLabel: "未设置", day: $statementDay)
                             .accessibilityIdentifier("onboarding.quick.statementDay")
+                    } header: {
+                        Text("每月还款安排")
                     } footer: {
                         // 没填出账日就不会有「填金额」提醒，页脚不能许诺。
                         Text(statementDay > 0
-                             ? "账单日当天将提醒填写本期金额。以上设置可随时修改。"
-                             : "还款日前将按时提醒，金额可稍后填写。以上设置可随时修改。")
+                             ? "出账后将按设置提醒填写本期金额。"
+                             : "账单日为选填项，可在出账后补充本期金额。")
                     }
                     if let errorMessage {
                         Text(errorMessage)
@@ -97,12 +106,13 @@ struct OnboardingQuickCardSheet: View {
                     }
                 }
             }
+            .appListStyle()
             .navigationTitle(saved == nil ? "添加信用卡" : "添加完成")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 if saved == nil {
                     ToolbarItem(placement: .cancellationAction) {
-                        Button("跳过") { onFinish() }
+                        Button("暂不添加") { onFinish() }
                             .disabled(isSaving)
                             .accessibilityIdentifier("onboarding.quick.skip")
                     }
@@ -112,7 +122,7 @@ struct OnboardingQuickCardSheet: View {
                     Button("完成") { isTyping = false }
                     // 打字时底部按钮会被键盘挡住，这里同一个标识的保存按钮顶上。
                     if saved == nil {
-                        Button(isSaving ? "正在保存…" : "保存") { save() }
+                        Button(isSaving ? "正在保存…" : "保存信用卡") { save() }
                             .fontWeight(.semibold)
                             .disabled(isSaving)
                             .accessibilityIdentifier("onboarding.quick.save")
@@ -124,30 +134,30 @@ struct OnboardingQuickCardSheet: View {
                 if !isTyping { bottomBar }
             }
         }
-        // 加完卡后只能点「进入首页」完成引导；下滑关掉会回到引导页，再点加卡就会重复建一张。
+        // 加完卡后只能点「查看待办」完成引导；下滑关掉会回到引导页，再点加卡就会重复建一张。
         .interactiveDismissDisabled(isSaving || saved != nil)
     }
 
     private var bottomBar: some View {
         VStack(spacing: 8) {
             if saved == nil {
-                Text("保存后系统将请求通知权限，请选择「允许」，否则无法收到提醒")
+                Text("保存后可授权发送通知，以接收还款提醒。")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
-                Button(isSaving ? "正在保存…" : "保存") { save() }
+                Button(isSaving ? "正在保存…" : "保存信用卡") { save() }
                     .buttonStyle(PrimaryButtonStyle())
                     .disabled(isSaving)
                     .accessibilityIdentifier("onboarding.quick.save")
             } else {
-                Button("进入首页") { onFinish() }
+                Button("查看待办") { onFinish() }
                     .buttonStyle(PrimaryButtonStyle())
                     .accessibilityIdentifier("onboarding.quick.done")
             }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
-        .background(Color(.systemGroupedBackground))
+        .background(.bar)
     }
 
     private var cardTitle: String {
@@ -212,14 +222,12 @@ struct OnboardingQuickCardSheet: View {
             let report = await NotificationCoordinator(modelContext: modelContext, scheduler: notificationScheduler).reconcile()
             let isAuthorized = await notificationScheduler.authorizationStatus().isAuthorized
             let outcome = Self.reminderOutcome(report, isAuthorized: isAuthorized)
-            guard outcome == .scheduled else {
+            guard outcome == .reconciled else {
                 saved = (outcome, nil)
                 return
             }
-            let reminderText = notificationScheduler.firstReminderDate(for: plan).map { first in
-                NotificationScheduler.firstReminderText(first, due: plan.bills.map(\.dueDate).min() ?? firstDue)
-            }
-            saved = (.scheduled, reminderText)
+            let receipt = await notificationScheduler.firstReminderReceipt(for: plan, report: report)
+            saved = (receipt.scheduled ? .reconciled : .noReminder, receipt.text)
         }
     }
 }
