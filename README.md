@@ -87,6 +87,11 @@ xcodebuild build \
 ## 文档
 
 - `docs/DEVELOPMENT.md`：构建、测试与开发约定
-- `docs/APP_STORE_REVIEW.md`：审核说明
-- `docs/RELEASE_CHECKLIST.md`：发版检查清单
-- `docs/MIGRATION_REHEARSAL_1.1.0.md`：历史工作版本 1.0.1→1.1.0 的 Schema V2 迁移彩排记录
+
+## 许可证
+
+Required Notice: Copyright (c) 2026 XX888QM (https://github.com/XX888QM/yunxin-zhangdan-guanjia)
+
+源代码公开，禁止商用。代码使用 [PolyForm Noncommercial 1.0.0 许可证](LICENSE)：可以为非商业目的使用、修改和分发，不得用于商业用途；分发时须附上许可证和上面的版权声明。界面图标来自 Lucide，许可证见 `CreditCardManager/Resources/Lucide-LICENSE.txt`。
+
+“云鑫账单管家”的名称和应用图标不在授权范围内。自行构建或发布时，请换成自己的名称、图标、Bundle ID、App Group 和开发团队。

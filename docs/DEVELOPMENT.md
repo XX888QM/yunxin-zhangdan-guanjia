@@ -178,7 +178,7 @@ CreditCardManager/
 CreditCardManagerWidget/  桌面小组件（只读 App Group 快照）
 CreditCardManagerTests/     规则、持久化、通知和会话单元测试
 CreditCardManagerUITests/   端到端 UI 流程测试
-docs/                      产品、开发、审核和测试文档
+docs/                      开发文档
 project.yml                XcodeGen 工程定义
 ```
 
