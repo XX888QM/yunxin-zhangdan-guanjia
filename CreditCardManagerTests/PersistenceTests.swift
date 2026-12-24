@@ -168,6 +168,104 @@ final class PersistenceTests: XCTestCase {
         XCTAssertTrue(survivingIDs.contains(pastUnpaidID), "今天及以前的未还账单（逾期欠款）绝不能被对账删除")
     }
 
+    func testAppCalendarAlwaysUsesBeijingTime() {
+        XCTAssertEqual(Calendar.current.timeZone.identifier, BeijingTime.zone.identifier)
+    }
+
+    @MainActor
+    func testDatesSavedInAnotherTimeZoneKeepTheirDayAfterReconcileAndRestore() throws {
+        var beijing = Calendar(identifier: .gregorian)
+        beijing.timeZone = BeijingTime.zone
+        func day(_ date: Date, in calendar: Calendar) -> DateComponents {
+            calendar.dateComponents([.year, .month, .day], from: date)
+        }
+
+        for identifier in ["Asia/Tokyo", "Pacific/Auckland", "Asia/Bangkok", "Europe/London", "America/Los_Angeles"] {
+            let zone = try XCTUnwrap(TimeZone(identifier: identifier))
+            var local = Calendar(identifier: .gregorian)
+            local.timeZone = zone
+            let container = try ModelContainer(
+                for: CreditCard.self, Bill.self, BillPlan.self, PaymentRecord.self,
+                configurations: ModelConfiguration(isStoredInMemoryOnly: true)
+            )
+            let context = container.mainContext
+            let now = try XCTUnwrap(local.date(from: DateComponents(year: 2026, month: 12, day: 20, hour: 12)))
+            let plan = BillPlan(
+                title: "房贷", kind: .life, category: .mortgage, amountMode: .fixed, fixedAmount: 6500,
+                startDate: try XCTUnwrap(local.date(from: DateComponents(year: 2026, month: 11, day: 25))),
+                recurrenceUnit: .month, recurrenceInterval: 1
+            )
+            context.insert(plan)
+            try BillPlanCoordinator(modelContext: context, calendar: local, now: { now }).installNewPlan(plan, asOf: now)
+            let paid = try XCTUnwrap(plan.bills.min { $0.dueDate < $1.dueDate })
+            let paidAt = try XCTUnwrap(local.date(from: DateComponents(year: 2026, month: 11, day: 24)))
+            context.insert(PaymentRecord(amount: 6500, paidAt: paidAt, source: .manual, bill: paid))
+            paid.paidAmount = 6500
+            try context.save()
+
+            let start = day(plan.startDate, in: local)
+            let due = Dictionary(uniqueKeysWithValues: plan.bills.map { ($0.id, day($0.dueDate, in: local)) })
+            let scheduled = Dictionary(uniqueKeysWithValues: plan.bills.map { ($0.id, day($0.scheduledDueDate, in: local)) })
+            let month = Dictionary(uniqueKeysWithValues: plan.bills.map { ($0.id, day($0.billingMonth, in: local)) })
+            let backup = try BillBackupService.exportData(modelContext: context, now: now)
+
+            let coordinator = BillPlanCoordinator(
+                modelContext: context, calendar: beijing, now: { now }, systemTimeZone: zone
+            )
+            try coordinator.reconcile()
+            try coordinator.reconcile()
+
+            XCTAssertEqual(day(plan.startDate, in: beijing), start, identifier)
+            XCTAssertEqual(plan.bills.count, due.count, identifier)
+            for bill in plan.bills {
+                XCTAssertEqual(day(bill.dueDate, in: beijing), due[bill.id], identifier)
+                XCTAssertEqual(day(bill.scheduledDueDate, in: beijing), scheduled[bill.id], identifier)
+                XCTAssertEqual(day(bill.billingMonth, in: beijing), month[bill.id], identifier)
+            }
+            XCTAssertEqual(
+                try XCTUnwrap(paid.payments.first?.paidAt), beijing.date(from: DateComponents(year: 2026, month: 11, day: 24)),
+                identifier
+            )
+
+            let restored = try BillBackupService.decode(backup, systemTimeZone: zone)
+            let record = try XCTUnwrap(restored.plans.first)
+            XCTAssertEqual(day(record.startDate, in: beijing), start, identifier)
+            for bill in record.bills {
+                XCTAssertEqual(day(bill.dueDate, in: beijing), due[bill.id], identifier)
+                XCTAssertEqual(try day(XCTUnwrap(bill.scheduledDueDate), in: beijing), scheduled[bill.id], identifier)
+            }
+            XCTAssertEqual(try BillBackupService.preflight(restored, modelContext: context).existing, record.bills.count + 1)
+        }
+    }
+
+    @MainActor
+    func testDatesSavedInBeijingAreUntouchedWhileTravelling() throws {
+        let container = try ModelContainer(
+            for: CreditCard.self, Bill.self, BillPlan.self, PaymentRecord.self,
+            configurations: ModelConfiguration(isStoredInMemoryOnly: true)
+        )
+        let context = container.mainContext
+        var beijing = Calendar(identifier: .gregorian)
+        beijing.timeZone = BeijingTime.zone
+        let now = try XCTUnwrap(beijing.date(from: DateComponents(year: 2026, month: 12, day: 20, hour: 12)))
+        let plan = BillPlan(
+            title: "房贷", kind: .life, category: .mortgage, amountMode: .fixed, fixedAmount: 6500,
+            startDate: try XCTUnwrap(beijing.date(from: DateComponents(year: 2026, month: 12, day: 25))),
+            recurrenceUnit: .month, recurrenceInterval: 1
+        )
+        context.insert(plan)
+        try BillPlanCoordinator(modelContext: context, calendar: beijing, now: { now }).installNewPlan(plan, asOf: now)
+        let dates = plan.bills.map(\.dueDate).sorted()
+
+        for identifier in ["Asia/Bangkok", "Europe/London", "Asia/Tokyo"] {
+            try BillPlanCoordinator(
+                modelContext: context, calendar: beijing, now: { now },
+                systemTimeZone: try XCTUnwrap(TimeZone(identifier: identifier))
+            ).reconcile()
+            XCTAssertEqual(plan.bills.map(\.dueDate).sorted(), dates, identifier)
+        }
+    }
+
     @MainActor
     func testBackupRoundTripPreservesLegacyCreditCardBillIdentity() throws {
         let source = try ModelContainer(
@@ -320,7 +418,7 @@ final class PersistenceTests: XCTestCase {
             XCTAssertEqual(snapshotIDs, [bill.id])
             XCTAssertEqual(center.addedRequestCount > 0, !fail)
             XCTAssertTrue(result.contains("已恢复 1 条记录"))
-            XCTAssertTrue(result.contains("未能补齐账期"))
+            XCTAssertTrue(result.contains("以后各期未能更新"))
             XCTAssertEqual(result.contains("提醒未能更新"), fail)
         }
     }
@@ -1592,6 +1690,327 @@ final class PersistenceTests: XCTestCase {
     }
 
     @MainActor
+    func testClearingAllDataForgetsBackupHistoryWithoutRemindingToBackUp() async throws {
+        let suite = "PersistenceTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let container = try ModelContainer(
+            for: CreditCard.self, Bill.self, BillPlan.self, PaymentRecord.self,
+            configurations: ModelConfiguration(isStoredInMemoryOnly: true)
+        )
+        let context = container.mainContext
+        let now = Date()
+        let bill = Bill(
+            billingMonth: now, amount: 100, dueDate: now, createdAt: now.addingTimeInterval(-40 * 86_400), card: nil
+        )
+        context.insert(bill)
+        try context.save()
+        let session = AppSession(defaults: defaults)
+        func remindsToBackUp() throws -> Bool {
+            BackupReminderPolicy.shouldRemind(
+                lastBackupAt: session.lastSuccessfulBackupAt,
+                earliestDataAt: try context.fetch(FetchDescriptor<Bill>()).map(\.createdAt).min(),
+                snoozedUntil: session.backupReminderSnoozedUntil, now: now
+            )
+        }
+        XCTAssertTrue(try remindsToBackUp(), "有老数据又没备份过，本来应该提醒")
+        session.recordSuccessfulBackup(at: now)
+        session.snoozeBackupReminder(until: now.addingTimeInterval(86_400))
+        XCTAssertTrue(session.shouldShowReminderCapacityWarning(uncoveredBillIDs: [bill.id]))
+
+        try await LocalDataDeletion.deleteAll(
+            bills: [bill], plans: [], cards: [], modelContext: context,
+            notificationScheduler: NotificationScheduler(center: PersistenceNotificationCenter())
+        )
+        session.clearBackupHistory()
+
+        XCTAssertNil(session.lastSuccessfulBackupAt)
+        XCTAssertNil(session.backupReminderSnoozedUntil)
+        XCTAssertFalse(try remindsToBackUp(), "账本已空，不能因为备份时间归零就提醒备份")
+        XCTAssertNil(AppSession(defaults: defaults).lastSuccessfulBackupAt, "重新打开后也不能恢复旧的备份时间")
+        XCTAssertEqual(defaults.persistentDomain(forName: suite)?.keys.sorted() ?? [], [])
+    }
+
+    @MainActor
+    func testClearingAllDataResetsSettingsButKeepsAppearanceAndLock() throws {
+        let suite = "PersistenceTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let kept = ["appTheme", "elderModeEnabled", "faceIDEnabled", "hasCompletedOnboarding"]
+        let cleared = [
+            "monthlyBudget", "defaultReminderOffset", "defaultReminderHour", "defaultReminderMinute",
+            "notification.overdueFrequency", "notification.privacyMode",
+            "ratingPrompt.paidCount", "ratingPrompt.firstUseAt", "ratingPrompt.lastRequestAt",
+            "autoBackup.deviceTags"
+        ]
+        for key in kept + cleared { defaults.set(1, forKey: key) }
+
+        LocalDataDeletion.resetSettings(in: defaults)
+
+        XCTAssertEqual(defaults.persistentDomain(forName: suite)?.keys.sorted(), kept.sorted())
+    }
+
+    @MainActor
+    func testClearingRemovesLegacyStoreOnlyWhenAnotherStoreIsInUse() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let legacy = root.appendingPathComponent("app", isDirectory: true)
+        let shared = root.appendingPathComponent("group", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        for directory in [legacy, shared] {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            for name in ["default.store", "default.store-wal", "default.store-shm", "other.txt"] {
+                try Data(name.utf8).write(to: directory.appendingPathComponent(name))
+            }
+        }
+        func names(in directory: URL) throws -> [String] {
+            try FileManager.default.contentsOfDirectory(atPath: directory.path).sorted()
+        }
+        let everything = try names(in: legacy)
+
+        let unsure = [
+            nil,
+            legacy.appendingPathComponent("default.store"),
+            shared.appendingPathComponent("missing/default.store"),
+            URL(fileURLWithPath: "/dev/null")
+        ]
+        for activeStore in unsure {
+            try LocalDataDeletion.removeLegacyStore(activeStore: activeStore, legacyDirectory: legacy)
+            XCTAssertEqual(try names(in: legacy), everything, "拿不准就不删：\(String(describing: activeStore))")
+        }
+
+        try LocalDataDeletion.removeLegacyStore(
+            activeStore: shared.appendingPathComponent("default.store"), legacyDirectory: legacy
+        )
+        XCTAssertEqual(try names(in: legacy), ["other.txt"])
+        XCTAssertEqual(try names(in: shared), everything, "正在用的数据库不能动")
+    }
+
+    @MainActor
+    func testClearingFinishesWithoutWaitingForNotificationCleanup() async throws {
+        let container = try ModelContainer(
+            for: CreditCard.self, Bill.self, BillPlan.self, PaymentRecord.self,
+            configurations: ModelConfiguration(isStoredInMemoryOnly: true)
+        )
+        let context = container.mainContext
+        let bill = Bill(billingMonth: Date(), amount: 100, dueDate: Date(), card: nil)
+        context.insert(bill)
+        try context.save()
+        let center = OrderedNotificationCenterClient(pendingBillIDs: [bill.id])
+        center.isStalled = true
+        let scheduler = NotificationScheduler(center: center)
+
+        let clearing = Task {
+            try await LocalDataDeletion.deleteAll(
+                bills: [bill], plans: [], cards: [], modelContext: context, notificationScheduler: scheduler
+            ) { center.events.append("结果") }
+            center.events.append("通知清理完")
+        }
+        for _ in 0..<100 where !center.events.contains("结果") { try await Task.sleep(for: .milliseconds(20)) }
+
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<Bill>()), 0)
+        XCTAssertEqual(center.events.first, "结果", "先给出结果，再清理通知")
+        XCTAssertFalse(center.events.contains("通知清理完"), "系统通知没有回应时，也不能挡住结果")
+        center.isStalled = false
+        try await clearing.value
+        XCTAssertTrue(center.pending.isEmpty)
+    }
+
+    @MainActor
+    func testNewerBackupAfterOlderOneReportsDifferencesInsteadOfNothingNew() throws {
+        func makeContainer() throws -> ModelContainer {
+            try ModelContainer(
+                for: CreditCard.self, Bill.self, BillPlan.self, PaymentRecord.self,
+                configurations: ModelConfiguration(isStoredInMemoryOnly: true)
+            )
+        }
+        let monday = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-12-21T00:05:00Z"))
+        let tuesday = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-12-21T16:30:00Z"))
+        let oldPhone = try makeContainer(), newPhone = try makeContainer()
+        let bills = (0..<5).map { Bill(billingMonth: monday, amount: 100.05, dueDate: monday, title: "账单\($0)", card: nil) }
+        bills[1].amount = 0
+        bills[1].amountPending = true
+        bills.forEach(oldPhone.mainContext.insert)
+        try oldPhone.mainContext.save()
+        let older = try BillBackupService.decode(
+            BillBackupService.exportData(modelContext: oldPhone.mainContext, now: monday)
+        )
+        _ = try PaymentRecordCoordinator(modelContext: oldPhone.mainContext).add(to: bills[0], amount: 40, paidAt: monday)
+        bills[1].amount = 80
+        bills[1].amountPending = false
+        bills[2].isSkipped = true
+        bills[3].completedAt = monday
+        try oldPhone.mainContext.save()
+        let newer = try BillBackupService.decode(
+            BillBackupService.exportData(modelContext: oldPhone.mainContext, now: tuesday)
+        )
+
+        let preview = try BillBackupService.preflight(older, modelContext: newPhone.mainContext)
+        let previewText = BackupSettingsView.restorePreview(older, summary: preview)
+        XCTAssertTrue(previewText.contains("备份时间：12月21日 08:05"), previewText)
+        XCTAssertEqual(try BillBackupService.restore(older, modelContext: newPhone.mainContext), 5)
+
+        let summary = try BillBackupService.restoreWithSummary(newer, modelContext: newPhone.mainContext)
+        XCTAssertEqual(summary, .init(existing: 1, different: 4))
+        let text = BackupSettingsView.nothingToRestore(newer, summary: summary)
+        XCTAssertTrue(text.contains("备份时间：12月22日 00:30"), text)
+        XCTAssertTrue(text.contains("有 4 期与本机不同，保留本机记录"), text)
+        XCTAssertTrue(text.contains("请先清空全部数据再恢复"), text)
+        XCTAssertFalse(text.contains("没有可恢复的新记录"), text)
+        let kept = try newPhone.mainContext.fetch(FetchDescriptor<Bill>())
+        XCTAssertTrue(kept.allSatisfy { $0.paidAmount == 0 && !$0.isSkipped && $0.completedAt == nil }, "不覆盖本机记录")
+
+        let repeated = try BillBackupService.preflight(older, modelContext: newPhone.mainContext)
+        XCTAssertEqual(repeated, .init(existing: 5))
+        XCTAssertTrue(BackupSettingsView.nothingToRestore(older, summary: repeated).contains("没有可恢复的新记录"))
+    }
+
+    func testLongNoteMessageKeepsBeijingDateAbroad() throws {
+        let due = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-12-24T16:00:00Z"))
+        let message = try XCTUnwrap(BackupError.exportNoteTooLong(billName: "房租", dueDate: due).errorDescription)
+        XCTAssertTrue(message.contains("「房租」2026年12月25日这一期"), message)
+    }
+
+    @MainActor
+    func testBillsLeftBehindByDeletedPlanStillExportAndRestoreIntact() throws {
+        func makeContainer() throws -> ModelContainer {
+            try ModelContainer(
+                for: CreditCard.self, Bill.self, BillPlan.self, PaymentRecord.self,
+                configurations: ModelConfiguration(isStoredInMemoryOnly: true)
+            )
+        }
+        let source = try makeContainer(), target = try makeContainer()
+        let due = Calendar.current.startOfDay(for: Date())
+        let planID = UUID()
+        let unrecorded = Bill(
+            billingMonth: due, amount: 1_200, paidAmount: 500, dueDate: due, note: "尾款", title: "装修尾款",
+            category: .custom, isEdited: true, occurrenceIndex: 0, scheduledDueDate: due,
+            occurrenceKey: Bill.occurrenceKey(planID: planID, index: 0), card: nil
+        )
+        let partlyRecorded = Bill(
+            billingMonth: due, amount: 900, paidAmount: 300, dueDate: due, title: "房贷", category: .mortgage,
+            occurrenceIndex: 5, scheduledDueDate: due, occurrenceKey: Bill.occurrenceKey(planID: planID, index: 5), card: nil
+        )
+        let payment = PaymentRecord(amount: 100, paidAt: due, note: "首笔", bill: partlyRecorded)
+        source.mainContext.insert(unrecorded)
+        source.mainContext.insert(partlyRecorded)
+        source.mainContext.insert(payment)
+        try source.mainContext.save()
+
+        let document = try BillBackupService.decode(
+            BillBackupService.exportData(modelContext: source.mainContext, now: Date())
+        )
+        XCTAssertEqual(try BillBackupService.restore(document, modelContext: target.mainContext), 2)
+
+        let restored = try target.mainContext.fetch(FetchDescriptor<Bill>())
+        let first = try XCTUnwrap(restored.first { $0.id == unrecorded.id })
+        XCTAssertEqual(first.amount, 1_200)
+        XCTAssertEqual(first.paidAmount, 500)
+        XCTAssertEqual(first.dueDate, due)
+        XCTAssertEqual(first.title, "装修尾款")
+        XCTAssertEqual(first.note, "尾款")
+        XCTAssertTrue(first.isEdited)
+        XCTAssertEqual(first.payments.map(\.amount), [500])
+        XCTAssertEqual(first.payments.first?.source, .migratedAggregate)
+        let second = try XCTUnwrap(restored.first { $0.id == partlyRecorded.id })
+        XCTAssertEqual(second.paidAmount, 300)
+        XCTAssertEqual(second.payments.map(\.amount).sorted(), [100, 200])
+        XCTAssertEqual(second.payments.first { $0.id == payment.id }?.note, "首笔")
+        XCTAssertNoThrow(try BillBackupService.exportData(modelContext: target.mainContext, now: Date()))
+        XCTAssertEqual(unrecorded.occurrenceIndex, 0, "导出不改本机数据")
+        XCTAssertTrue(unrecorded.payments.isEmpty, "导出不改本机数据")
+    }
+
+    @MainActor
+    func testDeletingRightAfterRejectedEditRemovesBillFromStore() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let storeURL = directory.appendingPathComponent("default.store")
+        let now = Date()
+        let due = try XCTUnwrap(Calendar.current.date(byAdding: .day, value: 10, to: Calendar.current.startOfDay(for: now)))
+        try autoreleasepool {
+            let container = try openStore(storeURL)
+            let context = container.mainContext
+            let plan = BillPlan(
+                title: "装修尾款", kind: .life, category: .custom, amountMode: .fixed, fixedAmount: 1_200,
+                startDate: due, recurrenceUnit: .none, recurrenceInterval: 1
+            )
+            context.insert(plan)
+            try BillPlanCoordinator(modelContext: context).installNewPlan(plan, asOf: now)
+            _ = try PaymentRecordCoordinator(modelContext: context).add(to: try XCTUnwrap(plan.bills.first), amount: 500, paidAt: now)
+        }
+
+        let container = try openStore(storeURL)
+        let context = container.mainContext
+        let plan = try XCTUnwrap(try context.fetch(FetchDescriptor<BillPlan>()).first)
+        XCTAssertThrowsError(try BillPlanCoordinator(modelContext: context).replaceFutureInstances(
+            for: plan, from: now, applyFields: { $0.fixedAmount = 300 }
+        ), "金额改到已还金额以下应被拒绝")
+        await (try BillPlanDeletion.delete(
+            plan, modelContext: context, notificationScheduler: NotificationScheduler(center: PersistenceNotificationCenter())
+        )).value
+
+        let fresh = try openStore(storeURL)
+        XCTAssertEqual(try fresh.mainContext.fetchCount(FetchDescriptor<BillPlan>()), 0)
+        XCTAssertEqual(try fresh.mainContext.fetchCount(FetchDescriptor<Bill>()), 0, "被拒后马上删除，库里也要真的没了")
+        XCTAssertNoThrow(try BillBackupService.exportData(modelContext: fresh.mainContext, now: now))
+    }
+
+    @MainActor
+    func testAlternatingRejectedEditsKeepBothPlansIntact() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let storeURL = directory.appendingPathComponent("default.store")
+        let now = Date()
+        let start = try XCTUnwrap(Calendar.current.date(
+            byAdding: DateComponents(month: -3, day: 10), to: Calendar.current.startOfDay(for: now)
+        ))
+        try autoreleasepool {
+            let container = try openStore(storeURL)
+            let context = container.mainContext
+            for title in ["房贷", "车贷"] {
+                let plan = BillPlan(
+                    title: title, kind: .life, category: .custom, amountMode: .fixed, fixedAmount: 1_200,
+                    startDate: start, recurrenceUnit: .month, recurrenceInterval: 1
+                )
+                context.insert(plan)
+                try BillPlanCoordinator(modelContext: context).installNewPlan(plan, asOf: now)
+                for index in [0, 1, 5] {
+                    let bill = try XCTUnwrap(plan.bills.first { $0.occurrenceIndex == index })
+                    _ = try PaymentRecordCoordinator(modelContext: context).add(to: bill, amount: 1_200, paidAt: now)
+                }
+            }
+        }
+
+        let container = try openStore(storeURL)
+        let context = container.mainContext
+        let plans = try context.fetch(FetchDescriptor<BillPlan>(sortBy: [SortDescriptor(\.title)]))
+        let coordinator = BillPlanCoordinator(modelContext: context)
+        for plan in [plans[0], plans[1], plans[0]] {
+            XCTAssertThrowsError(try coordinator.replaceFutureInstances(
+                for: plan, from: now, applyFields: { $0.recurrenceInterval = 2 }
+            ), "提前还过的那期与新日期冲突，应被拒绝")
+        }
+        try context.save()
+
+        let fresh = try openStore(storeURL)
+        let bills = try fresh.mainContext.fetch(FetchDescriptor<Bill>())
+        XCTAssertEqual(bills.filter { $0.plan == nil }.count, 0)
+        XCTAssertEqual(bills.filter { $0.paidAmount == 1_200 }.count, 6)
+        XCTAssertEqual(try fresh.mainContext.fetchCount(FetchDescriptor<PaymentRecord>()), 6)
+        XCTAssertNoThrow(try BillBackupService.exportData(modelContext: fresh.mainContext, now: now))
+    }
+
+    @MainActor
+    private func openStore(_ url: URL) throws -> ModelContainer {
+        try ModelContainer(
+            for: Schema(versionedSchema: AppSchemaV5.self), migrationPlan: AppSchemaMigrationPlan.self,
+            configurations: [ModelConfiguration(url: url)]
+        )
+    }
+
+    @MainActor
     func testBillDeletionSavesThenCancelsUUIDBeforeReconcilingRemainingBills() async throws {
         let container = try ModelContainer(
             for: CreditCard.self,
@@ -2274,6 +2693,7 @@ private final class PersistenceNotificationCenter: NotificationCenterClient {
 @MainActor
 private final class OrderedNotificationCenterClient: NotificationCenterClient {
     var events: [String] = []
+    var isStalled = false
     private(set) var pending: [UNNotificationRequest]
     private(set) var removedDeliveredIDs: [String] = []
 
@@ -2316,4 +2736,7 @@ private final class OrderedNotificationCenterClient: NotificationCenterClient {
         pending.removeAll()
     }
     func removeAllDelivered() { events.append("removeAllDelivered") }
+    func setBadgeCount(_ count: Int) async {
+        while isStalled { try? await Task.sleep(for: .milliseconds(20)) }
+    }
 }

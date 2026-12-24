@@ -63,7 +63,7 @@ struct SettingsView: View {
     private var reminderAndDataSection: some View {
         Section {
             NavigationLink {
-                ReminderSettingsView(notificationScheduler: notificationScheduler)
+                ReminderSettingsPage(notificationScheduler: notificationScheduler)
             } label: {
                 HStack(spacing: 14) {
                     AppIconTile("bell", color: AppStyle.accent, size: 40)
@@ -255,31 +255,31 @@ struct PrivacyPolicyView: View {
     var body: some View {
         List {
             Section("数据存储与使用") {
-                Text("不需要注册账号，无服务器。")
-                Text("账单数据默认保存在设备本地（SwiftData）。本应用不会主动上传、分享或销售您的数据。")
-                Text("应用仅处理您主动提供的信息，包括账单名称、金额、已还金额、最低还款额、日期、备注和旧版「帮谁记」中的称呼。")
+                Text("无需注册账号，本应用不设服务器。")
+                Text("账单数据默认保存在本机。本应用不会主动上传、分享或销售您的数据。")
+                Text("应用仅处理您主动提供的信息，包括账单名称、金额、已还金额、最低还款额、日期、备注，以及旧版本中填写过的称呼。")
                 Text("您填写的参考信息可能包括手机号、宽带账号、保单号、收款人、账户尾号和自定义内容。界面会隐藏手机号、宽带账号和保单号等信息的部分字符。")
-                Text("本应用不连接银行、邮箱或短信，不自动获取账单，不执行支付、还款或转账，也不保存完整银行卡号、CVV、密码或验证码。")
+                Text("本应用不连接银行、邮箱或短信，不自动获取账单，不执行支付、还款或转账，也不保存完整银行卡号、卡片安全码、密码或验证码。")
             }
 
             Section("截图识别") {
-                Text("本应用仅使用系统 Vision 在本机识别您选择的图片，不上传或保存图片。")
+                Text("本应用仅在本机识别您选择的图片，不上传或保存图片。")
             }
 
             Section("备份文件与自动备份") {
-                Text("手动导出和自动备份生成的 JSON 文件均未加密，可能包含上述账单和参考信息。自动备份仅写入您选择的文件夹。")
+                Text("手动导出和自动备份的文件均未加密，可能包含上述账单和参考信息。自动备份仅保存到您选择的文件夹。")
                 Text("保存到 iCloud 云盘、邮件或其他服务的文件由相应服务管理。Apple 可能通过 iCloud 将文件同步至您的其他设备。本应用不会自行上传或同步文件。")
             }
 
             Section("应用锁与通知操作") {
-                Text("开启应用锁后，系统使用面容 ID、触控 ID 或设备密码验证身份。生物识别不可用或验证失败时，系统可提供设备密码验证。应用锁不用于支付或联网登录。")
+                Text("开启应用锁后，系统使用面容 ID、触控 ID 或设备密码验证身份。面容 ID 或触控 ID 不可用或验证失败时，可使用设备密码。应用锁不用于支付或联网登录。")
                 Text("设备解锁后，通知中的「记录全额还款」「填写金额」「标记为已办理」可直接修改账单，无需通过应用锁。如需限制锁屏操作，请在系统设置中关闭本应用的锁屏通知。")
             }
 
-            Section("本地通知") {
+            Section("通知") {
                 Text("iOS 在本机安排提醒。逾期后默认每天提醒一次，也可改为每两天一次、每天三次或关闭。专注模式、通知摘要和系统通知设置可能影响显示时间。")
                 Text("通知默认显示账单名称并隐藏金额，也可同时隐藏名称和金额。通知和小组件不会显示单独填写的参考信息。请勿在账单名称中填写卡号、手机号等敏感信息。")
-                Text("修改设置后，应用会更新受影响的提醒。常规待发提醒上限为 60 条，在多笔账单之间分配，优先安排近期到期当天的提醒。")
+                Text("修改设置后，应用会更新受影响的提醒。账单较多时，优先安排近期到期的提醒，其余提醒在后续使用中自动补充。")
             }
 
             Section("分享与反馈") {
@@ -287,7 +287,7 @@ struct PrivacyPolicyView: View {
             }
 
             Section("数据管理") {
-                Text("您可在「我的」中关闭应用锁，在「备份与恢复」中导出或导入备份，也可清空本机的账单数据。")
+                Text("您可在「我的」中关闭应用锁，在「备份与恢复」中导出或恢复备份，也可清空本机的账单数据。")
             }
 
             Section("运营者与联系方式") {
@@ -310,7 +310,8 @@ enum LocalDataDeletion {
         plans: [BillPlan],
         cards: [CreditCard],
         modelContext: ModelContext,
-        notificationScheduler: NotificationScheduler
+        notificationScheduler: NotificationScheduler,
+        afterSave: () -> Void = {}
     ) async throws {
         try await perform(
             billIDs: bills.map(\.id),
@@ -321,7 +322,10 @@ enum LocalDataDeletion {
             },
             save: { try modelContext.save() },
             rollback: { modelContext.rollback() },
-            afterSave: { WidgetSnapshotStore.clear() },
+            afterSave: {
+                WidgetSnapshotStore.clear()
+                afterSave()
+            },
             cancelNotifications: { _ in
                 await notificationScheduler.cancelAll().value
             }
@@ -345,6 +349,28 @@ enum LocalDataDeletion {
         }
         afterSave()
         await cancelNotifications(billIDs)
+    }
+
+    static func resetSettings(in defaults: UserDefaults) {
+        for key in [
+            BudgetPreference.key,
+            ReminderDefaults.offsetKey, ReminderDefaults.hourKey, ReminderDefaults.minuteKey,
+            NotificationPreferences.overdueFrequencyKey, NotificationPreferences.privacyModeKey,
+            RatingPromptPolicy.paidCountKey, RatingPromptPolicy.firstUseKey, RatingPromptPolicy.lastRequestKey,
+            AutoBackupService.deviceTagsKey
+        ] {
+            defaults.removeObject(forKey: key)
+        }
+    }
+
+    static func removeLegacyStore(activeStore: URL?, legacyDirectory: URL = .applicationSupportDirectory) throws {
+        let legacyStore = legacyDirectory.appendingPathComponent("default.store")
+        guard let activeStore, activeStore.lastPathComponent == legacyStore.lastPathComponent,
+              FileManager.default.fileExists(atPath: activeStore.path),
+              activeStore.resolvingSymlinksInPath().path != legacyStore.resolvingSymlinksInPath().path else { return }
+        for path in ["", "-wal", "-shm"].map({ legacyStore.path + $0 }) where FileManager.default.fileExists(atPath: path) {
+            try FileManager.default.removeItem(atPath: path)
+        }
     }
 }
 
@@ -393,7 +419,7 @@ struct InterestFreeReferenceView: View {
                     VStack(alignment: .leading, spacing: 8) {
                         AppIcon("credit-card", size: 26).foregroundStyle(AppStyle.accent)
                         Text("暂无可估算的信用卡").font(.headline)
-                        Text("请打开信用卡账单，选择「修改计划」并填写账单日。")
+                        Text("请打开信用卡账单，选择「修改账单」并填写账单日。")
                             .font(.subheadline)
                             .foregroundStyle(AppStyle.secondary)
                     }

@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import UIKit
 
 /// 自动备份一次的结果；UI 路径一律拿结果，不抛错。
 enum AutoBackupOutcome: Equatable {
@@ -25,6 +26,7 @@ final class AutoBackupService: ObservableObject {
     nonisolated static let folderNameKey = "autoBackup.folderName"
     nonisolated static let lastSuccessAtKey = "autoBackup.lastSuccessAt"
     nonisolated static let lastFailureMessageKey = "autoBackup.lastFailureMessage"
+    nonisolated static let deviceTagsKey = "autoBackup.deviceTags"
 
     nonisolated static let subfolderName = "云鑫账单备份"
     nonisolated static let filePrefix = "云鑫账单备份-"
@@ -36,16 +38,31 @@ final class AutoBackupService: ObservableObject {
 
     var isEnabled: Bool { defaults.data(forKey: Self.bookmarkKey) != nil }
 
+    var deviceTag: String {
+        var tags = defaults.dictionary(forKey: Self.deviceTagsKey) as? [String: String] ?? [:]
+        if let tag = tags[deviceID] { return tag }
+        let tag = String(UUID().uuidString.prefix(6))
+        tags[deviceID] = tag
+        defaults.set(tags, forKey: Self.deviceTagsKey)
+        return tag
+    }
+
     private let defaults: UserDefaults
     private let calendar: Calendar
+    private let deviceID: String
     /// 后台自动备份正在写的文件夹（书签）：同一天的备份写同一个文件，同一文件夹期间不再开始另一次写入，
     /// 免得旧数据晚写完覆盖新备份。换了文件夹则互不影响。
     private var writingBookmark: Data?
 
-    init(defaults: UserDefaults = .standard, calendar: Calendar = .current) {
+    init(
+        defaults: UserDefaults = .standard,
+        calendar: Calendar = .current,
+        deviceID: String = UIDevice.current.identifierForVendor?.uuidString ?? ""
+    ) {
         self.defaults = defaults
         self.calendar = calendar
-        folderDisplayName = defaults.string(forKey: Self.folderNameKey)
+        self.deviceID = deviceID
+        folderDisplayName = Self.displayName(defaults.string(forKey: Self.folderNameKey))
         lastAutoBackupAt = defaults.object(forKey: Self.lastSuccessAtKey) as? Date
         lastFailureMessage = defaults.string(forKey: Self.lastFailureMessageKey)
     }
@@ -96,7 +113,7 @@ final class AutoBackupService: ObservableObject {
         case .failed(let message):
             setFailure(message)
         case .skipped:
-            break
+            setFailure(nil)
         }
         return outcome
     }
@@ -114,13 +131,14 @@ final class AutoBackupService: ObservableObject {
         case let .failure(failed):
             outcome = failed.outcome
         case let .success((folder, data)):
-            let fileName = Self.fileName(for: now, calendar: calendar)
+            let deviceTag = deviceTag
+            let fileName = Self.fileName(for: now, calendar: calendar, deviceTag: deviceTag)
             outcome = await Task.detached(priority: .utility) {
-                Self.write(data: data, fileName: fileName, to: folder)
+                Self.write(data: data, fileName: fileName, deviceTag: deviceTag, to: folder)
             }.value
         }
         // 写的过程中用户换了文件夹：这次结果属于旧位置，不能记成新位置「今天已备份」。
-        guard defaults.data(forKey: Self.bookmarkKey) == writingBookmark else { return outcome }
+        guard defaults.data(forKey: Self.bookmarkKey) == writingBookmark else { return isEnabled ? outcome : .skipped }
         switch outcome {
         case .succeeded:
             setLastSuccess(now)
@@ -128,7 +146,7 @@ final class AutoBackupService: ObservableObject {
         case .failed(let message):
             setFailure(message)
         case .skipped:
-            break
+            setFailure(nil)
         }
         return outcome
     }
@@ -144,9 +162,11 @@ final class AutoBackupService: ObservableObject {
         }
         do {
             return .success((folder, try makeData()))
+        } catch BackupError.emptyAutomaticBackup {
+            return .failure(AutoBackupFailure(.skipped))
         } catch {
             let reason = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-            return .failure(AutoBackupFailure(.failed(message: "备份数据生成失败，未写入文件：\(reason)")))
+            return .failure(AutoBackupFailure(.failed(message: "备份未完成：\(reason)")))
         }
     }
 
@@ -155,11 +175,15 @@ final class AutoBackupService: ObservableObject {
         case let .failure(failed):
             return failed.outcome
         case let .success((folder, data)):
-            return Self.write(data: data, fileName: Self.fileName(for: now, calendar: calendar), to: folder)
+            let deviceTag = deviceTag
+            let fileName = Self.fileName(for: now, calendar: calendar, deviceTag: deviceTag)
+            return Self.write(data: data, fileName: fileName, deviceTag: deviceTag, to: folder)
         }
     }
 
-    private nonisolated static func write(data: Data, fileName: String, to folder: URL) -> AutoBackupOutcome {
+    private nonisolated static func write(
+        data: Data, fileName: String, deviceTag: String, to folder: URL
+    ) -> AutoBackupOutcome {
         let accessing = folder.startAccessingSecurityScopedResource()
         defer { if accessing { folder.stopAccessingSecurityScopedResource() } }
 
@@ -181,7 +205,7 @@ final class AutoBackupService: ObservableObject {
             return .failed(message: Self.writeFailureMessage(error))
         }
         // ponytail: 轮换失败不影响本次备份成功，下次成功时会再清。
-        Self.pruneOldBackups(in: directory, keeping: fileName)
+        Self.pruneOldBackups(in: directory, keeping: fileName, deviceTag: deviceTag)
         return .succeeded(fileName: fileName)
     }
 
@@ -192,7 +216,7 @@ final class AutoBackupService: ObservableObject {
             options: [.withoutUI],
             relativeTo: nil,
             bookmarkDataIsStale: &isStale
-        ) else { return nil }
+        ), !url.pathComponents.contains(".Trash") else { return nil }
         if isStale {
             let accessing = url.startAccessingSecurityScopedResource()
             defer { if accessing { url.stopAccessingSecurityScopedResource() } }
@@ -204,12 +228,12 @@ final class AutoBackupService: ObservableObject {
         return url
     }
 
-    private nonisolated static func pruneOldBackups(in directory: URL, keeping fileName: String) {
+    private nonisolated static func pruneOldBackups(in directory: URL, keeping fileName: String, deviceTag: String) {
         guard let names = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else { return }
         // 时钟回拨后当天文件可能最旧，仍要为本次成功写入保留一个位置。
         // 只轮换普通文件：用户放进来的同名文件夹不能被当成旧备份删掉。
-        let backups = names.filter(Self.isManagedBackupFileName).filter { name in
-            guard name != fileName else { return false }
+        let backups = names.filter { name in
+            guard name != fileName, Self.isManagedBackupFileName(name, deviceTag: deviceTag) else { return false }
             var isDirectory: ObjCBool = false
             return FileManager.default.fileExists(
                 atPath: directory.appendingPathComponent(name).path, isDirectory: &isDirectory
@@ -237,8 +261,12 @@ final class AutoBackupService: ObservableObject {
         if let coordinationError { throw coordinationError }
     }
 
+    private static func displayName(_ name: String?) -> String? {
+        ["File Provider Storage": "我的 iPhone", "com~apple~CloudDocs": "iCloud 云盘"][name ?? ""] ?? name
+    }
+
     private func setFolderName(_ name: String?) {
-        folderDisplayName = name
+        folderDisplayName = Self.displayName(name)
         defaults.set(name, forKey: Self.folderNameKey)
     }
 
@@ -254,16 +282,17 @@ final class AutoBackupService: ObservableObject {
 
     // MARK: - 纯函数
 
-    static func fileName(for date: Date, calendar: Calendar) -> String {
+    static func fileName(for date: Date, calendar: Calendar, deviceTag: String) -> String {
         let parts = calendar.dateComponents([.year, .month, .day], from: date)
         let stamp = String(format: "%04d%02d%02d", parts.year ?? 0, parts.month ?? 0, parts.day ?? 0)
-        return "\(filePrefix)\(stamp).json"
+        return "\(filePrefix)\(stamp)-\(deviceTag).json"
     }
 
     /// 只认本服务写出的文件名：前缀 + 8 位数字 + .json，其余一律不删。
-    nonisolated static func isManagedBackupFileName(_ name: String) -> Bool {
-        guard name.hasPrefix(filePrefix), name.hasSuffix(".json") else { return false }
-        let stamp = name.dropFirst(filePrefix.count).dropLast(".json".count)
+    nonisolated static func isManagedBackupFileName(_ name: String, deviceTag: String) -> Bool {
+        let suffix = "-\(deviceTag).json"
+        guard name.hasPrefix(filePrefix), name.hasSuffix(suffix) else { return false }
+        let stamp = name.dropFirst(filePrefix.count).dropLast(suffix.count)
         return stamp.count == 8 && stamp.allSatisfy { $0.isASCII && $0.isNumber }
     }
 
@@ -281,14 +310,14 @@ final class AutoBackupService: ObservableObject {
         if cocoaCode == CocoaError.fileWriteNoPermission.rawValue
             || cocoaCode == CocoaError.fileReadNoPermission.rawValue
             || posixCode == EACCES || posixCode == EPERM {
-            return "没有写入自动备份文件夹的权限，请重新选择文件夹。"
+            return "没有在自动备份文件夹中保存文件的权限，请重新选择文件夹。"
         }
         if cocoaCode == CocoaError.fileNoSuchFile.rawValue
             || cocoaCode == CocoaError.fileWriteVolumeReadOnly.rawValue
             || posixCode == ENOENT || posixCode == EROFS {
-            return "无法写入自动备份文件夹，可能已被删除或为只读位置，请重新选择文件夹。"
+            return "无法保存到自动备份文件夹，可能已被删除或不允许保存，请重新选择文件夹。"
         }
-        return "自动备份写入失败（\(nsError.domain) \(nsError.code)），请稍后重试或重新选择文件夹。"
+        return "自动备份未完成（错误代码 \(nsError.code)），请稍后重试或重新选择文件夹。"
     }
 }
 

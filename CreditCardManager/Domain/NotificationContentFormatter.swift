@@ -10,7 +10,6 @@ enum NotificationContentFormatter {
         case graceLastDay
         /// 出账日催填。`chase` 为 0 指出账当天，1/3 为第 1、3 天催填。
         case fillAmount(chase: Int)
-        case test
     }
 
     static func content(
@@ -52,8 +51,6 @@ enum NotificationContentFormatter {
             )
         case .fillAmount(let chase):
             return fillAmount(billName: billName, chase: chase, privacy: privacy)
-        case .test:
-            return test(privacy: privacy)
         }
     }
 
@@ -73,17 +70,25 @@ enum NotificationContentFormatter {
         sourceBody: String,
         privacy: NotificationPrivacyMode
     ) -> (title: String, body: String) {
-        guard privacy == .full else {
-            return ("账单提醒", "您有一笔账单待处理，请打开 App 查看。")
+        switch privacy {
+        case .full:
+            return (sourceTitle, sourceBody)
+        case .hideAmount:
+            let body = sourceBody.replacingOccurrences(
+                of: "[，（](待[付缴]¥[0-9.]+|金额待填写?)）?", with: "", options: .regularExpression
+            )
+            if !body.contains("¥") { return (sourceTitle, body) }
+        case .hideNameAndAmount:
+            break
         }
-        return (sourceTitle, sourceBody)
+        return ("账单提醒", "您有一笔账单待处理，请打开应用查看。")
     }
 
     private static func amountPhrase(remaining: Decimal, amountPending: Bool) -> String? {
         if amountPending { return "金额待填" }
         if remaining <= 0 { return nil }
         // 不显示无意义的 ¥0；金额用十进制字符串，避免科学计数
-        return "待缴¥\(NSDecimalNumber(decimal: remaining).stringValue)"
+        return "待付¥\(NSDecimalNumber(decimal: remaining).stringValue)"
     }
 
     /// 锁屏一眼能分清轻重：今天/明天/还有几天。
@@ -119,7 +124,7 @@ enum NotificationContentFormatter {
         case .hideAmount:
             return (title, "\(billName) \(month)月\(day)日到期")
         case .hideNameAndAmount:
-            return ("账单提醒", "您有一笔账单即将到期，请打开 App 查看。")
+            return ("账单提醒", "您有一笔账单即将到期，请打开应用查看。")
         }
     }
 
@@ -135,15 +140,15 @@ enum NotificationContentFormatter {
             let amount = amountPhrase(remaining: remainingAmount, amountPending: amountPending)
             let body: String
             if let amount {
-                body = "\(billName) 已逾期\(days)天（\(amount)），请尽快还款。"
+                body = "\(billName) 已逾期\(days)天（\(amount)），请尽快处理。"
             } else {
-                body = "\(billName) 已逾期\(days)天，请尽快还款。"
+                body = "\(billName) 已逾期\(days)天，请尽快处理。"
             }
             return ("账单已逾期", body)
         case .hideAmount:
-            return ("账单已逾期", "\(billName) 已逾期\(days)天，请尽快还款。")
+            return ("账单已逾期", "\(billName) 已逾期\(days)天，请尽快处理。")
         case .hideNameAndAmount:
-            return ("账单提醒", "您有一笔账单已逾期，请打开 App 查看。")
+            return ("账单提醒", "您有一笔账单已逾期，请打开应用查看。")
         }
     }
 
@@ -157,12 +162,12 @@ enum NotificationContentFormatter {
             if chase == 0 {
                 return ("账单已出账", "\(billName) 本期账单已出，请填写金额。")
             }
-            return ("待填写账单金额", "\(billName) 本期金额尚未填写，请打开 App 填写。")
+            return ("待填写账单金额", "\(billName) 本期金额尚未填写，请打开应用填写。")
         case .hideNameAndAmount:
             if chase == 0 {
-                return ("账单提醒", "您有一笔账单已出账，请打开 App 填写金额。")
+                return ("账单提醒", "您有一笔账单已出账，请打开应用填写金额。")
             }
-            return ("账单提醒", "您有一笔账单金额尚未填写，请打开 App 查看。")
+            return ("账单提醒", "您有一笔账单金额尚未填写，请打开应用查看。")
         }
     }
 
@@ -184,19 +189,8 @@ enum NotificationContentFormatter {
             return (title, "\(name) \(month)月\(day)日到期。")
         case .overdue(let days):
             return ("已逾期", "\(name) 已逾期\(days)天，请尽快办理。")
-        case .graceLastDay, .fillAmount, .test:
-            return ("到期提醒", "\(name) 待办理，请打开 App 查看。")
-        }
-    }
-
-    private static func test(privacy: NotificationPrivacyMode) -> (String, String) {
-        switch privacy {
-        case .full:
-            return ("还款提醒测试", "云鑫账单管家测试提醒，金额示例 ¥100")
-        case .hideAmount:
-            return ("还款提醒测试", "云鑫账单管家测试提醒")
-        case .hideNameAndAmount:
-            return ("账单提醒", "您有一条账单提醒。")
+        case .graceLastDay, .fillAmount:
+            return ("到期提醒", "\(name) 待办理，请打开应用查看。")
         }
     }
 }

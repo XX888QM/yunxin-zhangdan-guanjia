@@ -107,6 +107,54 @@ final class PrivacyShieldWindowController: ObservableObject {
     }
 }
 
+@MainActor
+final class LockScreenWindowController: ObservableObject {
+    nonisolated static let windowLevel = UIWindow.Level(
+        rawValue: PrivacyShieldWindowController.privacyWindowLevel.rawValue - 1
+    )
+
+    @Published private(set) var isShowing = false
+
+    private var window: UIWindow?
+    private var coveredWindows: [UIWindow] = []
+    private weak var coveredKeyWindow: UIWindow?
+
+    func show(_ screen: LockScreenView, on scene: UIWindowScene) {
+        if window?.windowScene !== scene { hide() }
+        if !isShowing { isShowing = true }
+        for covered in scene.windows where covered.windowLevel < Self.windowLevel {
+            covered.endEditing(true)
+            if covered.isKeyWindow { coveredKeyWindow = covered }
+            guard !covered.accessibilityElementsHidden else { continue }
+            covered.accessibilityElementsHidden = true
+            coveredWindows.append(covered)
+        }
+        if let host = window?.rootViewController as? UIHostingController<LockScreenView> {
+            host.rootView = screen
+        } else {
+            let host = UIHostingController(rootView: screen)
+            host.safeAreaRegions = .container
+            let lockWindow = UIWindow(windowScene: scene)
+            lockWindow.windowLevel = Self.windowLevel
+            lockWindow.rootViewController = host
+            window = lockWindow
+        }
+        window?.makeKeyAndVisible()
+    }
+
+    func hide() {
+        guard let window else { return }
+        window.isHidden = true
+        window.rootViewController = nil
+        self.window = nil
+        coveredWindows.forEach { $0.accessibilityElementsHidden = false }
+        coveredWindows = []
+        coveredKeyWindow?.makeKey()
+        UIAccessibility.post(notification: .screenChanged, argument: nil)
+        isShowing = false
+    }
+}
+
 // MARK: - WindowScene 解析（防重复回调）
 
 /// 纯逻辑：同一 scene 只报告一次，切换/脱离才再报。

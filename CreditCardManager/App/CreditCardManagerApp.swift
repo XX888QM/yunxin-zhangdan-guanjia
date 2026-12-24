@@ -99,6 +99,7 @@ struct CreditCardManagerApp: App {
     private let appStorageDefaults: UserDefaults
 
     init() {
+        BeijingTime.useAsDefault()
         let navigation = AppNavigationModel()
         _navigation = State(initialValue: navigation)
 
@@ -145,6 +146,10 @@ struct CreditCardManagerApp: App {
                 authentication = UITestAuthenticationClient(
                     alwaysSucceed: false,
                     sequence: [
+                        .cancelled,
+                        .success,
+                        .cancelled,
+                        .success,
                         .cancelled,
                         .success
                     ]
@@ -243,6 +248,10 @@ struct CreditCardManagerApp: App {
                 actions: BillQuickActions(modelContext: container.mainContext, notificationScheduler: notificationScheduler)
             )
         }
+        notificationScheduler.setOpenBillsProvider {
+            guard let bills = try? dataStore.container?.mainContext.fetch(FetchDescriptor<Bill>()) else { return nil }
+            return bills.filter(NotificationCoordinator.needsReminder).map(BillReminderSnapshot.init(bill:))
+        }
         NotificationScheduler.installForegroundPresentation()
         requestsSystemPermission = !isUITesting
 
@@ -310,6 +319,8 @@ struct CreditCardManagerApp: App {
                 }
             }
             .defaultAppStorage(appStorageDefaults)
+            .environment(\.timeZone, BeijingTime.zone)
+            .environment(\.calendar, .current)
             .onOpenURL { url in
                 guard let route = AppRoute.parse(url: url) else { return }
                 navigation.handle(route)
@@ -655,7 +666,7 @@ private struct DataStoreFailureView: View {
 
     private var content: some View {
         ContentUnavailableView {
-            Label { Text("无法打开本地数据") } icon: {
+            Label { Text("无法打开账单数据") } icon: {
                 AppIconTile("shield-alert", color: AppStatusColor.soon, size: 64)
             }
                 .accessibilityIdentifier("store.failure.title")
@@ -665,6 +676,7 @@ private struct DataStoreFailureView: View {
         } actions: {
             Button("重新打开账单", action: retry)
                 .buttonStyle(.borderedProminent)
+                .tint(AppStyle.buttonFill)
                 .accessibilityIdentifier("store.failure.retry")
         }
     }
@@ -672,11 +684,11 @@ private struct DataStoreFailureView: View {
     private var message: String {
         switch failure?.kind {
         case .migrationFailed:
-            "本地数据升级失败，原数据已保留。请勿卸载应用，稍后重试。"
+            "账单数据升级失败，原数据已保留。请勿卸载应用，稍后重试。"
         case .insufficientStorage:
             "设备储存空间不足，原数据已保留。请释放空间后重试。"
         case .unknownDatabase, nil:
-            "本地数据库暂时无法打开，原数据已保留。请稍后重试。"
+            "账单数据暂时无法打开，原数据已保留。请稍后重试。"
         }
     }
 }

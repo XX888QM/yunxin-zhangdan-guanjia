@@ -1,3 +1,4 @@
+import UIKit
 import XCTest
 @testable import CreditCardManager
 
@@ -195,6 +196,188 @@ final class BillTextParserTests: XCTestCase {
     func testPreviousStatementAmountIsIgnored() {
         let r = parse("上期账单金额 1,000.00 元，本期应还 2,000.00 元")
         XCTAssertEqual(r.statementAmount, amount("2000"))
+    }
+
+    func testAmountsOfOtherPeriodsNeverBecomeThisStatement() {
+        let samples: [(String, String?)] = [
+            ("本期账单金额8,000.00元，最低还款额400.00元，办理分期每期应还款额680.00元", "8000"),
+            ("可分期：分6期每期应还金额546.75元。本期账单金额3,280.50元，最低还款164.03元", "3280.50"),
+            ("12月账单3,280.50元，分3期每期应还1,100.20元", nil),
+            ("上月应还金额2,000.00元已还清。本期账单金额3,280.50元", "3280.50"),
+            ("上月账单应还2,000.00元，应还3,280.50元", "3280.50"),
+            ("分期已受理，首期应还金额512.30元，应还3,280.50元", "3280.50"),
+            ("本期账单3,280.50元，下期应还金额546.00元", "3280.50"),
+            ("下月应还金额546.00元，本期账单3,280.50元", "3280.50"),
+            ("您尾号1234卡逾期应还金额800.00元，本期账单金额3,280.50元", "3280.50"),
+            ("您的账单逾期应还800.00元", nil),
+            ("本期账单已还清\n未出账单金额 1,234.56", nil),
+            ("未出账单应还 1,234.56", nil),
+            ("已出账单应还 3,280.50", "3280.50"),
+            ("您信用卡已逾期，应还金额3,280.50元", "3280.50"),
+            ("上月应还\t本期应还\n2,000.00\t3,280.50", "3280.50"),
+            ("本期应还（元）\n每期应还 680.00", nil)
+        ]
+        for (text, expected) in samples {
+            XCTAssertEqual(parse(text).statementAmount, expected.map(amount), text)
+        }
+    }
+
+    func testCountsAndTimesAreNotAmounts() {
+        for text in [
+            "本期应还2笔共3,280.50元", "本期应还 2 笔 共3,280.50元", "本期应还12期", "本期应还（元）\n3天后到期",
+            "本期应还（元）\n9:41\n3,280.50", "应还金额3个月", "应还2张卡", "应还金额1万元", "应还金额1.28万元", "应还金额10%"
+        ] {
+            XCTAssertNil(parse(text).statementAmount, text)
+        }
+        XCTAssertEqual(parse("本期应还3,280.50 笔数2").statementAmount, amount("3280.50"))
+        XCTAssertEqual(parse("本期应还3,280元 共2笔").statementAmount, amount("3280"))
+        XCTAssertEqual(parse("本期应还（元）\n3,280\n.50").statementAmount, amount("3280.50"))
+        XCTAssertEqual(parse("本期应还（元）\n3,280\t.50").statementAmount, amount("3280.50"))
+    }
+
+    func testColumnsPairWithTheValueInTheSameColumnOrStayBlank() {
+        let cases: [(text: String, amount: String?, minimum: String?)] = [
+            ("可用额度（元）\t本期应还（元）\n42,000.00\t3,280.50", "3280.50", nil),
+            ("总欠款\t本期应还\t最低还款\n90,403.52\t3,280.50\t164.03", "3280.50", "164.03"),
+            ("招商银行信用卡\n本期应还\t最低还款\n3,280.50\t164.03", "3280.50", "164.03"),
+            ("3,280.50\t164.03\n本期应还\t最低还款\n\n42,000.00\t11月25日\n可用额度\t到期还款日", "3280.50", "164.03"),
+            ("3,280.50\n本期应还\n164.03\n最低还款", "3280.50", "164.03"),
+            ("招商银行信用卡\n本期应还\n3,280.50\n11月25日", "3280.50", nil),
+            ("可用额度\n42,000.00\n招商银行信用卡\n本期应还\n3,280.50", "3280.50", nil),
+            ("可用额度\n本期应还\n42,000.00\n3,280.50", nil, nil),
+            ("取现额度\n本期应还\n\n42,000.00\t3,280.50", nil, nil),
+            ("58,741.75\t3,280.50\n最低还款\n本期应还\n\n88,348.44\t33,314.75\n总欠款\n取现额度", nil, nil),
+            ("账单详情\n3,280.50\n本期应还\n\n42,000.00\n可用额度", nil, nil),
+            ("信用额度\n\n42,000.00\n本期应还\n\n3,280.50", nil, nil),
+            ("3,280.50\t15,802.39\n52,066.22\t未出账单金额\n本期应还\t总欠款\n\n12,345.67\t88,000.00", nil, nil),
+            ("42,000.00\n本期应还\n¥3,280.50 去还款", nil, nil),
+            ("本期应还\n42,000.00\t3,280.50\t详情", nil, nil)
+        ]
+        for item in cases {
+            let parsed = parse(item.text)
+            XCTAssertEqual(parsed.statementAmount, item.amount.map(amount), item.text)
+            XCTAssertEqual(parsed.minimumPayment, item.minimum.map(amount), item.text)
+        }
+    }
+
+    func testValuesAboveLabelsStayInTheirGroupWhenACellIsNotAnAmount() {
+        let cases: [(text: String, amount: String?, minimum: String?, due: Date?)] = [
+            ("3,280.50\t164.03\t10/08-11/07\n本期应还\t最低还款\t账单周期\n\n42,000.00\t11月25日\t8,848\n可用额度\t还款日\t积分",
+             "3280.50", "164.03", date(2026, 11, 25)),
+            ("3,280.50\t14天后\n本期应还\t还款日\n\n42,000.00\t50,000.00\n可用额度\t信用额度", "3280.50", nil, nil),
+            ("3,280.50\t12笔\n本期应还（元）\t本期交易\n\n42,000.00\t50,000.00\n可用额度（元）\t总额度（元）", "3280.50", nil, nil),
+            ("3,280.50\t18.25%\n应还金额\t年化利率\n\n11,280.50\t11月25日\n全部待还\t还款日", "3280.50", nil, date(2026, 11, 25)),
+            ("1.28万\t14天后\n本期应还\t还款日\n\n42,000.00\t11月28日\n可用额度\t额度到期", nil, nil, nil),
+            ("已还清\n本期应还\n\n42,000.00\n可用额度", nil, nil, nil),
+            ("可用额度\t剩余天数\n42,000.00\t14天后\n本期应还\t还款日\n3,280.50\t11月25日", "3280.50", nil, date(2026, 11, 25)),
+            ("优惠券\t立减金\n\n3张\t100.00\n应还本金\t本期应还\n\n2,000.00\t3,280.50", "3280.50", nil, nil)
+        ]
+        for item in cases {
+            let parsed = parse(item.text)
+            XCTAssertEqual(parsed.statementAmount, item.amount.map(amount), item.text)
+            XCTAssertEqual(parsed.minimumPayment, item.minimum.map(amount), item.text)
+            XCTAssertEqual(parsed.dueDate, item.due, item.text)
+        }
+    }
+
+    func testGenericAmountNamesCountOnlyWithoutAnotherWordInFront() {
+        for name in [
+            "每月应还", "剩余待还金额", "全部待还金额", "月应还", "首月应还", "次月应还", "上个月应还", "累计应还",
+            "未出账应还", "分期应还", "剩余分期应还", "每月仅应还", "若仅还最低，剩余应还"
+        ] {
+            XCTAssertNil(parse("您11月账单3,280.50元，还款日11月25日，\(name)292.21元").statementAmount, name)
+            XCTAssertEqual(parse("\(name)292.21元，本期账单金额3,280.50元").statementAmount, amount("3280.50"), name)
+        }
+        for text in [
+            "应还3,280.50元", "11月账单应还总额3,280.50元", "人民币应还款额3,280.50元", "合计应还3,280.50元",
+            "您尾号1234信用卡应还3,280.50元", "本期剩余应还3,280.50元", "第5/36期 应还金额3,280.50元",
+            "于11月8日还款2,000.00元，剩余应还3,280.50元", "11月应还3,280.50元，还款日11月25日，12月应还500.00元",
+            "待还金额11,280.50元，本期账单金额3,280.50元", "本期应还5,000积分可抵50元，应还金额3,280.50元"
+        ] {
+            XCTAssertEqual(parse(text).statementAmount, amount("3280.50"), text)
+        }
+    }
+
+    func testCompletedRepaymentAndCardExpiryAreNotTheDueDate() {
+        for text in [
+            "您尾号1234的信用卡于11月8日还款2,000.00元，剩余应还1,280.50元", "11月08日还款人民币2,000.00元已入账",
+            "您于11月8日还款成功2,000.00元", "您的账单已于11月8日还清", "您的信用卡到期日为2028年6月30日，本期应还1,280.50元"
+        ] {
+            XCTAssertNil(parse(text).dueDate, text)
+            XCTAssertFalse(parse(text).hasDateConflict, text)
+        }
+        for text in [
+            "请于11月25日还款3,280.50元", "应于11月25日前还清", "11月25日之前还款", "请在11/25前完成还款",
+            "账单将于11月25日到期", "于11月8日还款2,000.00元，还款日11月25日"
+        ] {
+            XCTAssertEqual(parse(text).dueDate, date(2026, 11, 25), text)
+        }
+    }
+
+    func testRecognizedBlocksJoinIntoRowsByPosition() {
+        func text(_ blocks: [(String, CGFloat, CGFloat, CGFloat)]) -> String {
+            BillImageTextRecognizer.joinRows(blocks.map {
+                BillImageTextRecognizer.Block(text: $0.0, minX: $0.1, midY: -($0.2 + $0.3) / 2, height: $0.3 - $0.2)
+            })
+        }
+        let valuesAbove = text([
+            ("164.03", 657, 119, 183), ("3,280.50", 80, 120, 194), ("本期应还", 80, 208, 246), ("最低还款", 659, 208, 246),
+            ("11月25日", 648, 349, 427), ("42,000.00", 78, 360, 436), ("可用额度", 80, 444, 486), ("到期还款日", 659, 446, 486)
+        ])
+        XCTAssertEqual(valuesAbove, "3,280.50\t164.03\n本期应还\t最低还款\n\n42,000.00\t11月25日\n可用额度\t到期还款日")
+        XCTAssertEqual(parse(valuesAbove).statementAmount, amount("3280.50"))
+        XCTAssertEqual(parse(valuesAbove).minimumPayment, amount("164.03"))
+        XCTAssertEqual(parse(valuesAbove).dueDate, date(2026, 11, 25))
+
+        let labelsAbove = text([
+            ("账单详情", 486, 197, 260), ("可用额度（元）", 81, 624, 673), ("本期应还（元）", 656, 623, 674),
+            ("3,280.50", 652, 695, 779), ("42,000.00", 74, 698, 781), ("到期还款日11月25日", 78, 858, 910)
+        ])
+        XCTAssertEqual(labelsAbove, "账单详情\n\n可用额度（元）\t本期应还（元）\n42,000.00\t3,280.50\n\n到期还款日11月25日")
+        XCTAssertEqual(parse(labelsAbove).statementAmount, amount("3280.50"))
+        XCTAssertNil(parse(labelsAbove).minimumPayment)
+        XCTAssertEqual(text([]), "")
+    }
+
+    func testRecognizingRenderedScreenshotsKeepsColumnsAndPhotoOrientation() async throws {
+        let labels: [(String, CGFloat, CGFloat, CGFloat)] = [
+            ("可用额度（元）", 80, 200, 36), ("本期应还（元）", 640, 200, 36), ("42,000.00", 80, 256, 60), ("3,280.50", 640, 256, 60),
+            ("最低还款额", 80, 460, 36), ("到期还款日", 640, 460, 36), ("164.03", 80, 516, 60), ("11月25日", 640, 516, 60)
+        ]
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        func render(_ size: CGSize, _ draw: (CGContext) -> Void) throws -> CGImage {
+            try XCTUnwrap(UIGraphicsImageRenderer(size: size, format: format).image {
+                UIColor.white.setFill()
+                $0.fill(CGRect(origin: .zero, size: size))
+                draw($0.cgContext)
+            }.cgImage)
+        }
+        let upright = try render(CGSize(width: 1_100, height: 800)) { _ in
+            for (text, x, y, size) in labels {
+                text.draw(at: CGPoint(x: x, y: y), withAttributes: [.font: UIFont.systemFont(ofSize: size), .foregroundColor: UIColor.black])
+            }
+        }
+        let sideways = try render(CGSize(width: 800, height: 1_100)) { context in
+            context.translateBy(x: 0, y: 1_100)
+            context.rotate(by: -.pi / 2)
+            UIImage(cgImage: upright).draw(at: .zero)
+        }
+        for photo in [UIImage(cgImage: upright), UIImage(cgImage: sideways, scale: 1, orientation: .right)] {
+            let data = try XCTUnwrap(photo.jpegData(compressionQuality: 0.9))
+            let text = try await BillImageTextRecognizer.recognizeText(in: data)
+            let parsed = parse(text)
+            XCTAssertEqual(parsed.statementAmount, amount("3280.50"), text)
+            XCTAssertEqual(parsed.minimumPayment, amount("164.03"), text)
+            XCTAssertEqual(parsed.dueDate, date(2026, 11, 25), text)
+        }
+        for size in [CGSize(width: 1, height: 1), CGSize(width: 2, height: 2), CGSize(width: 1, height: 4_000)] {
+            let data = try XCTUnwrap(UIImage(cgImage: try render(size) { _ in }).pngData())
+            let text = try? await BillImageTextRecognizer.recognizeText(in: data)
+            XCTAssertTrue(text?.isEmpty ?? true)
+        }
+        let unreadable = try? await BillImageTextRecognizer.recognizeText(in: Data([1, 2, 3]))
+        XCTAssertNil(unreadable)
     }
 
     func testStatementDateWithoutYearLooksBackward() {

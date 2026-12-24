@@ -1,4 +1,5 @@
 import SwiftData
+import SwiftUI
 import UserNotifications
 import XCTest
 @testable import CreditCardManager
@@ -90,6 +91,57 @@ final class StyleAndHelperTests: XCTestCase {
         XCTAssertNil(dashboard().nextOpenBill)
     }
 
+    func testMonthlyDetailListsAddUpToTheOutstandingShownOnBothPages() {
+        let now = date(2026, 12, 28)
+        func bill(_ due: Date, amount: Decimal, paid: Decimal = 0, pending: Bool = false, skipped: Bool = false) -> Bill {
+            let bill = Bill(billingMonth: due, amount: amount, paidAmount: paid, dueDate: due, amountPending: pending, card: nil)
+            bill.isSkipped = skipped
+            return bill
+        }
+        let bills = [
+            bill(date(2026, 10, 15), amount: 500),
+            bill(date(2026, 11, 5), amount: 800, paid: 800),
+            bill(date(2026, 11, 20), amount: 300, paid: 100),
+            bill(date(2026, 11, 25), amount: 0, pending: true),
+            bill(date(2026, 12, 3), amount: 1_000),
+            bill(date(2026, 12, 8), amount: 50, skipped: true),
+            bill(date(2026, 12, 10), amount: 60, paid: 60),
+            bill(date(2026, 12, 28), amount: 40),
+            bill(date(2026, 12, 28), amount: 20, paid: 5),
+            bill(date(2026, 12, 31), amount: 0, pending: true),
+            bill(date(2027, 1, 2), amount: 7_000)
+        ]
+        let stats = StatisticsData(bills: bills, now: now, calendar: calendar)
+        let home = HomeDashboard(bills: bills, now: now, calendar: calendar)
+        func remaining(_ bills: [Bill]) -> Decimal {
+            bills.reduce(Decimal.zero) { $0 + BillRules.remaining(amount: $1.amount, paid: $1.paidAmount) }
+        }
+
+        XCTAssertEqual(stats.earlierBills.map(\.dueDate), [date(2026, 10, 15), date(2026, 11, 20), date(2026, 11, 25)])
+        XCTAssertEqual(stats.monthBills.count, 5)
+        XCTAssertEqual(stats.monthBills.count, home.monthTotalCount)
+        XCTAssertEqual(stats.outstandingNow, 1_755)
+        XCTAssertEqual(stats.earlierOutstanding, 700)
+        XCTAssertEqual(stats.budgetDue, 1_820)
+        let unpaid = bills[4]
+        unpaid.paidAmount = unpaid.amount
+        XCTAssertEqual(StatisticsData(bills: bills, now: now, calendar: calendar).budgetDue, 1_820, "还款后预算余额不能变多")
+        unpaid.paidAmount = 0
+        let old = bills[0]
+        old.paidAmount = old.amount
+        old.updatedAt = now
+        old.payments = [PaymentRecord(amount: old.amount, paidAt: now, source: .manual, bill: old)]
+        XCTAssertEqual(StatisticsData(bills: bills, now: now, calendar: calendar).budgetDue, 1_820, "还掉以前的逾期账单，预算余额也不能变多")
+        old.payments = []
+        old.paidAmount = 0
+        XCTAssertEqual(remaining(stats.earlierBills) + remaining(stats.monthBills), stats.outstandingNow)
+        XCTAssertEqual(home.outstanding, stats.outstandingNow)
+        XCTAssertEqual(home.overdueOutstanding, 1_700)
+        XCTAssertEqual(home.todayDueCount, 2)
+        XCTAssertEqual(home.todayDueOutstanding, 55)
+        XCTAssertEqual(home.crossMonthWeekOutstanding, 7_000)
+    }
+
     @MainActor
     func testHomeReminderDistinguishesPermissionTimingAndActualDueDayCoverage() {
         let now = date(2026, 12, 12)
@@ -102,22 +154,22 @@ final class StyleAndHelperTests: XCTestCase {
         func line(
             _ requests: [UpcomingBillReminder]?, at time: Date? = nil, status: UNAuthorizationStatus = .authorized,
             alerts: UNNotificationSetting = .enabled
-        ) -> HomeReminderLine {
+        ) -> HomeReminderLine? {
             HomeReminderLine(snapshot: snapshot, authorization: status, alerts: alerts, upcoming: requests,
                              frequency: .off, now: time ?? now, calendar: calendar)
         }
-        XCTAssertFalse(line(nil).warning)
-        XCTAssertTrue(line([]).warning)
-        XCTAssertTrue(line([early]).text.contains("仅有提前提醒"))
-        XCTAssertTrue(line([early, day]).text.contains("12:00 已安排提醒"))
-        XCTAssertFalse(line([early, day]).warning)
-        XCTAssertTrue(line([day], status: .denied).text.contains("通知已关闭"))
-        XCTAssertTrue(line([day], status: .notDetermined).text.contains("未授权"))
-        XCTAssertTrue(line([day], alerts: .disabled).text.contains("横幅已关闭"))
-        XCTAssertTrue(line([day], at: due).text.contains("提醒时间已过"))
-        XCTAssertTrue(line([], at: due).text.contains("逾期提醒已关闭"))
+        XCTAssertEqual(line(nil)?.warning, false)
+        XCTAssertEqual(line([])?.warning, true)
+        XCTAssertEqual(line([early])?.text.contains("仅有提前提醒"), true)
+        XCTAssertEqual(line([early, day])?.text.contains("12:00 已安排提醒"), true)
+        XCTAssertEqual(line([early, day])?.warning, false)
+        XCTAssertNil(line([day], status: .denied), "通知已关闭由下方提示条统一说明")
+        XCTAssertNil(line(nil, status: .notDetermined), "通知未开启由下方提示条统一说明")
+        XCTAssertEqual(line([day], alerts: .disabled)?.text.contains("横幅已关闭"), true)
+        XCTAssertEqual(line([day], at: due)?.text.contains("提醒时间已过"), true)
+        XCTAssertEqual(line([], at: due)?.text.contains("逾期提醒已关闭"), true)
         let overdue = UpcomingBillReminder(billID: snapshot.billID, fireDate: date(2026, 12, 16), kind: .overdue)
-        XCTAssertTrue(line([overdue], at: due).text.contains("明日 12:00 逾期提醒"))
+        XCTAssertEqual(line([overdue], at: due)?.text.contains("明日 12:00 逾期提醒"), true)
     }
 
     func testCurrencyUsesThousandsSeparatorAndCentsOnlyWhenNeeded() {
@@ -179,5 +231,77 @@ final class StyleAndHelperTests: XCTestCase {
         XCTAssertEqual(reminder.statusStyle(now: now, calendar: calendar).title, "已逾期")
         reminder.completedAt = now
         XCTAssertEqual(reminder.statusStyle(now: now, calendar: calendar).title, "已办理")
+    }
+
+    @MainActor
+    func testReviewLineIsHiddenWhenNothingWasPaidOnTime() {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "Asia/Shanghai")!
+        let now = calendar.date(from: DateComponents(year: 2026, month: 4, day: 20))!
+        let due = calendar.date(from: DateComponents(year: 2026, month: 3, day: 10))!
+        let unpaid = Bill(billingMonth: due, amount: 100, dueDate: due, card: nil)
+        XCTAssertNil(StatisticsView.reviewLine(bills: [unpaid], now: now, calendar: calendar))
+
+        let paid = Bill(billingMonth: due, amount: 100, dueDate: due, card: nil)
+        paid.payments = [PaymentRecord(amount: 100, paidAt: due, bill: paid)]
+        XCTAssertEqual(
+            StatisticsView.reviewLine(bills: [unpaid, paid], now: now, calendar: calendar)?.hasPrefix("上月 1 笔按期还清"),
+            true
+        )
+    }
+
+    @MainActor
+    func testOpeningBillAndItsPeriodFromTheListDoesNotFreezeTheScreen() async throws {
+        let container = try ModelContainer(
+            for: CreditCard.self, Bill.self, BillPlan.self, PaymentRecord.self,
+            configurations: ModelConfiguration(isStoredInMemoryOnly: true)
+        )
+        let start = Calendar.current.startOfDay(for: Date())
+        let plan = BillPlan(
+            title: "房租", kind: .life, category: .rent, amountMode: .fixed, fixedAmount: 6_500,
+            startDate: start, recurrenceUnit: .month, recurrenceInterval: 1
+        )
+        container.mainContext.insert(plan)
+        for index in 0..<3 {
+            let due = Calendar.current.date(byAdding: .month, value: index, to: start)!
+            container.mainContext.insert(Bill(
+                billingMonth: due, amount: 6_500, dueDate: due, occurrenceIndex: index,
+                occurrenceKey: Bill.occurrenceKey(planID: plan.id, index: index), plan: plan, card: nil
+            ))
+        }
+        try container.mainContext.save()
+        let scheduler = NotificationScheduler(center: UITestNotificationCenterClient(status: .authorized))
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        func lists(in view: UIView) -> [UICollectionView] {
+            [view as? UICollectionView].compactMap { $0 } + view.subviews.flatMap(lists)
+        }
+
+        for _ in 0..<3 {
+            let window = UIWindow(windowScene: scene)
+            window.rootViewController = UIHostingController(
+                rootView: BillHistoryView(notificationScheduler: scheduler)
+                    .environment(AppNavigationModel())
+                    .modelContainer(container)
+            )
+            window.makeKeyAndVisible()
+            defer { window.isHidden = true }
+            func frontList() throws -> UICollectionView {
+                try XCTUnwrap(lists(in: window).last {
+                    $0.numberOfSections > 0 && abs($0.convert($0.bounds, to: nil).minX) < 1
+                })
+            }
+            try await Task.sleep(for: .seconds(1))
+            for section in [1, 0] {
+                let list = try frontList()
+                let row = IndexPath(item: 0, section: section)
+                list.selectItem(at: row, animated: false, scrollPosition: [])
+                list.delegate?.collectionView?(list, didSelectItemAt: row)
+                list.delegate?.collectionView?(list, performPrimaryActionForItemAt: row)
+                let opened = ContinuousClock.now
+                try await Task.sleep(for: .seconds(1))
+                XCTAssertLessThan(opened.duration(to: .now), .seconds(3), "打开下一页后界面不能卡住")
+                XCTAssertNotIdentical(try frontList(), list, "应已打开下一页")
+            }
+        }
     }
 }

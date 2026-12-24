@@ -27,14 +27,14 @@ enum BillTextParser {
     static func parse(_ text: String, now: Date, calendar: Calendar) -> ParsedBillText {
         let normalized = normalize(text)
         var collector = Collector()
-        let lines = normalized.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
+        let lines = normalized.components(separatedBy: "\n")
         for (index, line) in lines.enumerated() {
             let range = NSRange(line.startIndex..., in: line)
             if let header = accountHeader.firstMatch(in: line, range: range) {
                 collector.foreignAccount = header.range(at: 1).location != NSNotFound
                 continue
             }
-            collectLabelled(line: line, nextLine: index + 1 < lines.count ? lines[index + 1] : nil, into: &collector)
+            collectLabelled(at: index, in: lines, into: &collector)
         }
         collectDueDateSuffixes(in: normalized, into: &collector)
 
@@ -109,7 +109,7 @@ enum BillTextParser {
     private static let labelTable: [(Field, [String])] = [
         (.statementAmount, [
             "本期应还款额", "本期应还金额", "本期应还款", "本期应还总额", "本期应还", "本月应还", "本期待还金额",
-            "本期待还", "本月待还", "应还款额", "应还金额", "应还总额", "待还金额", "本期账单金额", "账单金额",
+            "本期待还", "本月待还", "应还款额", "应还款总额", "应还金额", "应还总额", "本期账单金额", "账单金额", "待还金额",
             "本期账单", "应还",
         ]),
         (.minimumPayment, ["最低还款额", "最低还款金额", "最低应还款额", "最低应还款", "最低应还", "最低还款"]),
@@ -125,7 +125,11 @@ enum BillTextParser {
     ]
 
     /// 标签前紧挨这些词时说明不是本期应还（如「上期账单金额」「最低应还」已由长标签兜住，这里再保险一次）。
-    private static let negativePrefixes = ["最低", "上期", "已"]
+    private static let negativePrefixes = ["最低", "上期", "已", "每期", "首期", "上月", "上个月", "下期", "下月", "下个月", "次月", "逾期", "未出"]
+    private static let genericLabels: Set<String> = ["应还款额", "应还款总额", "应还金额", "应还总额", "待还金额", "应还"]
+    private static let genericPrefix = regex(
+        #"(?:^|[^\p{L}\p{N}]|账单|共|合计|(?:人民币|RMB|CNY)(?:账户|部分)?|卡|[本当][期月次](?:剩余)?|第\d+/\d+期|(?<!最低|仅)还款[¥\d,. 元]+,剩余|(?<!\d)(\d{1,2}月))$"#
+    )
 
     /// 同时检查分栏标题、金额标签前的币种、金额本身的前后缀。
     private static let foreignCurrency = #"(?:美元|USD|US\$|港币|港元|HKD|欧元|EUR|日元|JPY|英镑|GBP|\$|€|£)"#
@@ -175,10 +179,12 @@ enum BillTextParser {
     ]
     private static let dueSuffix = regex("(?<!\\d)(?:" + fullDatePattern + "|" + monthDayPattern + "|" + shortDatePattern
         + ") ?(?:之前|前)? ?(?:完成)?(?:到期(?!还款日)|还款|还清)(?!日)")
-    private static let marketingPrefix = regex(#"(?:活动|优惠|积分|券|红包|权益|奖励)[^,。;!?\n]*$"#)
+    private static let marketingPrefix = regex(#"(?:活动|优惠|积分|券|红包|权益|奖励)[^,。;!?\n]*$|(?:卡片?|额度|免息期)(?:将?于)? ?$"#)
     private static let cardLabelled = regex(#"(?:卡号后四位|卡号末四位|末四位|末4位|后四位|后4位|尾号|尾数)(?:为|是|:| )*(\d{4})(?!\d)"#)
     private static let cardMasked = regex(#"[*xX•·]{2,} ?(\d{4})(?!\d)"#)
     private static let hanSpace = regex(#"(?<=\p{Han}) +(?=\p{Han})"#)
+    private static let splitDecimal = regex(#"(?<=\d)\s+(?=\.\d{2}(?!\d))"#)
+    private static let shiftedRow = regex(#"\d[元日号]?\t[^\d\t]+(?:\t|$)"#)
 
     // MARK: - 归一化
 
@@ -196,10 +202,9 @@ enum BillTextParser {
             default: scalars.append(scalar)
             }
         }
-        let fixed = fixLetterOInDigits(String(scalars))
-        return hanSpace.stringByReplacingMatches(
-            in: fixed, range: NSRange(fixed.startIndex..., in: fixed), withTemplate: ""
-        )
+        return [hanSpace, splitDecimal].reduce(fixLetterOInDigits(String(scalars))) { text, pattern in
+            pattern.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text), withTemplate: "")
+        }
     }
 
     /// 只把「紧跟在数字（或数字后的 . ,）之后」的 O/o 改成 0，且其后不是英文字母，避免误改 RMB/OK 等单词。
@@ -298,12 +303,95 @@ enum BillTextParser {
                    marketingPrefix.firstMatch(in: line, range: NSRange(prefix.startIndex..<prefix.endIndex, in: line)) != nil {
                     return false
                 }
-                return hit.field.isDate || hit.field == .ignored || !negativePrefixes.contains { prefix.hasSuffix($0) }
+                return true
+            }
+            .map { hit in
+                let prefix = line[..<hit.range.lowerBound]
+                guard !hit.field.isDate else { return hit }
+                guard let word = negativePrefixes.flatMap({ [$0, $0 + "账单"] }).first(where: { prefix.hasSuffix($0) }) else {
+                    return isOtherPeriod(hit, in: line) ? LabelHit(field: .ignored, priority: hit.priority, range: hit.range) : hit
+                }
+                let start = line.index(hit.range.lowerBound, offsetBy: -word.count)
+                return LabelHit(field: .ignored, priority: hit.priority, range: start..<hit.range.upperBound)
             }
             .sorted { $0.range.lowerBound < $1.range.lowerBound }
     }
 
-    private static func collectLabelled(line: String, nextLine: String?, into collector: inout Collector) {
+    private static func isOtherPeriod(_ hit: LabelHit, in line: String) -> Bool {
+        guard genericLabels.contains(String(line[hit.range])) else { return false }
+        let prefix = NSRange(line.startIndex..<hit.range.lowerBound, in: line)
+        guard let match = genericPrefix.firstMatch(in: line, range: prefix) else { return true }
+        guard let month = Range(match.range(at: 1), in: line) else { return false }
+        return line.range(of: #"(?<!\d)"# + line[month] + #" ?\d"#, options: .regularExpression) == nil
+    }
+
+    private static func isBlank(_ line: String) -> Bool { line.allSatisfy(\.isWhitespace) }
+
+    private static func valueRow(for index: Int, hits: [LabelHit], in lines: [String]) -> String? {
+        func isText(_ row: Int) -> Bool {
+            lines.indices.contains(row) && !isBlank(lines[row]) && !lines[row].contains(where: \.isASCIIDigit)
+        }
+        func valueCount(_ row: Int) -> Int {
+            valueTokens(in: lines[row]).filter { token in
+                if case .value(.date) = token { return hits.contains { $0.field.isDate } }
+                return hits.contains { !$0.field.isDate }
+            }.count
+        }
+        func isPlain(_ text: String) -> Bool { text.allSatisfy { $0.isASCIIDigit || "¥元年月日号.,-/ \t".contains($0) } }
+        func isValue(_ row: Int) -> Bool { lines.indices.contains(row) && valueCount(row) > 0 && isPlain(lines[row]) }
+        func hasLabel(_ row: Int) -> Bool { lines.indices.contains(row) && !labelHits(in: lines[row]).isEmpty }
+        func cells(_ row: Int) -> [String] { lines[row].components(separatedBy: "\t") }
+        func isOwned(_ row: Int, by labels: Int) -> Bool {
+            isText(labels) && (hasLabel(labels) || cells(labels).count == cells(row).count)
+        }
+        func alignsAbove() -> Bool {
+            guard index > 0, cells(index).count > 1, cells(index).count == cells(index - 1).count,
+                  cells(index - 1).allSatisfy({ $0.contains(where: \.isASCIIDigit) }),
+                  !hasLabel(index - 1), !isOwned(index - 1, by: index - 2) else { return false }
+            return zip(cells(index), cells(index - 1)).contains { cell, text in
+                isPlain(text) && labelHits(in: cell).contains {
+                    if case .value? = leadingToken(text, isDate: $0.field.isDate) { return true }
+                    return false
+                }
+            }
+        }
+
+        var top = index, start = index, end = index
+        while isText(top - 1) { top -= 1 }
+        while isText(start) ? isValue(start - 1) : isText(start - 1) { start -= 1 }
+        while isText(end) ? isValue(end + 1) : isText(end + 1) { end += 1 }
+        let endsWithValue = lines.indices.contains { isValue($0) && ($0 + 1 == lines.count || isBlank(lines[$0 + 1])) }
+        let row: Int
+        if isValue(start) {
+            guard isText(end), !hasLabel(start - 1), !(isText(index + 1) && isValue(index - 2)),
+                  end + 1 == lines.count || hits.allSatisfy({ leadingToken(lines[end + 1], isDate: $0.field.isDate) == nil }),
+                  !endsWithValue
+            else { return nil }
+            row = index - 1
+        } else if isValue(top - 1) {
+            guard top < index ? isText(top - 2) : isValue(end) || hasLabel(start) else { return nil }
+            row = index + 1
+        } else {
+            let above = alignsAbove()
+            if above, !endsWithValue, index + 1 == lines.count || !lines[index + 1].contains(where: \.isASCIIDigit) {
+                row = index - 1
+            } else {
+                guard top == 0 || shiftedRow.firstMatch(
+                    in: lines[top - 1], range: NSRange(lines[top - 1].startIndex..., in: lines[top - 1])
+                ) == nil else { return nil }
+                row = lines[(index + 1)...].firstIndex { !isBlank($0) } ?? lines.count
+                if above || row > index + 1, lines.indices.contains(row), isOwned(row, by: row + 1) { return nil }
+            }
+        }
+        let columns = max(hits.count, cells(index).count)
+        guard lines.indices.contains(row), !isBlank(lines[row]), !hasLabel(row),
+              top == index || !(isValue(row) && isValue(row + 1)),
+              valueCount(row) <= columns || !isValue(row) && !lines[row].contains("\t") else { return nil }
+        return lines[row]
+    }
+
+    private static func collectLabelled(at index: Int, in lines: [String], into collector: inout Collector) {
+        let line = lines[index]
         let hits = labelHits(in: line)
         guard !hits.isEmpty else { return }
         var unresolved = 0
@@ -319,15 +407,25 @@ enum BillTextParser {
             }
         }
         // 表头行：整行只有标签（及冒号、括号、「(元)」等），值在下一行。
-        guard unresolved == hits.count, isHeaderOnly(line, hits: hits),
-              let nextLine, labelHits(in: nextLine).isEmpty else { return }
-        if hits.count == 1 {
-            if case let .value(value)? = leadingToken(nextLine, isDate: hits[0].field.isDate) {
+        guard unresolved == hits.count, let values = valueRow(for: index, hits: hits, in: lines) else { return }
+        let cells = line.components(separatedBy: "\t"), valueCells = values.components(separatedBy: "\t")
+        if cells.count > 1, cells.count == valueCells.count {
+            for (cell, text) in zip(cells, valueCells) {
+                let hits = labelHits(in: cell)
+                guard hits.count == 1, isHeaderOnly(cell, hits: hits),
+                      case let .value(value)? = leadingToken(text, isDate: hits[0].field.isDate) else { continue }
                 collector.add(hits[0].field, hits[0].priority, value)
             }
             return
         }
-        let tokens = valueTokens(in: nextLine)
+        guard isHeaderOnly(line, hits: hits) else { return }
+        if hits.count == 1 {
+            if case let .value(value)? = leadingToken(values, isDate: hits[0].field.isDate) {
+                collector.add(hits[0].field, hits[0].priority, value)
+            }
+            return
+        }
+        let tokens = valueTokens(in: values)
         guard tokens.count == hits.count else { return } // 列数对不上就不猜
         for (hit, token) in zip(hits, tokens) {
             guard case let .value(value) = token else { continue }
@@ -346,8 +444,11 @@ enum BillTextParser {
     /// 「11月25日前还款」「2026年11月25日到期」这类日期在前、动词在后的到期日，优先级低于显式标签。
     private static func collectDueDateSuffixes(in text: String, into collector: inout Collector) {
         for match in dueSuffix.matches(in: text, range: NSRange(text.startIndex..., in: text)) {
-            if let range = Range(match.range, in: text), text[range].hasSuffix("到期"),
-               marketingPrefix.firstMatch(in: text, range: NSRange(text.startIndex..<range.lowerBound, in: text)) != nil {
+            guard let range = Range(match.range, in: text) else { continue }
+            let prefix = text[..<range.lowerBound]
+            if text[range].hasSuffix("到期") {
+                guard marketingPrefix.firstMatch(in: text, range: NSRange(prefix.startIndex..<prefix.endIndex, in: text)) == nil else { continue }
+            } else if !text[range].contains("前"), !["请于", "应于", "请在", "应在"].contains(where: { prefix.hasSuffix($0) || prefix.hasSuffix($0 + " ") }) {
                 continue
             }
             collector.dateFields.insert(.dueDate)
@@ -407,7 +508,8 @@ enum BillTextParser {
             return nil
         }
         let trimmed = rest.drop(while: { $0 == " " })
-        if let first = trimmed.first, "年月日号/".contains(first) { return nil }
+        if let first = trimmed.first,
+           "年月日号/万千百亿".contains(first) || fraction == nil && "笔期天个次张家积%:".contains(first) { return nil }
         if trimmed.range(of: #"^-\d"#, options: .regularExpression) != nil { return nil }
         if group(0) != nil || group(1) != nil { return .rejected } // 负数 = 溢缴/贷方余额
         if rejectedSuffix.firstMatch(in: text, range: NSRange(end..., in: text)) != nil

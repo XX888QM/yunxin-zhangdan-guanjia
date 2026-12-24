@@ -48,7 +48,7 @@ struct PendingAmountFillSheet: View {
                     TextField("0.00", text: $amountText)
                         .focused($amountFocused)
                         .accessibilityIdentifier("bill.fill.amount")
-                        .billAmountField("本期应还金额")
+                        .billAmountField("本期金额")
                     if let last = Self.sameAsLastAmount(for: bill) {
                         Button("沿用上期金额 \(AppFormat.currency(last))") {
                             amountText = NSDecimalNumber(decimal: last).stringValue
@@ -145,7 +145,7 @@ struct PendingAmountFillSheet: View {
         guard !minimumRaw.isEmpty else { return .some(nil) }
         guard let value = Self.parsedAmount(minimumRaw), value >= 0, value <= amount,
               BillInputRules.isAllowedNewAmount(value) else {
-            errorMessage = "最低还款应在 0 至本期金额之间"
+            errorMessage = "最低还款额应在 0 至本期金额之间"
             return nil
         }
         return .some(value)

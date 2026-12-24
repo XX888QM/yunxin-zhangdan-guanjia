@@ -13,6 +13,14 @@ enum BudgetPreference {
     }
 }
 
+struct StatisticsPage: View {
+    let notificationScheduler: NotificationScheduler
+
+    var body: some View {
+        StatisticsView(notificationScheduler: notificationScheduler)
+    }
+}
+
 /// 本月明细（原「统计」Tab）：由待办页状态卡的「本月明细 ›」push 进来，自己不包 NavigationStack。
 struct StatisticsView: View {
     let notificationScheduler: NotificationScheduler
@@ -20,21 +28,30 @@ struct StatisticsView: View {
     @AppStorage(BudgetPreference.key) private var monthlyBudget = 0.0
     @FocusState private var budgetFocused: Bool
     @State private var showsAddBill = false
+    @State private var review: String?
     @ScaledMetric(relativeTo: .body) private var iconSize: CGFloat = 36
 
     private var budgetAmount: Decimal { BudgetPreference.amount(from: monthlyBudget) }
 
+    @Environment(\.scenePhase) private var scenePhase
+
     var body: some View {
+        let _ = scenePhase
         // 每次刷新只把全部账单统计一遍；以前每个数字各算一遍，账单多了打开统计页会顿。
         let stats = StatisticsData(bills: bills)
         List {
             if bills.isEmpty {
                 ContentUnavailableView {
-                    Label { Text("暂无账单") } icon: { AppIcon("chart-column", size: 46) }
+                    VStack(spacing: 12) {
+                        AppIconTile("chart-column", size: 48)
+                        Text("暂无账单").font(.headline)
+                    }
                 } description: {
                     Text("添加账单后可查看月度还款进度。")
                 } actions: {
                     Button("添加账单") { showsAddBill = true }
+                        .buttonStyle(PrimaryButtonStyle())
+                        .frame(maxWidth: 200)
                 }
                 .accessibilityIdentifier("statistics.empty")
             } else {
@@ -50,7 +67,9 @@ struct StatisticsView: View {
                     }
                 }
                 .listRowBackground(AppStyle.surface)
-                if let review = Self.reviewLine(bills: bills, now: Date(), calendar: .current) {
+                billSection("以前月份未还清", bills: stats.earlierBills)
+                billSection("本月到期", bills: stats.monthBills)
+                if let review {
                     HStack(spacing: 10) {
                         AppIcon("history", size: 19).foregroundStyle(AppStyle.secondary)
                         Text(review)
@@ -75,8 +94,12 @@ struct StatisticsView: View {
             }
         }
         .appListStyle()
+        .solidTopEdge()
         .navigationTitle("本月明细")
         .navigationBarTitleDisplayMode(.inline)
+        .onChange(of: bills.map(\.updatedAt), initial: true) {
+            review = Self.reviewLine(bills: bills, now: Date(), calendar: .current)
+        }
         .safeAreaInset(edge: .bottom) {
             if budgetFocused {
                 Button("完成") { budgetFocused = false }
@@ -170,17 +193,18 @@ struct StatisticsView: View {
 
     /// 口径沿用 1.0.11「还款目标」：本月应还和填的金额比，只换了叫法。
     private func budgetResult(_ stats: StatisticsData) -> some View {
-        let due = stats.currentTotals.due
+        let due = stats.budgetDue
         let over = due > budgetAmount
+        let title = stats.earlierDue > 0 ? "本月应还（含逾期）" : "本月应还"
         return VStack(alignment: .leading, spacing: 8) {
             ViewThatFits(in: .horizontal) {
                 HStack {
-                    Text("本月应还 \(AppFormat.currency(due))")
+                    Text("\(title) \(AppFormat.currency(due))")
                     Spacer()
                     Text("预算 \(AppFormat.currency(budgetAmount))").foregroundStyle(AppStyle.secondary)
                 }
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("本月应还 \(AppFormat.currency(due))")
+                    Text("\(title) \(AppFormat.currency(due))")
                     Text("预算 \(AppFormat.currency(budgetAmount))").foregroundStyle(AppStyle.secondary)
                 }
             }
@@ -192,8 +216,8 @@ struct StatisticsView: View {
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(AppStatusColor.overdue)
             } else {
-                Text(stats.currentTotals.pendingAmountCount > 0
-                     ? "本月仍有账单金额待填，暂按已填写金额计算。"
+                Text(stats.pendingCount > 0
+                     ? "仍有账单金额待填，暂按已填写金额计算。"
                      : "预算余额 \(AppFormat.currency(budgetAmount - due))")
                     .font(.subheadline)
                     .foregroundStyle(AppStyle.secondary)
@@ -202,6 +226,23 @@ struct StatisticsView: View {
         .padding(.vertical, 4)
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier("statistics.budget")
+    }
+
+    @ViewBuilder
+    private func billSection(_ title: String, bills: [Bill]) -> some View {
+        if !bills.isEmpty {
+            Section("\(title) · \(bills.count) 笔") {
+                ForEach(bills) { bill in
+                    NavigationLink {
+                        BillOccurrenceDetailView(bill: bill, notificationScheduler: notificationScheduler)
+                    } label: {
+                        BillHistoryRow(item: .legacy(bill))
+                    }
+                    .accessibilityIdentifier("statistics.bill")
+                }
+            }
+            .listRowBackground(AppStyle.surface)
+        }
     }
 
     // MARK: - 分类与近半年
@@ -290,7 +331,7 @@ struct StatisticsView: View {
                 )
             }
         let review = RepaymentReview.review(month: lastMonth, bills: inputs, now: now, calendar: calendar)
-        guard review.totalCount > 0 else { return nil }
+        guard review.onTimeCount > 0 else { return nil }
         let streak = RepaymentReview.onTimeStreakMonths(bills: inputs, now: now, calendar: calendar)
         var text = "上月 \(review.onTimeCount) 笔按期还清"
         if streak > 0 { text += " · 已连续 \(streak) 个月无逾期" }
@@ -355,6 +396,9 @@ struct StatisticsData {
     let overdueCount: Int
     let overdueOutstanding: Decimal
     let pendingCount: Int
+    let monthBills: [Bill]
+    let earlierBills: [Bill]
+    let earlierPaid: Decimal
 
     var headline: String {
         if outstandingNow > 0 { return "本月待还 \(AppFormat.currency(outstandingNow))" }
@@ -363,9 +407,13 @@ struct StatisticsData {
     }
 
     /// 本月待还包括本月剩余及以前月份逾期剩余。
-    var outstandingNow: Decimal {
-        currentTotals.outstanding + max(0, overdueOutstanding - currentTotals.overdue)
-    }
+    var outstandingNow: Decimal { currentTotals.outstanding + earlierOutstanding }
+
+    var earlierOutstanding: Decimal { max(0, overdueOutstanding - currentTotals.overdue) }
+
+    var budgetDue: Decimal { currentTotals.due + earlierDue }
+
+    var earlierDue: Decimal { earlierOutstanding + earlierPaid }
 
     init(bills: [Bill], now: Date = Date(), calendar: Calendar = .current) {
         let snapshots = bills.filter { !$0.isReminderItem }.map {
@@ -398,11 +446,16 @@ struct StatisticsData {
                 )
             }
         }
-        let monthBills = bills.filter {
-            !$0.isSkipped && !$0.amountPending
+        monthBills = bills.filter {
+            !$0.isReminderItem && !$0.isSkipped
                 && calendar.isDate($0.dueDate, equalTo: now, toGranularity: .month)
         }
-        categoryTotals = Dictionary(grouping: monthBills, by: \.category)
+        let earlier = bills.filter { !$0.isReminderItem && $0.dueDate < monthStart }
+        earlierBills = earlier.filter(\.isOpen)
+        earlierPaid = earlier.filter { $0.updatedAt >= monthStart }.flatMap(\.payments)
+            .filter { !$0.isVoided && ($0.paidAt ?? .distantPast) >= monthStart }
+            .reduce(Decimal.zero) { $0 + $1.amount }
+        categoryTotals = Dictionary(grouping: monthBills.filter { !$0.amountPending }, by: \.category)
             .map { (category: $0.key, amount: $0.value.reduce(Decimal.zero) { $0 + $1.amount }) }
             .filter { $0.amount > 0 }
             .sorted { $0.amount > $1.amount }

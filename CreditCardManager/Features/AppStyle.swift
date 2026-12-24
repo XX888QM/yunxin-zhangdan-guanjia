@@ -39,6 +39,15 @@ extension View {
             .background(AppStyle.canvas)
             .listSectionSpacing(16)
     }
+
+    @ViewBuilder
+    func solidTopEdge() -> some View {
+        if #available(iOS 26.0, *) {
+            scrollEdgeEffectStyle(.hard, for: .top)
+        } else {
+            self
+        }
+    }
 }
 
 struct AppIcon: View {
@@ -194,19 +203,19 @@ private struct ActionLabel: View {
     let primary: Bool
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
         let destructive = configuration.role == .destructive
         let fill = destructive ? Color(red: 0.72, green: 0.12, blue: 0.18) : AppStyle.buttonFill
         configuration.label
-            .font(.headline)
+            .font(.callout.weight(.semibold))
             .foregroundStyle(primary ? .white : (destructive ? AppStatusColor.overdue : AppStyle.accent))
             .multilineTextAlignment(.center)
             .lineLimit(typeSize.isAccessibilitySize ? nil : 2)
             .minimumScaleFactor(0.85)
             .fixedSize(horizontal: false, vertical: true)
             .padding(.horizontal, 12)
-            .padding(.vertical, 11)
-            .frame(maxWidth: .infinity, minHeight: primary ? 52 : 48)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, minHeight: 44)
             .background(primary ? fill : (destructive ? AppStatusColor.overdue.opacity(0.1) : AppStyle.tintSurface), in: shape)
             .contentShape(shape)
             .opacity(enabled ? (configuration.isPressed ? 0.78 : 1) : 0.48)

@@ -63,6 +63,7 @@ private struct PlanFieldSnapshot {
         let title: String?
         let categoryRaw: String
         let amountPending: Bool
+        let minimumPayment: Decimal?
         let isEdited: Bool
         let isSkipped: Bool
         let occurrenceIndex: Int
@@ -83,6 +84,7 @@ private struct PlanFieldSnapshot {
             title = bill.title
             categoryRaw = bill.categoryRaw
             amountPending = bill.amountPending
+            minimumPayment = bill.minimumPayment
             isEdited = bill.isEdited
             isSkipped = bill.isSkipped
             occurrenceIndex = bill.occurrenceIndex
@@ -103,6 +105,7 @@ private struct PlanFieldSnapshot {
             bill.title = title
             bill.categoryRaw = categoryRaw
             bill.amountPending = amountPending
+            bill.minimumPayment = minimumPayment
             bill.isEdited = isEdited
             bill.isSkipped = isSkipped
             bill.occurrenceIndex = occurrenceIndex
@@ -112,7 +115,7 @@ private struct PlanFieldSnapshot {
             bill.updatedAt = updatedAt
             bill.plan = plan
             bill.card = card
-            context.insert(bill)
+            if bill.modelContext == nil { context.insert(bill) }
         }
     }
 
@@ -248,14 +251,17 @@ struct BillPlanCoordinator {
     let modelContext: ModelContext
     var calendar: Calendar = .current
     var now: () -> Date = Date.init
+    var systemTimeZone: TimeZone = NSTimeZone.system
 
     /// 补齐从规则生效日到今天的全部账期，并保留最多 12 个未来账期。
     /// occurrenceKey 是幂等边界；任何已存在账期（含逾期、已还、部分还款、编辑、跳过）都不会删除，
     /// 也不会改写其身份——reconcile 只插入缺失账期。save 失败整体 rollback，不给 autosave 留脏 insert。
     /// `save` 便于测试注入失败。
     func reconcile(save: (() throws -> Void)? = nil) throws {
-        let plans = try modelContext.fetch(FetchDescriptor<BillPlan>()).filter(\.isActive)
+        let allPlans = try modelContext.fetch(FetchDescriptor<BillPlan>())
+        let plans = allPlans.filter(\.isActive)
         let existing = try modelContext.fetch(FetchDescriptor<Bill>())
+        try alignDays(plans: allPlans, bills: existing)
         // 一次按 planID 分组，避免每个计划各自 filter 全部账单（O(P×B)）——账期历史增长后前台会卡。
         var billsByPlan: [UUID: [Bill]] = [:]
         for bill in existing {
@@ -333,6 +339,32 @@ struct BillPlanCoordinator {
         }
     }
 
+    private func alignDays(plans: [BillPlan], bills: [Bill]) throws {
+        let date = now()
+        guard calendar.timeZone == BeijingTime.zone,
+              systemTimeZone.secondsFromGMT(for: date) != BeijingTime.zone.secondsFromGMT(for: date) else { return }
+        var changed = false
+        func align(_ date: Date, _ store: (Date) -> Void) {
+            let day = BeijingTime.day(date, from: systemTimeZone)
+            guard day != date else { return }
+            store(day)
+            changed = true
+        }
+        for plan in plans {
+            align(plan.startDate) { plan.startDate = $0 }
+            align(plan.scheduleEffectiveDate) { plan.scheduleEffectiveDate = $0 }
+        }
+        for bill in bills {
+            align(bill.billingMonth) { bill.billingMonth = $0 }
+            align(bill.dueDate) { bill.dueDate = $0 }
+            align(bill.scheduledDueDate) { bill.scheduledDueDate = $0 }
+            for payment in bill.payments {
+                if let paidAt = payment.paidAt { align(paidAt) { payment.paidAt = $0 } }
+            }
+        }
+        if changed { try modelContext.save() }
+    }
+
     /// 编辑计划后在**单次 save 边界**内替换未来账期：套用字段改动、删纯净未来账期、更新 schedule
     /// segment、生成新未来账期，最后只 save 一次。任一步失败整体回滚。
     /// 字段改动通过 `applyFields` 传入而非调用方预先改好——这样能在改动**之前**快照，失败时既
@@ -354,6 +386,7 @@ struct BillPlanCoordinator {
         let previousRule = plan.recurrenceRule
         applyFields?(plan)
         do {
+            try syncProcessedBills(bills, with: plan, previous: snapshot, from: effectiveDate)
             let removed = try applyFutureReplacement(for: plan, bills: bills, previousRule: previousRule, from: effectiveDate)
             if let save { try save() } else { try modelContext.save() }
             return removed
@@ -461,6 +494,196 @@ struct BillPlanCoordinator {
         }
     }
 
+    @discardableResult
+    func resumePlan(
+        _ plan: BillPlan,
+        asOf date: Date,
+        save: (() throws -> Void)? = nil
+    ) throws -> Set<UUID> {
+        let bills = try modelContext.fetch(FetchDescriptor<Bill>()).filter { $0.plan?.id == plan.id }
+        guard hasLegalOccurrenceIdentity(bills, plan: plan) else {
+            throw ScheduleIntegrityError.illegalOccurrenceIdentity(planID: plan.id)
+        }
+        let today = calendar.startOfDay(for: date)
+        guard let schedule = Self.resumeSchedule(
+            for: plan, rule: plan.recurrenceRule, limit: plan.occurrenceLimit, today: today, calendar: calendar
+        ) else { return [] }
+        let snapshot = PlanFieldSnapshot(plan, bills: bills)
+        plan.isActive = true
+        do {
+            let removed = try applySchedule(schedule, to: plan, bills: bills, today: today)
+            if let save { try save() } else { try modelContext.save() }
+            return removed
+        } catch {
+            modelContext.rollback()
+            snapshot.restore(to: plan, context: modelContext)
+            throw error
+        }
+    }
+
+    private static func periodStart(of date: Date, rule: RecurrenceRule, calendar: Calendar) -> Date? {
+        rule.unit == .year
+            ? calendar.date(byAdding: .month, value: -6 * rule.interval, to: calendar.startOfDay(for: date))
+            : calendar.dateInterval(of: .month, for: date)?.start
+    }
+
+    private static func occurrence(
+        of rule: RecurrenceRule, onOrAfter day: Date, calendar: Calendar
+    ) -> (index: Int, date: Date)? {
+        guard let index = RecurrenceCalculator.firstOccurrenceIndex(
+            rule: rule, onOrAfter: max(rule.startDate, day), calendar: calendar
+        ), let value = RecurrenceCalculator.occurrence(rule: rule, index: index, calendar: calendar) else { return nil }
+        return (index, calendar.startOfDay(for: value.scheduledDate))
+    }
+
+    @MainActor
+    private struct StatementMatcher {
+        let rule: RecurrenceRule
+        let previous: RecurrenceRule
+        let calendar: Calendar
+
+        init?(rule: RecurrenceRule, previous: RecurrenceRule, calendar: Calendar) {
+            guard rule.unit == .month, previous.unit == .month,
+                  rule.statementOffset != nil || previous.statementOffset != nil else { return nil }
+            self.rule = rule
+            self.previous = previous
+            self.calendar = calendar
+        }
+
+        private func statementDate(of due: Date, in rule: RecurrenceRule, otherDay: Int?) -> Date {
+            let due = calendar.startOfDay(for: due)
+            if let offset = rule.statementOffset,
+               let date = calendar.date(byAdding: .day, value: -offset.days, to: due),
+               let days = calendar.range(of: .day, in: .month, for: date),
+               calendar.component(.day, from: date) == min(offset.statementDay, days.count) { return date }
+            guard let day = rule.statementOffset?.statementDay ?? otherDay else { return due }
+            return BillRules.statementDate(forDueDate: due, statementDay: day, calendar: calendar) ?? due
+        }
+
+        func compare(_ due: Date, to old: Date) -> ComparisonResult {
+            let days = calendar.dateComponents(
+                [.day],
+                from: statementDate(of: old, in: previous, otherDay: rule.statementOffset?.statementDay),
+                to: statementDate(of: due, in: rule, otherDay: previous.statementOffset?.statementDay)
+            ).day ?? 0
+            return days < -15 ? .orderedAscending : days >= 15 ? .orderedDescending : .orderedSame
+        }
+
+        func first(onOrAfter day: Date, laterThan old: Date?) -> (index: Int, date: Date)? {
+            var found = BillPlanCoordinator.occurrence(of: rule, onOrAfter: day, calendar: calendar)
+            while let old, let current = found, compare(current.date, to: old) != .orderedDescending {
+                found = BillPlanCoordinator.occurrence(of: rule, after: current.index, calendar: calendar)
+            }
+            return found
+        }
+
+        func count(from first: (index: Int, date: Date), before old: Date) -> Int {
+            var count = 0
+            var found: (index: Int, date: Date)? = first
+            while let current = found, compare(current.date, to: old) == .orderedAscending {
+                count += 1
+                found = BillPlanCoordinator.occurrence(of: rule, after: current.index, calendar: calendar)
+            }
+            return count
+        }
+    }
+
+    private static func occurrence(
+        of rule: RecurrenceRule, after index: Int, calendar: Calendar
+    ) -> (index: Int, date: Date)? {
+        RecurrenceCalculator.occurrence(rule: rule, index: index + 1, calendar: calendar)
+            .map { (index + 1, calendar.startOfDay(for: $0.scheduledDate)) }
+    }
+
+    private static func lastPastBill(of plan: BillPlan, today: Date, calendar: Calendar) -> Bill? {
+        plan.bills.filter { $0.occurrenceIndex >= 0 && calendar.startOfDay(for: $0.scheduledDueDate) <= today }
+            .max { $0.occurrenceIndex < $1.occurrenceIndex }
+    }
+
+    private static func nextStoppedPeriod(
+        for plan: BillPlan, rule: RecurrenceRule, segment: (base: Int, start: Date), today: Date, calendar: Calendar
+    ) -> (number: Int, index: Int, date: Date)? {
+        let isByDate = rule.unit == .month || rule.unit == .year
+        let start = calendar.startOfDay(for: segment.start)
+        guard let first = occurrence(of: rule, onOrAfter: start, calendar: calendar),
+              let next = occurrence(of: rule, onOrAfter: max(start, today), calendar: calendar) else { return nil }
+        let number = segment.base + next.index - first.index
+        guard isByDate, let last = lastPastBill(of: plan, today: today, calendar: calendar),
+              first.date != start || number < last.occurrenceIndex else { return (number, next.index, next.date) }
+        let day = calendar.startOfDay(for: last.scheduledDueDate)
+        let followsRule = occurrence(of: rule, onOrAfter: day, calendar: calendar)?.date == day
+        if !followsRule, let matcher = StatementMatcher(rule: rule, previous: rule, calendar: calendar) {
+            guard let first = matcher.first(onOrAfter: day, laterThan: day),
+                  let next = matcher.first(onOrAfter: max(day, today), laterThan: day) else { return nil }
+            return (last.occurrenceIndex + 1 + next.index - first.index, next.index, next.date)
+        }
+        guard let after = followsRule
+            ? calendar.date(byAdding: .day, value: 1, to: day) : calendar.dateInterval(of: .month, for: day)?.end,
+              let first = occurrence(of: rule, onOrAfter: after, calendar: calendar),
+              let next = occurrence(of: rule, onOrAfter: max(after, today), calendar: calendar) else { return nil }
+        return (last.occurrenceIndex + 1 + next.index - first.index, next.index, next.date)
+    }
+
+    private static func stoppedSegment(
+        for plan: BillPlan, rule: RecurrenceRule, previousRule: RecurrenceRule, today: Date, calendar: Calendar
+    ) -> (base: Int, start: Date) {
+        let segment = (base: plan.scheduleBaseIndex, start: plan.scheduleEffectiveDate)
+        let isChanged = rule != previousRule
+        if plan.bills.isEmpty, segment.base == 0 || (isChanged && rule.startDate >= today) {
+            return (segment.base, rule.startDate)
+        }
+        let isByDate = rule.unit == .month || rule.unit == .year
+        let last = lastPastBill(of: plan, today: today, calendar: calendar)
+        let after = last.flatMap { bill in
+            isByDate
+                ? calendar.dateInterval(of: .month, for: bill.scheduledDueDate)?.end
+                : calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: bill.scheduledDueDate))
+        }
+        let matcher = StatementMatcher(rule: rule, previous: previousRule, calendar: calendar)
+        guard isChanged, rule.unit != .none, let previous = nextStoppedPeriod(
+            for: plan, rule: previousRule, segment: segment, today: today, calendar: calendar
+        ), let next = matcher.map({ $0.first(onOrAfter: today, laterThan: last?.scheduledDueDate) })
+            ?? occurrence(of: rule, onOrAfter: max(after ?? today, today), calendar: calendar) else { return segment }
+        var number = previous.number
+        if let matcher {
+            number -= matcher.count(from: next, before: previous.date)
+            var old: (index: Int, date: Date)? = (previous.index, previous.date)
+            while let current = old, matcher.compare(next.date, to: current.date) == .orderedDescending {
+                number += 1
+                old = occurrence(of: previousRule, after: current.index, calendar: calendar)
+            }
+        } else if isByDate, rule.unit == previousRule.unit,
+           let start = periodStart(of: next.date, rule: rule, calendar: calendar),
+           let ownStart = periodStart(of: previous.date, rule: rule, calendar: calendar) {
+            if next.date < ownStart {
+                number -= (occurrence(of: rule, onOrAfter: ownStart, calendar: calendar)?.index ?? next.index) - next.index
+            } else {
+                number += (occurrence(of: previousRule, onOrAfter: start, calendar: calendar)?.index ?? previous.index) - previous.index
+            }
+        }
+        return (max(number, (last?.occurrenceIndex ?? -1) + 1), next.date)
+    }
+
+    static func resumeSchedule(
+        for plan: BillPlan, rule: RecurrenceRule, limit: Int?, today: Date, calendar: Calendar
+    ) -> (base: Int, effectiveDate: Date, kept: Set<Int>)? {
+        guard !plan.isActive else { return nil }
+        guard rule.unit != .none else {
+            guard calendar.startOfDay(for: rule.startDate) >= today,
+                  !plan.bills.contains(where: { calendar.isDate($0.scheduledDueDate, inSameDayAs: rule.startDate) })
+            else { return nil }
+            return ((plan.bills.map(\.occurrenceIndex).max() ?? -1) + 1, rule.startDate, [])
+        }
+        let segment = stoppedSegment(
+            for: plan, rule: rule, previousRule: plan.recurrenceRule, today: today, calendar: calendar
+        )
+        guard let next = nextStoppedPeriod(for: plan, rule: rule, segment: segment, today: today, calendar: calendar)
+        else { return nil }
+        let existing = Set(plan.bills.map(\.occurrenceIndex))
+        if let limit, next.number >= limit || (next.number..<limit).allSatisfy(existing.contains) { return nil }
+        return (next.number, next.date, [])
+    }
+
     static func isCleanFutureOccurrence(_ bill: Bill, today: Date, calendar: Calendar) -> Bool {
         bill.occurrenceIndex >= 0 && calendar.startOfDay(for: bill.scheduledDueDate) > today
             && !bill.isEdited && !bill.isSkipped && bill.paidAmount == 0
@@ -471,7 +694,7 @@ struct BillPlanCoordinator {
     static func replacementSchedule(
         for plan: BillPlan, rule: RecurrenceRule, today: Date, calendar: Calendar,
         previousRule: RecurrenceRule? = nil
-    ) throws -> (base: Int, effectiveDate: Date) {
+    ) throws -> (base: Int, effectiveDate: Date, kept: Set<Int>) {
         let bills = plan.bills
         let history = bills.filter { calendar.startOfDay(for: $0.scheduledDueDate) <= today }
         let firstFuture = bills.lazy.filter {
@@ -480,12 +703,28 @@ struct BillPlanCoordinator {
         // 旧版本编辑可能把起点抬到未处理账期之后。仅回退到实际存在的期数，保留建计划时跳过的前导期。
         var base = max((history.map(\.occurrenceIndex).max() ?? -1) + 1,
                        min(firstFuture ?? plan.scheduleBaseIndex, plan.scheduleBaseIndex))
-        guard rule.unit != .none else { return (base, rule.startDate) }
+        guard rule.unit != .none else { return (base, rule.startDate, []) }
+        let previousRule = previousRule ?? plan.recurrenceRule
+        // 规则不变时沿用上段的序号映射。即使缩期删除了后续实体，再延长也必须接上原来的周期。
+        let continues = previousRule == rule && base >= plan.scheduleBaseIndex
+        if !continues, let matcher = StatementMatcher(rule: rule, previous: previousRule, calendar: calendar) {
+            return try movedStatementSchedule(for: plan, matcher: matcher, base: base, today: today, calendar: calendar)
+        }
+        if !continues, rule.unit == previousRule.unit, rule.unit == .month || rule.unit == .year {
+            let schedule = try movedDaySchedule(for: plan, rule: rule, base: base, today: today, calendar: calendar)
+            if rule.unit == .month, rule.interval == previousRule.interval, bills.contains(where: { bill in
+                guard bill.occurrenceIndex >= schedule.base, !isCleanFutureOccurrence(bill, today: today, calendar: calendar),
+                      let month = calendar.date(
+                        byAdding: .month, value: (bill.occurrenceIndex - schedule.base) * rule.interval,
+                        to: calendar.dateInterval(of: .month, for: schedule.effectiveDate)?.start ?? schedule.effectiveDate
+                      ) else { return false }
+                return !calendar.isDate(bill.scheduledDueDate, equalTo: month, toGranularity: .month)
+            }) { throw ScheduleIntegrityError.conflictingSchedule }
+            return schedule
+        }
         let startsToday = calendar.isDate(rule.startDate, inSameDayAs: today)
             && !history.contains { calendar.isDate($0.scheduledDueDate, inSameDayAs: today) }
         var effective = startsToday ? today : calendar.date(byAdding: .day, value: 1, to: today) ?? today
-        // 规则不变时沿用上段的序号映射。即使缩期删除了后续实体，再延长也必须接上原来的周期。
-        let continues = (previousRule ?? plan.recurrenceRule) == rule && base >= plan.scheduleBaseIndex
         let sourceBase = continues ? plan.scheduleBaseIndex : base
         // 改规则后先按新首日计算序号，最后再跳过已过日期；先跳到今天之后会把已处理的首期扣两次。
         let sourceStart = continues ? plan.scheduleEffectiveDate : rule.startDate
@@ -507,22 +746,161 @@ struct BillPlanCoordinator {
             }
             base += 1
         }
+        if rule.unit != previousRule.unit {
+            guard let next = occurrence(of: rule, onOrAfter: effective, calendar: calendar) else {
+                throw ScheduleIntegrityError.generationLimitExceeded(planID: plan.id)
+            }
+            return (base, next.date, [])
+        }
         // 已操作前缀也占新规则中的对应序号，例如 20 号已处理、改为 25 号后，下期从下个月起。
         guard let next = RecurrenceCalculator.occurrence(
             rule: rule, index: source + (base - sourceBase), calendar: calendar
         ) else { throw ScheduleIntegrityError.generationLimitExceeded(planID: plan.id) }
-        return (base, max(effective, calendar.startOfDay(for: next.scheduledDate)))
+        return (base, max(effective, calendar.startOfDay(for: next.scheduledDate)), [])
+    }
+
+    private static func movedStatementSchedule(
+        for plan: BillPlan, matcher: StatementMatcher, base: Int, today: Date, calendar: Calendar
+    ) throws -> (base: Int, effectiveDate: Date, kept: Set<Int>) {
+        let bills = plan.bills.sorted { $0.scheduledDueDate < $1.scheduledDueDate }
+        var used = bills.last { calendar.startOfDay(for: $0.scheduledDueDate) <= today }?.scheduledDueDate
+        var base = base
+        var kept = Set<Int>()
+        while true {
+            let current = bills.first { $0.occurrenceIndex == base }
+            if let current, !isCleanFutureOccurrence(current, today: today, calendar: calendar) {
+                used = max(used ?? current.scheduledDueDate, current.scheduledDueDate)
+                base += 1
+                continue
+            }
+            guard let next = matcher.first(onOrAfter: today, laterThan: used) else {
+                throw ScheduleIntegrityError.generationLimitExceeded(planID: plan.id)
+            }
+            guard let current, base < (plan.occurrenceLimit ?? .max),
+                  matcher.compare(next.date, to: current.scheduledDueDate) == .orderedDescending else {
+                let taken = bills.map(\.occurrenceIndex).filter { $0 < base }.max() ?? -1
+                let earlier = current.map { matcher.count(from: next, before: $0.scheduledDueDate) } ?? 0
+                return (max(0, taken + 1, base - earlier), next.date, kept)
+            }
+            kept.insert(base)
+            used = current.scheduledDueDate
+            base += 1
+        }
+    }
+
+    private static func movedDaySchedule(
+        for plan: BillPlan, rule: RecurrenceRule, base: Int, today: Date, calendar: Calendar
+    ) throws -> (base: Int, effectiveDate: Date, kept: Set<Int>) {
+        let bills = plan.bills.sorted { $0.scheduledDueDate < $1.scheduledDueDate }
+        var used = bills.last { calendar.startOfDay(for: $0.scheduledDueDate) <= today }?.scheduledDueDate
+        var base = base
+        var kept = Set<Int>()
+        while true {
+            let current = bills.first { $0.occurrenceIndex == base }
+            if let current, !isCleanFutureOccurrence(current, today: today, calendar: calendar) {
+                used = max(used ?? current.scheduledDueDate, current.scheduledDueDate)
+                base += 1
+                continue
+            }
+            var earliest = today
+            if let used, let month = calendar.dateInterval(of: .month, for: used),
+               let after = calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: used)) {
+                let sharesMonth = current.map {
+                    calendar.isDate($0.scheduledDueDate, equalTo: used, toGranularity: .month)
+                } ?? false
+                earliest = max(today, sharesMonth ? after : month.end)
+            }
+            guard var next = occurrence(of: rule, onOrAfter: earliest, calendar: calendar),
+                  let period = calendar.dateInterval(of: rule.unit == .month ? .month : .year, for: today) else {
+                throw ScheduleIntegrityError.generationLimitExceeded(planID: plan.id)
+            }
+            while bills.contains(where: { $0.occurrenceIndex < base && calendar.isDate($0.dueDate, inSameDayAs: next.date) }),
+                  let following = occurrence(of: rule, after: next.index, calendar: calendar) {
+                next = following
+            }
+            let open = bills.filter {
+                $0.occurrenceIndex >= base && $0.scheduledDueDate < period.end
+                    && isCleanFutureOccurrence($0, today: today, calendar: calendar)
+            }.count
+            guard let current, open > 0, base < (plan.occurrenceLimit ?? .max),
+                  used != nil || rule.startDate < period.end,
+                  let last = RecurrenceCalculator.occurrence(rule: rule, index: next.index + open - 1, calendar: calendar),
+                  let halfYear = calendar.date(byAdding: .month, value: 6, to: current.scheduledDueDate),
+                  last.scheduledDate >= (rule.unit == .month ? period.end : max(period.end, halfYear)) else {
+                let ownStart = current.flatMap { periodStart(of: $0.scheduledDueDate, rule: rule, calendar: calendar) }
+                if let ownStart, next.date < ownStart, used != nil || rule.startDate < today,
+                   let same = occurrence(of: rule, onOrAfter: ownStart, calendar: calendar) {
+                    let taken = bills.map(\.occurrenceIndex).filter { $0 < base }.max() ?? -1
+                    base = max(0, taken + 1, base - (same.index - next.index))
+                }
+                return (base, next.date, kept)
+            }
+            kept.insert(base)
+            used = current.scheduledDueDate
+            base += 1
+        }
+    }
+
+    private func syncProcessedBills(
+        _ bills: [Bill], with plan: BillPlan, previous: PlanFieldSnapshot, from effectiveDate: Date
+    ) throws {
+        let today = calendar.startOfDay(for: effectiveDate)
+        let processed = bills.filter { !Self.isCleanFutureOccurrence($0, today: today, calendar: calendar) }
+        let open = (plan.isActive ? processed : bills).filter(\.isOpen)
+        let oneTime = plan.recurrenceUnit != .none ? nil
+            : processed.map(\.occurrenceIndex) == [0] ? processed.first
+            : previous.recurrenceUnitRaw == RecurrenceUnit.none.rawValue && open.count == 1 ? open.first : nil
+        let pending = plan.amountMode == .perOccurrence && plan.category != .reminder
+        let wasPending = previous.amountModeRaw == AmountMode.perOccurrence.rawValue
+            && previous.categoryRaw != BillCategory.reminder.rawValue
+        for bill in processed.filter({ $0.isOpen && $0 !== oneTime }) + [oneTime].compactMap({ $0 }) {
+            let shown = (bill.title, bill.categoryRaw, bill.amount, bill.amountPending, bill.dueDate)
+            if bill === oneTime, bill.isOpen {
+                bill.categoryRaw = plan.categoryRaw
+                if !bill.isEdited || plan.note != previous.note { bill.note = plan.note }
+                if !bill.isEdited || !calendar.isDate(plan.startDate, inSameDayAs: previous.startDate) {
+                    bill.scheduledDueDate = plan.startDate
+                    bill.dueDate = plan.startDate
+                    bill.billingMonth = calendar.date(
+                        from: calendar.dateComponents([.year, .month], from: plan.startDate)
+                    ) ?? plan.startDate
+                }
+                if !bill.isEdited || pending != wasPending || plan.fixedAmount != previous.fixedAmount {
+                    let amount = pending ? 0 : (plan.fixedAmount ?? 0)
+                    guard amount >= bill.paidAmount else { throw ValidationError.paidAmountExceedsAmount }
+                    bill.amount = amount
+                    bill.amountPending = pending
+                    bill.minimumPayment = pending ? nil : bill.minimumPayment.map { min($0, amount) }
+                }
+            }
+            bill.title = plan.title
+            if shown != (bill.title, bill.categoryRaw, bill.amount, bill.amountPending, bill.dueDate) {
+                bill.updatedAt = max(now(), bill.updatedAt.addingTimeInterval(0.001))
+            }
+        }
     }
 
     private func applyFutureReplacement(
         for plan: BillPlan, bills: [Bill], previousRule: RecurrenceRule, from effectiveDate: Date
     ) throws -> Set<UUID> {
-        guard plan.isActive else { return [] }
         let today = calendar.startOfDay(for: effectiveDate)
         let rule = plan.recurrenceRule
+        guard plan.isActive else {
+            (plan.scheduleBaseIndex, plan.scheduleEffectiveDate) = Self.stoppedSegment(
+                for: plan, rule: rule, previousRule: previousRule, today: today, calendar: calendar
+            )
+            return []
+        }
         let schedule = try Self.replacementSchedule(
             for: plan, rule: rule, today: today, calendar: calendar, previousRule: previousRule
         )
+        return try applySchedule(schedule, to: plan, bills: bills, today: today)
+    }
+
+    private func applySchedule(
+        _ schedule: (base: Int, effectiveDate: Date, kept: Set<Int>), to plan: BillPlan, bills: [Bill], today: Date
+    ) throws -> Set<UUID> {
+        let rule = plan.recurrenceRule
         let clean = bills.filter { Self.isCleanFutureOccurrence($0, today: today, calendar: calendar) }
         let cleanIDs = Set(clean.map(\.id))
         var retained = bills.filter { !cleanIDs.contains($0.id) }
@@ -579,11 +957,15 @@ struct BillPlanCoordinator {
         let amount = pending ? 0 : (plan.fixedAmount ?? 0)
         for bill in clean {
             let offset = bill.occurrenceIndex - schedule.base
-            guard let projection, offset >= 0, offset < projection.sourceIndexes.count,
-                  try dueDate(at: bill.occurrenceIndex) == calendar.startOfDay(for: bill.scheduledDueDate) else {
-                removed.insert(bill.id)
-                modelContext.delete(bill)
-                continue
+            let isOneTimeDay = projection == nil && rule.unit == .none
+                && calendar.isDate(bill.scheduledDueDate, inSameDayAs: rule.startDate)
+            if !schedule.kept.contains(bill.occurrenceIndex), !isOneTimeDay {
+                guard let projection, offset >= 0, offset < projection.sourceIndexes.count,
+                      try dueDate(at: bill.occurrenceIndex) == calendar.startOfDay(for: bill.scheduledDueDate) else {
+                    removed.insert(bill.id)
+                    modelContext.delete(bill)
+                    continue
+                }
             }
             // 日期、序号都没变，保留原 ID 和延后提醒，只同步来自计划的字段。
             if bill.amount != amount || bill.amountPending != pending
@@ -600,6 +982,17 @@ struct BillPlanCoordinator {
         }
         if let projection {
             _ = try ensureOccurrences(for: plan, existing: retained, today: today, projection: projection)
+        } else if rule.unit == .none, calendar.startOfDay(for: rule.startDate) >= today, !retained.contains(where: {
+            calendar.isDate($0.scheduledDueDate, inSameDayAs: rule.startDate)
+                || calendar.isDate($0.dueDate, inSameDayAs: rule.startDate)
+        }) {
+            plan.scheduleBaseIndex = (retained.map(\.occurrenceIndex).max() ?? -1) + 1
+            modelContext.insert(Bill.makeOccurrence(
+                plan: plan,
+                occurrence: RecurrenceOccurrence(index: plan.scheduleBaseIndex, scheduledDate: rule.startDate),
+                calendar: calendar,
+                now: now()
+            ))
         }
         return removed
     }
@@ -792,11 +1185,11 @@ enum ScheduleIntegrityError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .conflictingSchedule:
-            "新日期与已处理的账期冲突，请调整首次日期或重复周期后再保存。"
+            "新日期与已有记录、已修改或已跳过的某一期冲突，请调整首次日期或重复周期后再保存。"
         case .illegalOccurrenceIdentity:
-            "账期身份异常，无法安全重排，请稍后重试或从备份恢复。"
+            "账单记录异常，无法更新以后各期，请稍后重试或从备份恢复。"
         case .generationLimitExceeded:
-            "账期数量异常，已停止生成，请检查计划日期和周期。"
+            "账单期数过多，无法安排各期，请检查首次日期和重复周期。"
         }
     }
 }
@@ -810,7 +1203,6 @@ enum NotificationLifecycle {
         shouldShowCapacityWarning: ((NotificationReconcileReport) -> Bool)? = nil
     ) async -> String? {
         guard scenePhase == .active else { return nil }
-        await scheduler.refreshBadgeAuthorizationIfNeeded()
         var userMessage: String?
         do {
             try BillPlanCoordinator(modelContext: modelContext).reconcile()
@@ -819,8 +1211,9 @@ enum NotificationLifecycle {
                 "周期账期对账失败: \(String(describing: error), privacy: .public)"
             )
             userMessage = (error as? ScheduleIntegrityError)?.errorDescription
-                ?? "部分账期未能更新，相关提醒可能不完整，请重新打开应用后重试。"
+                ?? "部分账单未能更新，相关提醒可能不完整，请重新打开应用后重试。"
         }
+        await scheduler.refreshBadgeAuthorizationIfNeeded()
         let report = await NotificationCoordinator(
             modelContext: modelContext,
             scheduler: scheduler
@@ -851,7 +1244,7 @@ enum NotificationLifecycle {
             planFailed = true
         }
         let report = await NotificationCoordinator(modelContext: modelContext, scheduler: scheduler).reconcile()
-        if planFailed { return "已保存，但账单更新失败，请重新打开应用后重试。" }
+        if planFailed { return "已保存，但以后各期未能更新，请重新打开应用后重试。" }
         if scheduler.shouldPresentCapacityWarning(for: report) { return "已保存，但\(report.capacityDescription)" }
         if report.isSuccessful || report.failedOnlyForAuthorization { return nil }
         return "已保存，但提醒未生效，请稍后重试。"

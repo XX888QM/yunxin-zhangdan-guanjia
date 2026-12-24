@@ -3,6 +3,8 @@ import WidgetKit
 
 @main
 struct CreditCardManagerWidgetBundle: WidgetBundle {
+    init() { BeijingTime.useAsDefault() }
+
     var body: some Widget { CreditCardManagerWidget() }
 }
 
@@ -123,7 +125,7 @@ private struct LockScreenWidgetView: View {
             .accessibilityElement(children: .combine)
             .accessibilityLabel(snapshot.overdueCount > 0
                 ? "已逾期\(snapshot.overdueCount)笔"
-                : "未来七天待还\(snapshot.totalCount)笔")
+                : "未来七天共\(snapshot.totalCount)笔待处理")
             .widgetURL(first.map(billURL))
         default:
             // 大字号下三行超出 76pt 高：放不下就合成两行（逾期天数在前，名字可被截断）。

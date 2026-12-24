@@ -33,6 +33,7 @@
 		34ABD68728FCAE5A98AD9AAF /* NotificationSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5563A5376E3F3A093E8997D2 /* NotificationSettingsView.swift */; };
 		3D9AE68626204DC0D6A971A5 /* BillPlanFormView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A4C7791BBDDBCDC3D4A1DE1E /* BillPlanFormView.swift */; };
 		421BE8114B23AB6FEF1B7A55 /* SchemaMigrationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 712E8E4413BAA4C9F6B13EB2 /* SchemaMigrationTests.swift */; };
+		474DA6F2D863557D4282FD97 /* BeijingTime.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6C79701B77F5C1C174D03E91 /* BeijingTime.swift */; };
 		49CEE238B733C3C5698C0EE1 /* PrivacyShieldPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = 52E933DEE32F646EA30652F5 /* PrivacyShieldPolicy.swift */; };
 		4E007082E1138CE95F652C39 /* BackupHistoryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78B5AF9AFCD26804320354A4 /* BackupHistoryTests.swift */; };
 		500773A793972FD3BAD63FA5 /* QuickFeedback.swift in Sources */ = {isa = PBXBuildFile; fileRef = FF99BF550189C64E55196710 /* QuickFeedback.swift */; };
@@ -48,6 +49,7 @@
 		7471CEF44DFED87B714D5DA2 /* UnlockPromptPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9DBB9D0A9EFAE316B02A3DDB /* UnlockPromptPolicy.swift */; };
 		7A95B991FC6F2CD173798CC7 /* SensitiveReferenceFormatter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1593B8F610BA79986391AB07 /* SensitiveReferenceFormatter.swift */; };
 		7BD5EBF01ACD15DC24AB2AA6 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = BBDB66D5000E4526BE17D145 /* PrivacyInfo.xcprivacy */; };
+		7C5226FD4DEC2296E3A3FC0A /* BeijingTime.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6C79701B77F5C1C174D03E91 /* BeijingTime.swift */; };
 		7E6CAC3CD65A61E3AFD8DD1F /* ReviewRegressionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9E706ADC44E199C0907038D0 /* ReviewRegressionTests.swift */; };
 		8503E731B3DDA9C3E6AD356A /* BillViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = F2C046FF56D6E9C629AD0723 /* BillViews.swift */; };
 		86DD0910C263220396F271C5 /* WidgetSnapshotStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2FE6FBCAB51FB626E2D229C5 /* WidgetSnapshotStore.swift */; };
@@ -170,6 +172,7 @@
 		5563A5376E3F3A093E8997D2 /* NotificationSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotificationSettingsView.swift; sourceTree = "<group>"; };
 		559829BF3D77D0F635A4DBF2 /* BillEditTransaction.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BillEditTransaction.swift; sourceTree = "<group>"; };
 		6A0E1EF4BDDD1650E09A0EAC /* RepaymentReview.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RepaymentReview.swift; sourceTree = "<group>"; };
+		6C79701B77F5C1C174D03E91 /* BeijingTime.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BeijingTime.swift; sourceTree = "<group>"; };
 		6F8A255CD57391D9E8391FB8 /* CreditCardManagerApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CreditCardManagerApp.swift; sourceTree = "<group>"; };
 		712E8E4413BAA4C9F6B13EB2 /* SchemaMigrationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SchemaMigrationTests.swift; sourceTree = "<group>"; };
 		71C2C89F7EB430899CC82749 /* CreditCardManager.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = CreditCardManager.entitlements; sourceTree = "<group>"; };
@@ -229,6 +232,7 @@
 		04CEF22FDACDCDF8CDF46187 /* Shared */ = {
 			isa = PBXGroup;
 			children = (
+				6C79701B77F5C1C174D03E91 /* BeijingTime.swift */,
 				2FE6FBCAB51FB626E2D229C5 /* WidgetSnapshotStore.swift */,
 			);
 			path = Shared;
@@ -611,6 +615,7 @@
 				15A660A5A676D3C1F0AE68E7 /* AutoBackupService.swift in Sources */,
 				24A56A5BB107A34BCA34393D /* BackupReminderPolicy.swift in Sources */,
 				F03809F71EC627DF115572BA /* BackupSettingsView.swift in Sources */,
+				474DA6F2D863557D4282FD97 /* BeijingTime.swift in Sources */,
 				DAB73A0532B04FC5EDB508A6 /* BillBackup.swift in Sources */,
 				8F5E243800D053468BC086A7 /* BillCategoryIcon.swift in Sources */,
 				ACAE4F3E0E69A8B65D4C16B1 /* BillEditTransaction.swift in Sources */,
@@ -656,6 +661,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				7C5226FD4DEC2296E3A3FC0A /* BeijingTime.swift in Sources */,
 				2C4849A320AAF5F7B9189269 /* CreditCardManagerWidget.swift in Sources */,
 				86DD0910C263220396F271C5 /* WidgetSnapshotStore.swift in Sources */,
 			);
@@ -772,6 +778,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = CreditCardManager/CreditCardManager.entitlements;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				GENERATE_INFOPLIST_FILE = NO;
@@ -861,7 +868,7 @@
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				CODE_SIGN_STYLE = Automatic;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 22;
+				CURRENT_PROJECT_VERSION = 23;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				DEVELOPMENT_TEAM = GQ88TJ8DVY;
 				ENABLE_NS_ASSERTIONS = NO;
@@ -876,7 +883,7 @@
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
-				MARKETING_VERSION = 1.0.13;
+				MARKETING_VERSION = 1.0.14;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -923,7 +930,7 @@
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				CODE_SIGN_STYLE = Automatic;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 22;
+				CURRENT_PROJECT_VERSION = 23;
 				DEBUG_INFORMATION_FORMAT = dwarf;
 				DEVELOPMENT_TEAM = GQ88TJ8DVY;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
@@ -944,7 +951,7 @@
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
-				MARKETING_VERSION = 1.0.13;
+				MARKETING_VERSION = 1.0.14;
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				MTL_FAST_MATH = YES;
 				ONLY_ACTIVE_ARCH = YES;
@@ -961,6 +968,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = CreditCardManager/CreditCardManager.entitlements;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				GENERATE_INFOPLIST_FILE = NO;

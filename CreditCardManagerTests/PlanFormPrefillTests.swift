@@ -327,7 +327,7 @@ final class PlanFormPrefillTests: XCTestCase {
             after: today, calendar: calendar
         )
         XCTAssertFalse(missing.scheduled)
-        XCTAssertTrue(missing.text.contains("名额已满"))
+        XCTAssertTrue(missing.text.contains("本期暂未安排提醒"))
     }
 
     // MARK: 短信识别预填
@@ -486,7 +486,7 @@ final class PlanFormPrefillTests: XCTestCase {
                 firstDueDate: first.fields.exactStartDate, today: now, calendar: calendar
             )
             XCTAssertEqual(next.fields, CardPrefill(), text)
-            XCTAssertTrue(next.note?.contains("未应用") == true, text)
+            XCTAssertTrue(next.note?.contains("未使用") == true, text)
         }
     }
 
@@ -498,7 +498,7 @@ final class PlanFormPrefillTests: XCTestCase {
             firstDueDate: date(2026, 12, 25), today: now, calendar: calendar
         )
         XCTAssertEqual(manual.fields, CardPrefill())
-        XCTAssertTrue(manual.note?.contains("原金额和账期") == true)
+        XCTAssertTrue(manual.note?.contains("原金额和日期") == true)
         let mismatch = CardPrefill.forNewPlan(
             from: parsed, currentTitle: "", currentAmount: "", usesStatementOffset: true,
             firstDueDate: date(2026, 12, 25), today: now, calendar: calendar

@@ -268,7 +268,7 @@ final class AppSessionTests: XCTestCase {
 
     func testBiometryLockoutDoesNotPermanentlyBlockApp() async {
         let authentication = FakeAuthenticationClient(results: [
-            .failed(message: "生物识别已锁定，请使用设备密码解锁，或稍后重试。"),
+            .failed(message: "面容 ID 或触控 ID 已锁定，请使用设备密码解锁，或稍后重试。"),
             .success
         ])
         let lock = AppLockService(authentication: authentication)

@@ -33,7 +33,7 @@ enum AppBackgroundRefresh {
         guard !didRegister else { return true }
         didRegister = BGTaskScheduler.shared.register(
             forTaskWithIdentifier: taskIdentifier,
-            using: nil
+            using: .main
         ) { task in
             guard let refreshTask = task as? BGAppRefreshTask else {
                 task.setTaskCompleted(success: false)
@@ -44,7 +44,7 @@ enum AppBackgroundRefresh {
                 scheduleNext(isUITesting: false)
                 return await run(container: containerProvider(), scheduler: scheduler)
             }
-            refreshTask.expirationHandler = { work.cancel() }
+            refreshTask.expirationHandler = { @Sendable in work.cancel() }
             Task {
                 let result = await work.value
                 refreshTask.setTaskCompleted(success: result.taskSucceeded)

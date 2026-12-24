@@ -42,7 +42,8 @@ enum NotificationPlanAllocator {
         plans: [ReminderPlan],
         limit: Int = defaultLimit,
         nearTermCutoff: Date?,
-        deferredBillIDs: Set<UUID> = []
+        deferredBillIDs: Set<UUID> = [],
+        nextBillIDs: Set<UUID> = []
     ) -> [ReminderPlan] {
         guard let nearTermCutoff else { return select(plans: plans, limit: limit) }
         guard limit > 0, !plans.isEmpty else { return [] }
@@ -67,7 +68,11 @@ enum NotificationPlanAllocator {
         let advance = guaranteed.filter(\.isDueDay).compactMap { due in
             current[due.billID]?.filter { $0.kind == .preDue && $0.fireDate < due.fireDate }.min(by: earlier)
         }.sorted(by: earlier).prefix(limit - guaranteed.count)
-        let reserved = guaranteed + advance
+        let nearIDs = Set((guaranteed + advance).filter { $0.fireDate < nearTermCutoff }.map(\.billID))
+        let nearest = current.filter { !nearIDs.contains($0.key) }.values.compactMap { group in
+            group.filter { $0.fireDate < nearTermCutoff }.min(by: earlier)
+        }.sorted(by: earlier).prefix(limit - guaranteed.count - advance.count)
+        let reserved = guaranteed + advance + nearest
         let reservedIDs = Set(reserved.map(\.identifier))
         let remaining = plans.filter { !reservedIDs.contains($0.identifier) }
         let nearTerm = select(
@@ -83,7 +88,13 @@ enum NotificationPlanAllocator {
             plans: laterPlans.filter { deferredBillIDs.contains($0.billID) },
             limit: limit - reserved.count - nearTerm.count - laterCurrent.count
         )
-        return reserved + nearTerm + laterCurrent + laterDeferred
+        let nextDue = plans.filter {
+            nextBillIDs.contains($0.billID) && $0.isDueDay && !reservedIDs.contains($0.identifier)
+        }.sorted(by: earlier).prefix(limit - reserved.count)
+        let nextIDs = Set(nextDue.map(\.identifier))
+        let others = (nearTerm + laterCurrent + laterDeferred).filter { !nextIDs.contains($0.identifier) }
+        return reserved + nextDue
+            + (others.filter(\.isDueDay) + others.filter { !$0.isDueDay }).prefix(limit - reserved.count - nextDue.count)
     }
 
     static func select(plans: [ReminderPlan], limit: Int = defaultLimit) -> [ReminderPlan] {

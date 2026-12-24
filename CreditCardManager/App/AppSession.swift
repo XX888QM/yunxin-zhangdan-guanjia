@@ -29,6 +29,14 @@ final class AppSession: ObservableObject {
         defaults.set(date, forKey: Self.backupReminderSnoozedUntilKey)
     }
 
+    func clearBackupHistory() {
+        lastSuccessfulBackupAt = nil
+        backupReminderSnoozedUntil = nil
+        for key in [Self.lastSuccessfulBackupAtKey, Self.backupReminderSnoozedUntilKey, Self.reminderCapacityWarningBillIDsKey] {
+            defaults.removeObject(forKey: key)
+        }
+    }
+
     /// 同一批或更少的近期无提醒账单不重复提示；出现新账单或风险恢复后再提示。
     func shouldShowReminderCapacityWarning(uncoveredBillIDs: Set<UUID>) -> Bool {
         guard !uncoveredBillIDs.isEmpty else {

@@ -655,7 +655,11 @@ final class PaymentRecordTests: XCTestCase {
         let mutations: [(String, (inout PlanBackupRecord) -> Void)] = [
             ("空标题", { $0.title = "   " }),
             ("超长标题", {
-                $0.title = String(repeating: "账", count: SensitiveReferenceFormatter.titleMaxLength + 1)
+                $0.title = String(repeating: "账", count: BillInputRules.maximumNoteLength + 1)
+            }),
+            ("该分类没有姓名栏", {
+                $0.categoryRaw = BillCategory.phone.rawValue
+                $0.payeeName = "张三"
             }),
             ("未知枚举", { $0.recurrenceUnitRaw = "quarter" }),
             ("负金额", { $0.fixedAmount = -1 }),

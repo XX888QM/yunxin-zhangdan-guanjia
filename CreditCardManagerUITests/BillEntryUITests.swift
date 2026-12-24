@@ -146,7 +146,7 @@ final class BillEntryUITests: XCTestCase {
         XCTAssertTrue(rentCard.waitForExistence(timeout: 5))
         rentCard.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5))
             .press(forDuration: 0.1, thenDragTo: rentCard.coordinate(withNormalizedOffset: CGVector(dx: 0.1, dy: 0.5)))
-        let editAction = app.buttons["编辑"].firstMatch
+        let editAction = app.buttons["修改本期"].firstMatch
         XCTAssertTrue(editAction.waitForExistence(timeout: 5))
         editAction.tap()
         XCTAssertTrue(app.navigationBars["修改本期账单"].waitForExistence(timeout: 5), "首页编辑计划账期应打开本期金额编辑")
@@ -235,7 +235,7 @@ final class BillEntryUITests: XCTestCase {
         delete.tap()
         let confirmation = app.alerts["删除「房租」？"]
         XCTAssertTrue(confirmation.waitForExistence(timeout: 5))
-        XCTAssertTrue(confirmation.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "全部 4 期"))
+        XCTAssertTrue(confirmation.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "共 4 期"))
             .firstMatch.exists)
         confirmation.buttons["取消"].tap()
         XCTAssertTrue(app.buttons["plan.detail.delete"].waitForExistence(timeout: 5))
@@ -277,6 +277,7 @@ final class BillEntryUITests: XCTestCase {
         let planRow = app.buttons.matching(identifier: "bills.plan.row").firstMatch
         XCTAssertTrue(planRow.waitForExistence(timeout: 5))
         XCTAssertTrue(planRow.label.contains("已逾期 3 期"), planRow.label)
+        XCTAssertTrue(planRow.label.contains("17,500"), "应与待办页的逾期合计一致：\(planRow.label)")
         planRow.tap()
 
         let repay = app.buttons["plan.detail.repay"]

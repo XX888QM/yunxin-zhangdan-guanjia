@@ -30,6 +30,7 @@ struct HomeDashboard {
     var overdueOutstanding: Decimal = 0
     /// 今天到期、金额已填的剩余待还合计。
     var todayDueOutstanding: Decimal = 0
+    var todayDueCount = 0
     /// 月底单独列出下月初 7 天内的待还金额。
     var crossMonthWeekOutstanding: Decimal = 0
     var monthTotalCount = 0
@@ -39,7 +40,6 @@ struct HomeDashboard {
 
     var hasPastDue: Bool { overdueCount + overduePendingCount > 0 }
     var hasOpenItems: Bool { !(today.isEmpty && week.isEmpty && later.isEmpty) }
-    var openItemCount: Int { today.count + week.count + later.count }
 
     /// `bills` 须已按 dueDate 升序（@Query 保证）。
     init(bills: [Bill], now: Date, calendar: Calendar) {
@@ -101,7 +101,10 @@ struct HomeDashboard {
                 if !bill.amountPending {
                     if inThisMonth { outstanding += remaining } else { crossMonthWeekOutstanding += remaining }
                     if due < todayStart { overdueOutstanding += remaining }
-                    if due == todayStart { todayDueOutstanding += remaining }
+                    if due == todayStart {
+                        todayDueOutstanding += remaining
+                        todayDueCount += 1
+                    }
                 }
             }
             let overdue = due < todayStart && !bill.amountPending
@@ -142,9 +145,10 @@ struct HomeView: View {
         let requestingPermission: Bool
     }
 
-    private struct BillDestination: Hashable {
-        let bill: Bill
-        var paymentID: UUID?
+    private enum Destination: Hashable {
+        case bill(Bill, paymentID: UUID? = nil)
+        case reminders
+        case statistics
     }
 
     private struct RepaymentDestination: Identifiable {
@@ -186,15 +190,13 @@ struct HomeView: View {
     @State private var upcoming: [UpcomingBillReminder]?
     @State private var loadedReminderKey: ReminderRefresh?
     @State private var showsAddBill = false
-    @State private var showsStatistics = false
     @State private var exportsBackup = false
     @State private var repayment: RepaymentDestination?
     @State private var pendingDeleteBill: Bill?
     @State private var editAmountBill: Bill?
     @State private var fillAmountBill: Bill?
-    @State private var navigateBill: BillDestination?
+    @State private var destination: Destination?
     @State private var showsAllPayments = false
-    @State private var showsReminders = false
     @State private var showsLater = false
     @State private var isActing = false
     @State private var toast: UndoToastItem?
@@ -229,13 +231,13 @@ struct HomeView: View {
                 } else if !dashboard.hasOpenItems {
                     finishedState(dashboard).homeRow()
                 } else {
-                    billSection("待处理", items: dashboard.today, identifier: "home.section.today")
+                    billSection("优先处理", items: dashboard.today, identifier: "home.section.today")
                     billSection("7 天内到期", items: dashboard.week, identifier: "home.section.week")
                     laterSection(dashboard.later)
                 }
                 RecentPaymentsSection(expanded: $showsAllPayments, stackedCards: stackedCards) { bill, paymentID in
                     toast = nil
-                    navigateBill = BillDestination(bill: bill, paymentID: paymentID)
+                    destination = .bill(bill, paymentID: paymentID)
                 }
             }
             .listStyle(.plain)
@@ -243,12 +245,13 @@ struct HomeView: View {
             .background(AppStyle.canvas)
             .undoToast($toast, isBusy: isActing, onViewBill: { id in
                 if let bill = bills.first(where: { $0.id == id }) {
-                    navigateBill = BillDestination(bill: bill)
+                    destination = .bill(bill)
                 }
             }) { token in
                 run { try await $0.undo(token) }
             }
             .navigationTitle("待办")
+            .solidTopEdge()
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
@@ -265,18 +268,19 @@ struct HomeView: View {
                     .accessibilityIdentifier("bill.add")
                 }
             }
-            .navigationDestination(item: $navigateBill) { destination in
-                BillOccurrenceDetailView(
-                    bill: destination.bill,
-                    notificationScheduler: notificationScheduler,
-                    targetPaymentID: destination.paymentID
-                )
-            }
-            .navigationDestination(isPresented: $showsReminders) {
-                ReminderSettingsView(notificationScheduler: notificationScheduler)
-            }
-            .navigationDestination(isPresented: $showsStatistics) {
-                StatisticsView(notificationScheduler: notificationScheduler)
+            .navigationDestination(item: $destination) { destination in
+                switch destination {
+                case let .bill(bill, paymentID):
+                    BillOccurrenceDetailView(
+                        bill: bill,
+                        notificationScheduler: notificationScheduler,
+                        targetPaymentID: paymentID
+                    )
+                case .reminders:
+                    ReminderSettingsPage(notificationScheduler: notificationScheduler)
+                case .statistics:
+                    StatisticsPage(notificationScheduler: notificationScheduler)
+                }
             }
             .fullScreenCover(isPresented: $showsAddBill) {
                 NavigationStack {
@@ -375,16 +379,12 @@ struct HomeView: View {
     @ViewBuilder
     private func billSection(_ title: String, items: [HomeDashboard.Item], identifier: String) -> some View {
         if !items.isEmpty {
-            Section {
-                ForEach(items) { item in
-                    card(item)
-                }
-            } header: {
-                Text("\(title) · \(items.count) 笔")
-                    .font(.headline)
-                    .foregroundStyle(AppStyle.ink)
-                    .accessibilityAddTraits(.isHeader)
-                    .accessibilityIdentifier(identifier)
+            Text("\(title) · \(items.count) 笔")
+                .accessibilityAddTraits(.isHeader)
+                .accessibilityIdentifier(identifier)
+                .homeTitle()
+            ForEach(items) { item in
+                card(item)
             }
         }
     }
@@ -392,33 +392,29 @@ struct HomeView: View {
     @ViewBuilder
     private func laterSection(_ items: [HomeDashboard.Item]) -> some View {
         if !items.isEmpty {
-            Section {
-                if showsLater {
-                    ForEach(items) { item in
-                        card(item)
-                    }
+            Button {
+                withAnimation { showsLater.toggle() }
+            } label: {
+                HStack {
+                    Text("本月稍后 · \(items.count) 笔")
+                    Spacer()
+                    AppIcon("chevron-right", size: 17)
+                        .foregroundStyle(AppStyle.secondary)
+                        .rotationEffect(.degrees(showsLater ? 90 : 0))
                 }
-            } header: {
-                Button {
-                    withAnimation { showsLater.toggle() }
-                } label: {
-                    HStack {
-                        Text("本月稍后 · \(items.count) 笔")
-                            .font(.headline)
-                            .foregroundStyle(.primary)
-                        Spacer()
-                        AppIcon("chevron-right", size: 17)
-                            .foregroundStyle(AppStyle.secondary)
-                            .rotationEffect(.degrees(showsLater ? 90 : 0))
-                    }
-                    .frame(minHeight: 44)
-                    .contentShape(Rectangle())
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("本月稍后，\(items.count) 笔")
+            .accessibilityValue(showsLater ? "已展开" : "已收起")
+            .accessibilityHint(showsLater ? "收起" : "展开")
+            .accessibilityIdentifier("home.section.later")
+            .homeTitle()
+            if showsLater {
+                ForEach(items) { item in
+                    card(item)
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("本月稍后，\(items.count) 笔")
-                .accessibilityValue(showsLater ? "已展开" : "已收起")
-                .accessibilityHint(showsLater ? "双击收起" : "双击展开")
-                .accessibilityIdentifier("home.section.later")
             }
         }
     }
@@ -431,7 +427,7 @@ struct HomeView: View {
             isBusy: isActing,
             onOpen: {
                 toast = nil
-                navigateBill = BillDestination(bill: bill)
+                destination = .bill(bill)
             },
             onPrimary: { primaryAction(bill) },
             onPartial: {
@@ -451,16 +447,16 @@ struct HomeView: View {
             Button {
                 editAmountBill = bill
             } label: {
-                Label { Text("编辑") } icon: { AppIcon("pencil", size: 18) }
+                Label { Text("修改本期") } icon: { AppIcon("pencil", size: 18) }
             }
-            .tint(.accentColor)
+            .tint(AppStyle.buttonFill)
         }
     }
 
     private func missingDueDayLink(count: Int) -> some View {
         Button {
             toast = nil
-            showsReminders = true
+            destination = .reminders
         } label: {
             HStack {
                 AppIcon("circle-alert", size: 18).foregroundStyle(AppStatusColor.soon)
@@ -509,7 +505,7 @@ struct HomeView: View {
                 if !outcome.recordChanged { Haptics.success() }
                 var message = outcome.message
                 if outcome.isCurrentFullPayment, let paidBill, let amount {
-                    message = "已记录还款 \(AppFormat.currency(amount))\n\(paidBill.homeName) · \(paymentDateText(paidBill.dueDate))到期"
+                    message = "已记录 \(AppFormat.currency(amount))\n\(paidBill.homeName) · \(paymentDateText(paidBill.dueDate))到期"
                 }
                 toast = UndoToastItem(
                     message: message, undo: outcome.undo,
@@ -531,11 +527,11 @@ struct HomeView: View {
     private func presentPostSaveWarning(_ report: PaymentRecordPostSaveReport?) -> Bool {
         guard let report else { return false }
         if report.scheduleErrorMessage != nil {
-            actionMessage = "已记录，但下一期生成失败，请稍后重新打开应用。"
+            actionMessage = "已保存，但以后各期未能更新，请稍后重新打开应用。"
         } else if notificationScheduler.shouldPresentCapacityWarning(for: report.notificationReport) {
-            actionMessage = "已记录，但\(report.notificationReport.capacityDescription)"
+            actionMessage = "已保存，但\(report.notificationReport.capacityDescription)"
         } else if !report.notificationReport.isSuccessful, !report.notificationReport.failedOnlyForAuthorization {
-            actionMessage = "已记录，提醒未生效"
+            actionMessage = "已保存，提醒未生效"
         } else {
             return false
         }
@@ -562,15 +558,15 @@ struct HomeView: View {
             if let bill = dashboard.nextOpenBill {
                 NextBillHeader(
                     bill: bill,
-                    authorization: notificationStatus,
+                    authorization: hasLoadedNotificationStatus ? notificationStatus : nil,
                     alerts: alertSetting,
                     upcoming: isCurrent && !isActing ? upcoming : nil,
                     frequency: notificationScheduler.currentPreferences().overdueFrequency,
-                    openBill: { navigateBill = BillDestination(bill: bill) },
-                    openReminders: { showsReminders = true }
+                    openBill: { destination = .bill(bill) },
+                    openReminders: { destination = .reminders }
                 )
             }
-            HomeSummaryHeader(dashboard: dashboard) { showsStatistics = true }
+            HomeSummaryHeader(dashboard: dashboard) { destination = .statistics }
         }
         .background(AppStyle.surface)
         .clipShape(RoundedRectangle(cornerRadius: AppStyle.radius, style: .continuous))
@@ -581,14 +577,16 @@ struct HomeView: View {
     private var emptyState: some View {
         ContentUnavailableView {
             // 标识挂在标题文字上：挂在 ContentUnavailableView 外层会落到它内部的 ScrollView 上。
-            Label { Text("暂无账单") } icon: { AppIcon("receipt-text", size: 46) }
-                .accessibilityIdentifier("home.empty")
+            VStack(spacing: 12) {
+                AppIconTile("receipt-text", size: 48)
+                Text("暂无账单").font(.headline).accessibilityIdentifier("home.empty")
+            }
         } description: {
             Text("添加信用卡、房租或话费账单，设置到期提醒。")
         } actions: {
             Button("添加第一笔账单") { showsAddBill = true }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
+                .buttonStyle(PrimaryButtonStyle())
+                .frame(maxWidth: 200)
         }
         .padding(.top, 40)
     }
@@ -630,6 +628,7 @@ struct HomeView: View {
                     openURL(url)
                 }
                 .buttonStyle(.borderedProminent)
+                .tint(AppStyle.buttonFill)
                 .accessibilityIdentifier("home.notification.openSystemSettings")
             }
         } else if hasLoadedNotificationStatus, notificationStatus == .notDetermined {
@@ -651,18 +650,30 @@ struct HomeView: View {
                     }
                 }
                 .buttonStyle(.borderedProminent)
+                .tint(AppStyle.buttonFill)
                 .disabled(requestingPermission)
                 .accessibilityIdentifier("home.notification.enable")
             }
             .accessibilityIdentifier("home.notification.notDetermined")
+        } else if let failure = autoBackup.lastFailureMessage {
+            tip("自动备份失败", detail: failure, background: AppStatusColor.soon.opacity(0.14)) {
+                NavigationLink("前往处理") {
+                    BackupSettingsView(session: session, notificationScheduler: notificationScheduler)
+                }
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(AppStyle.accent)
+                .accessibilityIdentifier("home.autoBackupFailure.open")
+            }
+            .accessibilityIdentifier("home.autoBackupFailure")
         } else if showsBackupReminder {
             let days = BackupReminderPolicy.daysSinceBackup(session.lastSuccessfulBackupAt, now: Date())
             tip(
                 days.map { "已 \($0) 天未备份。更换设备前，请先导出备份。" } ?? "尚未备份。更换设备前，请先导出备份。",
                 background: AppStyle.surface
             ) {
-                Button("立即备份") { exportsBackup = true }
+                Button("导出备份") { exportsBackup = true }
                     .buttonStyle(.borderedProminent)
+                    .tint(AppStyle.buttonFill)
                     .accessibilityIdentifier("home.backupReminder.go")
                 Button("稍后提醒") {
                     let until = Calendar.current.date(
@@ -707,6 +718,8 @@ struct HomeView: View {
         .accessibilityElement(children: .contain)
     }
 
+    @EnvironmentObject private var autoBackup: AutoBackupService
+
     private var showsBackupReminder: Bool {
         BackupReminderPolicy.shouldRemind(
             lastBackupAt: session.lastSuccessfulBackupAt,
@@ -732,56 +745,55 @@ private struct RecentPaymentsSection: View {
 
     var body: some View {
         if !recentPayments.isEmpty {
-            Section {
-                ForEach(recentPayments.prefix(showsAllPayments ? recentPayments.count : 3)) { record in
-                    if let bill = record.bill, let paidAt = record.paidAt {
-                        let remaining = BillRules.remaining(amount: bill.amount, paid: bill.paidAmount)
-                        let status = remaining > 0 ? "本期待还 \(AppFormat.currency(remaining))" : "本期已还清"
-                        Button {
-                            openPayment(bill, record.id)
-                        } label: {
-                            HStack(spacing: 12) {
-                                if !stackedCards {
-                                    BillCategoryIcon(category: bill.category, size: 36)
-                                }
-                                VStack(alignment: .leading, spacing: 5) {
-                                    let labels = Group {
-                                        Text(bill.homeName).font(.headline)
-                                        Text(AppFormat.currency(record.amount)).font(.headline.monospacedDigit())
-                                    }
-                                    ViewThatFits(in: .horizontal) {
-                                        HStack { labels }.frame(maxWidth: .infinity, alignment: .leading)
-                                        VStack(alignment: .leading, spacing: 3) { labels }
-                                    }
-                                    Text("\(paymentDateText(paidAt))还款 · \(paymentDateText(bill.dueDate))到期")
-                                        .font(.subheadline)
-                                        .foregroundStyle(AppStyle.secondary)
-                                    Text(status)
-                                        .font(.subheadline.weight(.medium))
-                                        .foregroundStyle(remaining > 0 ? AppStyle.secondary : AppStatusColor.paid)
-                                }
-                                .fixedSize(horizontal: false, vertical: true)
-                                Spacer(minLength: 4)
-                                AppIcon("chevron-right", size: 16).foregroundStyle(AppStyle.secondary)
+            Text("最近还款")
+                .accessibilityAddTraits(.isHeader)
+                .homeTitle()
+            ForEach(recentPayments.prefix(showsAllPayments ? recentPayments.count : 3)) { record in
+                if let bill = record.bill, let paidAt = record.paidAt {
+                    let remaining = BillRules.remaining(amount: bill.amount, paid: bill.paidAmount)
+                    let status = remaining > 0 ? "本期待还 \(AppFormat.currency(remaining))" : "本期已还清"
+                    Button {
+                        openPayment(bill, record.id)
+                    } label: {
+                        HStack(spacing: 12) {
+                            if !stackedCards {
+                                BillCategoryIcon(category: bill.category, size: 36)
                             }
-                            .foregroundStyle(AppStyle.ink)
-                            .appPanel(16)
-                            .contentShape(Rectangle())
+                            VStack(alignment: .leading, spacing: 5) {
+                                let labels = Group {
+                                    Text(bill.homeName).font(.headline)
+                                    Text(AppFormat.currency(record.amount)).font(.headline.monospacedDigit())
+                                }
+                                ViewThatFits(in: .horizontal) {
+                                    HStack { labels }.frame(maxWidth: .infinity, alignment: .leading)
+                                    VStack(alignment: .leading, spacing: 3) { labels }
+                                }
+                                Text("\(paymentDateText(paidAt))还款 · \(paymentDateText(bill.dueDate))到期")
+                                    .font(.subheadline)
+                                    .foregroundStyle(AppStyle.secondary)
+                                Text(status)
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(remaining > 0 ? AppStyle.secondary : AppStatusColor.paid)
+                            }
+                            .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 4)
+                            AppIcon("chevron-right", size: 16).foregroundStyle(AppStyle.secondary)
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityHint("查看本期和修改还款")
-                        .accessibilityIdentifier("home.recentPayment")
-                        .homeRow()
+                        .foregroundStyle(AppStyle.ink)
+                        .appPanel(16)
+                        .contentShape(Rectangle())
                     }
-                }
-                if recentPayments.count > 3 {
-                    Button(showsAllPayments ? "收起还款记录" : "查看全部还款记录") {
-                        showsAllPayments.toggle()
-                    }
+                    .buttonStyle(.plain)
+                    .accessibilityHint("查看或修改本期记录")
+                    .accessibilityIdentifier("home.recentPayment")
                     .homeRow()
                 }
-            } header: {
-                Text("最近还款").font(.headline).foregroundStyle(AppStyle.ink)
+            }
+            if recentPayments.count > 3 {
+                Button(showsAllPayments ? "收起还款记录" : "查看全部还款记录") {
+                    showsAllPayments.toggle()
+                }
+                .homeRow()
             }
         }
     }
@@ -793,10 +805,17 @@ private func paymentDateText(_ date: Date) -> String {
 }
 
 private extension View {
-    func homeRow() -> some View {
-        listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
+    func homeRow(top: CGFloat = 6, bottom: CGFloat = 6) -> some View {
+        listRowInsets(EdgeInsets(top: top, leading: 16, bottom: bottom, trailing: 16))
             .listRowSeparator(.hidden)
             .listRowBackground(Color.clear)
+    }
+
+    func homeTitle() -> some View {
+        font(.headline)
+            .foregroundStyle(AppStyle.ink)
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .homeRow(top: 12, bottom: 0)
     }
 }
 
@@ -806,23 +825,19 @@ struct HomeReminderLine {
     let text: String
     let warning: Bool
 
-    init(
+    init?(
         snapshot: BillReminderSnapshot,
-        authorization: UNAuthorizationStatus,
+        authorization: UNAuthorizationStatus?,
         alerts: UNNotificationSetting,
         upcoming: [UpcomingBillReminder]?,
         frequency: OverdueReminderFrequency,
         now: Date = Date(),
         calendar: Calendar = .current
     ) {
+        guard authorization != .denied, authorization != .notDetermined else { return nil }
         guard let upcoming else {
             text = "正在核对提醒安排"
             warning = false
-            return
-        }
-        guard authorization != .denied, authorization != .notDetermined else {
-            text = authorization == .denied ? "通知已关闭，无法发送提醒" : "未授权发送通知"
-            warning = true
             return
         }
         let status = OccurrenceReminderStatus(
@@ -862,7 +877,7 @@ struct HomeReminderLine {
 
 private struct NextBillHeader: View {
     let bill: Bill
-    let authorization: UNAuthorizationStatus
+    let authorization: UNAuthorizationStatus?
     let alerts: UNNotificationSetting
     let upcoming: [UpcomingBillReminder]?
     let frequency: OverdueReminderFrequency
@@ -875,18 +890,19 @@ private struct NextBillHeader: View {
         let days = calendar.dateComponents(
             [.day], from: calendar.startOfDay(for: Date()), to: calendar.startOfDay(for: bill.dueDate)
         ).day ?? 0
-        let title = bill.isReminderItem ? "到期事项" : (days < 0 ? "已过还款日" : "最近还款日")
+        let title = bill.isReminderItem ? "到期事项"
+            : days >= 0 ? "最近还款日" : (bill.amountPending ? "已过到期日" : "最早逾期账单")
         let amount = BillRules.remaining(amount: bill.amount, paid: bill.paidAmount)
         let value = bill.isReminderItem ? "待办理" : (bill.amountPending ? "金额待填" : AppFormat.currency(amount))
         let spoken = bill.isReminderItem || bill.amountPending ? value : "剩余应还 " + spokenCurrency(amount)
         VStack(alignment: .leading, spacing: 0) {
             Button(action: openBill) {
                 VStack(alignment: .leading, spacing: 12) {
-                    HStack {
-                        Text(title)
-                        Spacer(minLength: 4)
-                        Text(dayStatus(days))
-                            .foregroundStyle(days < 0 ? Color.orange : Color.white)
+                    let status = Text(dayStatus(days))
+                        .foregroundStyle(days < 0 ? Color.orange : Color.white)
+                    ViewThatFits(in: .horizontal) {
+                        HStack { Text(title); Spacer(minLength: 4); status }
+                        VStack(alignment: .leading, spacing: 4) { Text(title); status }
                     }
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.white.opacity(0.84))
@@ -912,7 +928,6 @@ private struct NextBillHeader: View {
             .accessibilityLabel("\(title)，\(AppFormat.dueDate(bill.dueDate))，\(bill.homeName)，\(spoken)，\(dayStatus(days))")
             .accessibilityHint("查看本期详情")
             .accessibilityIdentifier("home.nextBill")
-            Rectangle().fill(.white.opacity(0.17)).frame(height: 1)
             reminderRow
         }
         .foregroundStyle(.white)
@@ -967,27 +982,31 @@ private struct NextBillHeader: View {
         let snapshot = BillReminderSnapshot(bill: bill)
         let times = OccurrenceReminderStatus.timelineDates(snapshot: snapshot, upcoming: upcoming ?? [])
         return TimelineView(.explicit(times)) { _ in
-            let line = HomeReminderLine(
+            if let line = HomeReminderLine(
                 snapshot: snapshot, authorization: authorization, alerts: alerts, upcoming: upcoming, frequency: frequency
-            )
-            Button(action: openReminders) {
-                HStack(spacing: 8) {
-                    AppIcon(line.warning ? "bell-off" : "bell", size: 17)
-                        .foregroundStyle(line.warning ? Color.orange : .white)
-                    Text(line.text)
-                        .font(.subheadline.weight(.medium))
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 4)
-                    AppIcon("chevron-right", size: 15).foregroundStyle(.white.opacity(0.7))
+            ) {
+                VStack(spacing: 0) {
+                    Rectangle().fill(.white.opacity(0.17)).frame(height: 1)
+                    Button(action: openReminders) {
+                        HStack(spacing: 8) {
+                            AppIcon(line.warning ? "bell-off" : "bell", size: 17)
+                                .foregroundStyle(line.warning ? Color.orange : .white)
+                            Text(line.text)
+                                .font(.subheadline.weight(.medium))
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 4)
+                            AppIcon("chevron-right", size: 15).foregroundStyle(.white.opacity(0.7))
+                        }
+                        .padding(.vertical, 10)
+                        .frame(minHeight: 47)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(line.text)
+                    .accessibilityHint("查看提醒安排")
+                    .accessibilityIdentifier("home.nextReminder")
                 }
-                .padding(.vertical, 10)
-                .frame(minHeight: 47)
-                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel(line.text)
-            .accessibilityHint("查看提醒安排")
-            .accessibilityIdentifier("home.nextReminder")
         }
     }
 }
@@ -1003,23 +1022,31 @@ private struct HomeSummaryHeader: View {
                 VStack(alignment: .leading, spacing: 2) { headline; statisticsLink }
             }
             if dashboard.monthTotalCount > 0 {
-                HStack(spacing: 12) {
-                    ProgressView(value: Double(dashboard.monthPaidCount), total: Double(dashboard.monthTotalCount))
-                        .tint(AppStyle.accent)
-                        .accessibilityHidden(true)
-                    Text("已还清 \(dashboard.monthPaidCount)/\(dashboard.monthTotalCount) 笔")
-                        .font(.subheadline)
-                        .foregroundStyle(AppStyle.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .layoutPriority(1)
-                        .accessibilityLabel("本月已还清 \(dashboard.monthPaidCount) 笔，共 \(dashboard.monthTotalCount) 笔")
-                        .accessibilityIdentifier("dashboard.progress")
+                let bar = ProgressView(value: Double(dashboard.monthPaidCount), total: Double(dashboard.monthTotalCount))
+                    .tint(AppStyle.accent)
+                    .accessibilityHidden(true)
+                let progress = Text("本月到期 \(dashboard.monthTotalCount) 笔，已还清 \(dashboard.monthPaidCount) 笔")
+                    .font(.subheadline)
+                    .foregroundStyle(AppStyle.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .layoutPriority(1)
+                    .accessibilityIdentifier("dashboard.progress")
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 12) { bar.frame(minWidth: 60); progress }
+                    VStack(alignment: .leading, spacing: 8) { bar; progress }
                 }
             }
-            if dashboard.todayDueOutstanding > 0, dashboard.todayDueOutstanding != dashboard.outstanding {
-                Text("今日应还 \(AppFormat.currency(dashboard.todayDueOutstanding))")
+            if dashboard.todayDueCount > 1, dashboard.todayDueOutstanding != dashboard.outstanding {
+                Text("今日到期 \(dashboard.todayDueCount) 笔，共 \(AppFormat.currency(dashboard.todayDueOutstanding))")
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(AppStyle.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if dashboard.outstanding > 0, dashboard.crossMonthWeekOutstanding > 0 {
+                Text("另有下月账单 \(AppFormat.currency(dashboard.crossMonthWeekOutstanding)) 将在 7 天内到期")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(AppStyle.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             if dashboard.hasPastDue {
                 HStack(spacing: 7) {
@@ -1039,9 +1066,9 @@ private struct HomeSummaryHeader: View {
 
     @ViewBuilder
     private var headline: some View {
-        if dashboard.outstanding > 0 || dashboard.crossMonthWeekOutstanding > 0 || !dashboard.hasOpenItems {
-            let isNextMonth = dashboard.outstanding == 0 && dashboard.crossMonthWeekOutstanding > 0
-            let amount = isNextMonth ? dashboard.crossMonthWeekOutstanding : dashboard.outstanding
+        let isNextMonth = dashboard.outstanding == 0 && dashboard.crossMonthWeekOutstanding > 0
+        let amount = isNextMonth ? dashboard.crossMonthWeekOutstanding : dashboard.outstanding
+        if amount > 0 || !dashboard.today.contains(where: \.bill.amountPending) {
             let title = isNextMonth ? "7 天内待还" : "本月待还"
             VStack(alignment: .leading, spacing: 2) {
                 Text(title).font(.subheadline).foregroundStyle(AppStyle.secondary).accessibilityHidden(true)
@@ -1050,14 +1077,15 @@ private struct HomeSummaryHeader: View {
                     .monospacedDigit()
                     .foregroundStyle(AppStyle.ink)
                     .lineLimit(1).minimumScaleFactor(0.55)
+                    .fixedSize(horizontal: false, vertical: true)
                     .accessibilityLabel("\(title)，\(spokenCurrency(amount))")
                     .accessibilityIdentifier("dashboard.outstanding")
             }
         } else {
-            Text("待处理 \(dashboard.openItemCount) 项")
+            Text("金额尚未填写")
                 .font(.headline)
                 .foregroundStyle(AppStyle.ink)
-                .accessibilityIdentifier("dashboard.openCount")
+                .accessibilityIdentifier("dashboard.amountPending")
         }
     }
 
@@ -1079,10 +1107,11 @@ private struct HomeSummaryHeader: View {
     private var overdueText: String {
         var parts: [String] = []
         if dashboard.overdueCount > 0 {
-            parts.append("已逾期 \(dashboard.overdueCount) 笔 · \(AppFormat.currency(dashboard.overdueOutstanding))")
+            parts.append(dashboard.overdueOutstanding == dashboard.outstanding
+                ? "待还金额均已逾期" : "含逾期 \(AppFormat.currency(dashboard.overdueOutstanding))")
         }
         if dashboard.overduePendingCount > 0 {
-            parts.append("\(dashboard.overduePendingCount) 笔已过还款日，金额待填")
+            parts.append("\(dashboard.overduePendingCount) 笔已过到期日，金额待填")
         }
         return parts.joined(separator: "；")
     }
@@ -1157,15 +1186,15 @@ private struct HomeBillCard: View {
             .buttonStyle(.plain)
             .modifier(CardOpenAccessibility(label: accessibilityText(days: days)))
             if bill.isReminderItem || bill.amountPending {
-                let title = bill.isReminderItem ? "标记为已办理" : "填写应还金额"
+                let title = bill.isReminderItem ? "标记为已办理" : "填写本期金额"
                 actionButton(title, label: "\(bill.homeName)，\(title)",
                              id: bill.isReminderItem ? "dashboard.bill.done" : "dashboard.bill.fillAndPay")
             } else if stacked {
-                VStack(spacing: 8) { paymentButtons }
+                VStack(spacing: 8) { paymentButtons() }
             } else {
                 ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 10) { paymentButtons }
-                    VStack(spacing: 8) { paymentButtons }
+                    HStack(spacing: 10) { paymentButtons(partialWidth: item.isMerged ? 108 : .infinity) }
+                    VStack(spacing: 8) { paymentButtons() }
                 }
             }
         }
@@ -1196,17 +1225,16 @@ private struct HomeBillCard: View {
     }
 
     private func dueLine(days: Int) -> some View {
-        let text: String
-        if item.isMerged {
-            text = "逾期 \(item.mergedCount) 期 · 最早 \(monthDayText(bill.dueDate))"
-        } else {
-            text = "\(monthDayText(bill.dueDate)) · \(dueWord(days))"
-        }
+        let date = monthDayText(bill.dueDate)
+        let parts = item.isMerged ? ["逾期 \(item.mergedCount) 期", "最早 \(date)"] : [date, dueWord(days)]
         let color = days < 0 ? AppStatusColor.overdue : (days <= 3 ? AppStatusColor.soon : AppStyle.secondary)
-        return Text(text)
-            .font(.subheadline.weight(.medium))
-            .foregroundStyle(color)
-            .fixedSize(horizontal: false, vertical: true)
+        return ViewThatFits(in: .horizontal) {
+            Text(parts.joined(separator: " · "))
+            Text(parts.joined(separator: "\n"))
+        }
+        .font(.subheadline.weight(.medium))
+        .foregroundStyle(color)
+        .fixedSize(horizontal: false, vertical: true)
     }
 
     private func dueWord(_ days: Int) -> String {
@@ -1214,7 +1242,7 @@ private struct HomeBillCard: View {
         case 0: "今日到期"
         case 1: "明日到期"
         case let d where d > 1: "距到期 \(d) 天"
-        default: bill.amountPending ? "已过还款日" : "已逾期 \(-days) 天"
+        default: bill.amountPending ? "已过到期日" : "已逾期 \(-days) 天"
         }
     }
 
@@ -1233,7 +1261,7 @@ private struct HomeBillCard: View {
     }
 
     @ViewBuilder
-    private var paymentButtons: some View {
+    private func paymentButtons(partialWidth: CGFloat = .infinity) -> some View {
         let amount = BillRules.remaining(amount: bill.amount, paid: bill.paidAmount)
         let title = item.isMerged ? "记录最早一期 \(AppFormat.currency(amount))" : "记录全额还款"
         let period = "\(bill.homeName)，\(monthDayText(bill.dueDate))到期"
@@ -1241,6 +1269,7 @@ private struct HomeBillCard: View {
         actionButton(title, label: "\(period)，\(action) \(spokenCurrency(amount))", id: "dashboard.bill.repay")
         Button("部分还款", action: onPartial)
             .buttonStyle(SecondaryButtonStyle())
+            .frame(maxWidth: partialWidth)
             .disabled(isBusy)
             .accessibilityLabel("\(period)，部分还款")
             .accessibilityIdentifier("home.bill.partial")
@@ -1280,7 +1309,7 @@ private struct CardOpenAccessibility: ViewModifier {
     func body(content: Content) -> some View {
         content
             .accessibilityLabel(label)
-            .accessibilityHint("双击查看账单详情")
+            .accessibilityHint("查看本期详情")
             .accessibilityIdentifier("home.bill.open")
     }
 }

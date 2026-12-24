@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct OnboardingView: View {
+    @Environment(\.modelContext) private var modelContext
     @ObservedObject var session: AppSession
     let notificationScheduler: NotificationScheduler
     let requestsSystemPermission: Bool
@@ -8,6 +9,8 @@ struct OnboardingView: View {
     @AppStorage(ElderMode.key) private var elderMode = false
     @State private var isStarting = false
     @State private var showsQuickCard = false
+    @State private var showsBackupPicker = false
+    @State private var message: String?
 
     var body: some View {
         GeometryReader { proxy in
@@ -33,7 +36,7 @@ struct OnboardingView: View {
                     VStack(spacing: 18) {
                         feature("calendar-clock", title: "还款提醒", detail: "按还款日设置提前提醒和到期提醒。")
                         feature("receipt-text", title: "还款记录", detail: "支持记录全额或部分还款，不发起扣款。")
-                        feature("shield-check", title: "本地存储", detail: "无需注册，账单数据保存在本机。")
+                        feature("shield-check", title: "本机保存", detail: "无需注册，账单数据保存在本机。")
                     }
                     .appPanel(18)
 
@@ -62,10 +65,20 @@ struct OnboardingView: View {
                             .buttonStyle(PrimaryButtonStyle())
                             .disabled(isStarting)
                             .accessibilityIdentifier("onboarding.quickCard")
-                        Button("进入应用", action: start)
+                        Button("进入应用") { start() }
                             .buttonStyle(SecondaryButtonStyle())
                             .disabled(isStarting)
                             .accessibilityIdentifier("onboarding.start")
+                        Button { showsBackupPicker = true } label: {
+                            Text("换了手机？从备份恢复")
+                                .font(.subheadline)
+                                .multilineTextAlignment(.center)
+                                .frame(minHeight: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.borderless)
+                        .disabled(isStarting)
+                        .accessibilityIdentifier("onboarding.restore")
                     }
                 }
                 .padding(.horizontal, 24)
@@ -87,6 +100,27 @@ struct OnboardingView: View {
                 start()
             }
         }
+        .alert(
+            "从备份恢复",
+            isPresented: Binding(
+                get: { message != nil },
+                set: { if !$0 { message = nil } }
+            )
+        ) {
+            Button("确定", role: .cancel) {
+                if isStarting { session.completeOnboarding() }
+            }
+        } message: {
+            Text(message ?? "")
+        }
+        .backupFilePicker(
+            isPresented: $showsBackupPicker,
+            session: session,
+            onRestored: { _ in
+                session.persistOnboardingCompletion()
+                start(afterRestore: true)
+            }
+        ) { message = $0 }
     }
 
     private func feature(_ icon: String, title: String, detail: String) -> some View {
@@ -104,7 +138,7 @@ struct OnboardingView: View {
         .accessibilityElement(children: .combine)
     }
 
-    private func start() {
+    private func start(afterRestore: Bool = false) {
         guard !isStarting else { return }
         isStarting = true
         Task {
@@ -112,7 +146,12 @@ struct OnboardingView: View {
             if requestsSystemPermission {
                 _ = try? await notificationScheduler.requestPermission()
             }
-            session.completeOnboarding()
+            if afterRestore {
+                message = await NotificationLifecycle.reconcileIfActive(
+                    .active, modelContext: modelContext, scheduler: notificationScheduler
+                )
+            }
+            if message == nil { session.completeOnboarding() }
         }
     }
 }

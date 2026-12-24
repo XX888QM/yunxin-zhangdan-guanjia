@@ -5,35 +5,11 @@ import XCTest
 /// Run manually with CCM_REAL_DEVICE_QA=1 on a physical device. No app test
 /// arguments are used, so the normal app and the user's existing local store run.
 final class DeviceSystemIntegrationUITests: XCTestCase {
+    // 真实送达由宿主测试 testRealDeviceReceivesRecentlyScheduledReminder
+    // 读取本 App 的系统投递记录验证，不依赖用户是否启用了横幅。
     override func setUp() {
         continueAfterFailure = false
         super.setUp()
-    }
-
-    @MainActor
-    func testSchedulesRealNotificationFromSettings() throws {
-        try requireOptedInPhysicalDevice()
-
-        let app = launchNormalAppOnSettings()
-        app.buttons["settings.defaultReminder"].tap()
-        XCTAssertTrue(app.navigationBars["通知"].waitForExistence(timeout: 5))
-        let status = app.staticTexts["settings.notification.status"]
-        let deniedStatus = app.staticTexts["settings.notification.denied"]
-        if !status.waitForExistence(timeout: 5) {
-            XCTAssertTrue(deniedStatus.waitForExistence(timeout: 2))
-            throw XCTSkip("系统通知权限未开启；测试不会修改系统权限。当前状态：\(deniedStatus.label)")
-        }
-        guard status.label.contains("已开启") || status.label.contains("临时授权") else {
-            throw XCTSkip("系统通知权限不是已授权状态；测试不会修改系统权限。当前状态：\(status.label)")
-        }
-
-        app.buttons["settings.notification.test"].tap()
-        let success = app.staticTexts["settings.notification.testResult"]
-        XCTAssertTrue(success.waitForExistence(timeout: 5))
-        XCTAssertTrue(success.label.contains("测试通知已安排"), success.label)
-        // 真实送达由宿主测试 testRealDeviceReceivesRecentlyScheduledReminder
-        // 读取本 App 的系统投递记录验证，不依赖用户是否启用了横幅。
-        XCUIDevice.shared.press(.home)
     }
 
     @MainActor
@@ -160,7 +136,7 @@ final class DeviceSystemIntegrationUITests: XCTestCase {
 
     /// 与 App 内「上次备份：11月10日 21:30」同一写法。
     private func monthDayTime(_ date: Date) -> String {
-        let parts = Calendar.current.dateComponents([.month, .day, .hour, .minute], from: date)
+        let parts = beijingCalendar.dateComponents([.month, .day, .hour, .minute], from: date)
         return String(format: "%d月%d日 %02d:%02d", parts.month ?? 0, parts.day ?? 0, parts.hour ?? 0, parts.minute ?? 0)
     }
 

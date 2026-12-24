@@ -4,21 +4,21 @@
 
 | 项目 | 当前值 |
 | --- | --- |
-| macOS 开发工具 | Xcode 26.6（17F113） |
+| macOS 开发工具 | Xcode 27.3 |
 | 工程生成器 | XcodeGen 2.45.4（固定版本，本地与 CI 必须一致） |
 | Swift | Swift 6 模式；当前工具链 6.3.3 |
 | 最低系统 | iOS 17.0 |
 | UI / 数据 | SwiftUI / SwiftData |
 | 系统能力 | UserNotifications / LocalAuthentication / WidgetKit / App Groups |
 | Bundle ID | `com.yunxin.creditcardmanager` |
-| 版本 | `1.0.13 (22)` |
+| 版本 | `1.0.14 (23)` |
 | 设备方向 | iPhone 竖屏 |
 
 除 Apple 系统框架外，项目没有第三方运行时或测试依赖。`project.yml` 是工程配置的事实来源，显式固定 Xcode 版本、工程格式和中文产品名，避免不同 XcodeGen 默认值产生无关工程差异；生成的 `CreditCardManager.xcodeproj` 一并纳入 Git，方便直接打开。
 
 ## 2. 首次准备
 
-1. 安装并启动 Xcode 26.6，确认已安装可用的 iOS Simulator Runtime。
+1. 安装并启动 Xcode 27.3，确认已安装可用的 iOS Simulator Runtime。
 2. 安装 XcodeGen **2.45.4**（固定版本，本地与 CI 必须一致；`Scripts/ci.sh` 会硬性断言此版本）。`brew install xcodegen` 装的是最新版，不保证匹配——装完务必核对版本，不符则改装 2.45.4：
 
    ```bash
@@ -117,7 +117,7 @@ xcodebuild test \
 
 UI 测试使用内存数据库和本地测试替身，不弹出系统权限框，不会改动真实用户数据或通知。测试启动参数只在 `DEBUG` 编译中生效。
 
-`DeviceSystemIntegrationUITests` 是单独的真机 opt-in 检查：只有向测试 runner 显式传入 `CCM_REAL_DEVICE_QA=1` 才会正常启动 App（不带 `-ui-testing`），安排测试提醒并验收系统文件导出；普通回归和模拟器均跳过。它不清库、不导入数据、不改系统权限，仅允许在“我的 iPhone”保存唯一名称的 JSON。发送提醒后，另以同一标志及本轮操作之前的 Unix 秒 `CCM_NOTIFICATION_AFTER` 运行 `NotificationSchedulerTests/testRealDeviceReceivesRecentlyScheduledReminder`，只读确认系统实际投递记录。执行时须独占已解锁的目标真机，不能和其它 App 的测试同时争用前台。
+`DeviceSystemIntegrationUITests` 是单独的真机 opt-in 检查：只有向测试 runner 显式传入 `CCM_REAL_DEVICE_QA=1` 才会正常启动 App（不带 `-ui-testing`），验收系统文件导出；普通回归和模拟器均跳过。它不清库、不导入数据、不改系统权限，仅允许在“我的 iPhone”保存唯一名称的 JSON。通知送达用当天到期的真实账单在真机核对。执行时须独占已解锁的目标真机，不能和其它 App 的测试同时争用前台。
 
 ## 5. Release 校验
 
@@ -185,17 +185,18 @@ project.yml                XcodeGen 工程定义
 ## 8. 数据、通知和权限约定
 
 - 金额统一使用 `Decimal`，首版仅按人民币汇总。
+- 日期固定按北京时间：App 和小组件启动时调用 `BeijingTime.useAsDefault()`。UI 测试推算日期也要用北京时间。
 - SwiftData 当前使用 `AppSchemaV5`，通过 `AppSchemaMigrationPlan` 从 V1 经 V1.5 / V2 / V3 / V4 迁移到 V5（1.0.12 未改 Schema）；禁止删除旧 Store、失败后新建空库或要求用户重录。
 - `Bill` 表示独立账期实例。计划账期唯一键为 `<plan UUID>:<occurrenceIndex>`；无计划旧账单为 `legacy:<bill UUID>`。`scheduledDueDate` 是规则原始日期，`dueDate` 是用户可编辑的实际日期。
 - 周期对账会补齐规则生效日起至今天的全部账期，并预生成最多 12 个未来账期，已操作的未来账期另行保留。计划编辑只替换纯净未来账期，不改历史、逾期、已还款、已编辑或跳过账期。
 - 账单状态由金额和日期实时计算；首页所有待还金额统一使用 `BillRules.remaining(amount:paid:)`。
 - 到期提醒标识遵循 `ccm.bill.<UUID>.day.<offset>`。待补催填为 `fill.0`/`fill.1`/`fill.3`（需 `CreditCard.statementDay`）。逾期提醒按全局频率使用稳定 token：`od1`（每天一次）、`od2`（每两天一次）、`od3`（每天三次）；选「关闭」则不产生逾期标识。
-- 延后提醒使用 `ccm.snooze.<UUID>`，1.0.12 起是写死送达时刻的日历触发器（「通知」页可列出准确时间）；不参与账单提醒的公平排序，但会占用待发容量；账单还清或删除时必须一并精确清理。写入后读回核对时间、内容、类别及账期版本。若收紧隐私时无法安全更新延后提醒，则移除旧请求，保留提示直至用户关闭或清空数据。
+- 「1 小时后提醒」和「明天再提醒」共用 `ccm.snooze.<UUID>`，内容和角标按送达时刻的最新账单生成。1.0.12 起是写死送达时刻的日历触发器（「通知」页可列出准确时间）；不参与账单提醒的公平排序，但会占用待发容量；账单还清或删除时必须一并精确清理。写入后读回核对时间、内容、类别及账期版本。若收紧隐私时无法安全更新延后提醒，则移除旧请求，保留提示直至用户关闭或清空数据。
 - 主 App 与 Widget 都必须带 `group.com.yunxin.creditcardmanager` entitlement；新增机器或发版前用 `-allowProvisioningUpdates` 刷新两个 target 的 profile，并核对签名 entitlements。Widget 不得直接读取或迁移生产 SwiftData Store，只读未来 35 天候选快照并按日筛选 7 天窗口。
 - 本地通知采用差量对账：`NotificationScheduler.reconcile` 只处理 `ccm.bill.` 前缀，比较 identifier、标题、正文、触发时间、账期版本和展示属性后分类 unchanged / new / changed / stale；通常先 add/upsert，再删 stale；容量不足时先确认腾位，新增失败或未入队时恢复被腾位和覆盖的旧请求并报告。普通 reconcile **禁止** `removeAllPending`。
-- 常规排程用 60 个名额，扣除延后等非账单请求。优先近期到期当天，当前账单保留当天或首次催还，再保留一次提前提醒。其余按近期、当前期和远期分配。远期优先留当天。实际当日缺口由 `missingDueDays` 报告，不能拿催填代替。对账时刚送达的通知不应撤回别的未来提醒。前台跨日也会刷新。首页和账期详情按提醒时刻更新，通知页随队列变化读取最新报告和待发请求，读取操作不会再次触发对账。「全部待发提醒」和「缺少到期当天提醒」在前台重新核对权限，不沿用进入页面时的列表。
+- 常规排程用 60 个名额，扣除延后等非账单请求。优先近期到期当天，当前账单保留当天或首次催还，再保留一次提前提醒和近期仅有的一条，然后给每个计划的下一期保留到期当天。其余按近期、当前期和远期分配，当天优先于重复提醒。仍有未来账期没有到期当天提醒时，在最早缺口前一天安排 `ccm.reopen`，不计入 60 条。待发请求 3 秒内到点时，先等送达再重排。实际当日缺口由 `missingDueDays` 报告，不能拿催填代替。对账时刚送达的通知不应撤回别的未来提醒。前台跨日也会刷新。首页和账期详情按提醒时刻更新，通知页随队列变化读取最新报告和待发请求，读取操作不会再次触发对账。通知页平时只显示下一条提醒，近 7 天内有缺口、对账失败或延后提醒被取消时才显示「需要处理」，远期未排入不提示。「缺少到期当天提醒」在前台重新核对权限，不沿用进入页面时的列表。
 - 全局偏好 `NotificationPreferences`（UserDefaults）：默认逾期「每天一次」、隐私「显示名称隐藏金额」。设置变更后立即差量重排。同步已有计划失败时，须先还原提前天数、小时和分钟再回滚，避免 iOS 26 重新把内存字段标记为待保存。
-- 通知权限请求提醒、声音和角标。角标只显示逾期与今天到期的笔数。前台的账单、延后与测试提醒同时请求横幅、声音和通知中心列表。
+- 通知权限请求提醒、声音和角标。角标只显示逾期与今天到期的笔数。前台的账单与延后提醒同时请求横幅、声音和通知中心列表。
 - 通知拒绝不影响记账；待办页提示条和「我的 → 通知」页都可跳转系统设置。只因未授权导致的对账失败（`failedOnlyForAuthorization`）不弹「提醒未生效」。
 - 单测重点：`CreditCardManagerTests/NotificationSchedulerTests`（频率、隐私、公平分配、差量同步、并发 cancel）。
 - Face ID 是可选应用锁，不用于支付或登录。
@@ -221,4 +222,4 @@ UI 测试每次启动都会重置专用 UserDefaults suite，并使用内存数�
 
 ### 本地通知没有按预期显示
 
-先在「我的 → 通知」确认通知权限、横幅设置和「待发送的提醒」，再创建一笔临近到期的测试账单验证。专注模式、通知摘要、系统通知设置和用户修改系统时间都可能影响显示；本地通知属于 iOS 尽力交付，不应承诺绝对准时。
+先在「我的 → 通知」确认通知权限、横幅设置和下一条提醒的时间，再创建一笔临近到期的测试账单验证。专注模式、通知摘要、系统通知设置和用户修改系统时间都可能影响显示；本地通知属于 iOS 尽力交付，不应承诺绝对准时。

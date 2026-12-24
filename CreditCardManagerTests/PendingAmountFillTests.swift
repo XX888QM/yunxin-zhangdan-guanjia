@@ -97,7 +97,7 @@ final class PendingAmountFillTests: XCTestCase {
         let due = try XCTUnwrap(Calendar.current.date(byAdding: .day, value: -1, to: now))
         let bill = Bill(billingMonth: due, amount: 0, dueDate: due, amountPending: true, card: nil)
         let pending = BillOccurrenceDetailView.dueLine(for: bill, now: now)
-        XCTAssertTrue(pending.contains("已过还款日"))
+        XCTAssertTrue(pending.contains("已过到期日"))
         XCTAssertFalse(pending.contains("已逾期"))
         bill.amountPending = false
         bill.amount = 10

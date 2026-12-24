@@ -101,9 +101,9 @@ final class SystemAuthenticationClient: AuthenticationClient {
         case .authenticationFailed:
             return .failed(message: "身份验证失败，可重试或使用设备密码。")
         case .biometryLockout:
-            return .failed(message: "生物识别已锁定，请使用设备密码解锁，或稍后重试。")
+            return .failed(message: "面容 ID 或触控 ID 已锁定，请使用设备密码解锁，或稍后重试。")
         case .biometryNotEnrolled, .biometryNotAvailable:
-            return .failed(message: "生物识别不可用，请使用设备密码。")
+            return .failed(message: "面容 ID 或触控 ID 不可用，请使用设备密码。")
         case .passcodeNotSet:
             return .unavailable(message: "请先在系统设置中设置设备密码，再开启应用锁。")
         case .userFallback:

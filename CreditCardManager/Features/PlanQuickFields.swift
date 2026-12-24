@@ -116,14 +116,25 @@ extension ParsedBillText {
         amount: inout String, minimum: inout String, calendar: Calendar = .current
     ) -> String? {
         if hasDateConflict {
-            return "识别到的账期不明确，未更改原有内容。请核对日期后再填写。"
+            return "识别到的账单日期不明确，未更改原有内容。请核对日期后再填写。"
         }
         if let dueDate, !calendar.isDate(dueDate, inSameDayAs: selectedDate) {
-            return "识别到的还款日与本期不一致，未更改原有内容。请核对账期后再填写。"
+            return "识别到的日期与本期到期日不一致，未更改原有内容。请核对后再填写。"
         }
         if let statementAmount { amount = NSDecimalNumber(decimal: statementAmount).stringValue }
         if category == .creditCard, let minimumPayment { minimum = NSDecimalNumber(decimal: minimumPayment).stringValue }
         return nil
+    }
+}
+
+@MainActor
+private func hideKeyboard() {
+    UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+}
+
+extension View {
+    func stopsEditing(onChangeOf dates: [Date]) -> some View {
+        id(dates)
     }
 }
 
@@ -133,13 +144,44 @@ struct DayOfMonthPicker: View {
     let title: String
     let noneLabel: String
     @Binding var day: Int
+    @State private var isChoosing = false
 
     var body: some View {
-        Picker(title, selection: $day) {
-            Text(noneLabel).tag(0)
-            ForEach(DayOfMonth.all, id: \.self) { Text("\($0) 号").tag($0) }
+        Button {
+            hideKeyboard()
+            isChoosing = true
+        } label: {
+            HStack(spacing: 8) {
+                LabeledContent {
+                    Text(day == 0 ? noneLabel : "\(day) 号").foregroundStyle(AppStyle.secondary)
+                } label: {
+                    Text(title).foregroundStyle(AppStyle.ink)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                AppIcon("chevron-right", size: 16).foregroundStyle(AppStyle.secondary)
+            }
+            .contentShape(Rectangle())
         }
-        .pickerStyle(.navigationLink)
+        .sheet(isPresented: $isChoosing) {
+            NavigationStack {
+                List {
+                    Picker(title, selection: Binding(get: { day }, set: { day = $0; isChoosing = false })) {
+                        Text(noneLabel).tag(0)
+                        ForEach(DayOfMonth.all, id: \.self) { Text("\($0) 号").tag($0) }
+                    }
+                    .pickerStyle(.inline)
+                    .labelsHidden()
+                }
+                .appListStyle()
+                .navigationTitle(title)
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("取消") { isChoosing = false }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -159,7 +201,10 @@ struct QuickChoiceGrid: View {
         LazyVGrid(columns: [GridItem(.adaptive(minimum: minimumWidth), spacing: 8)], spacing: 8) {
             ForEach(options, id: \.self) { option in
                 let isSelected = option == selected
-                Button { onSelect(option) } label: {
+                Button {
+                    hideKeyboard()
+                    onSelect(option)
+                } label: {
                     HStack(spacing: 3) {
                         if isSelected { AppIcon("check", size: 15) }
                         Text(option)
@@ -216,6 +261,6 @@ extension NotificationScheduler {
         if status.overdueRemindersOff {
             return ("本期提醒时间已过，逾期提醒已关闭", false)
         }
-        return (report.droppedCount > 0 ? "待发提醒名额已满，本期暂未安排提醒" : "本期暂无待发提醒", false)
+        return (report.droppedCount > 0 ? "近期账单较多，本期暂未安排提醒" : "本期暂无提醒", false)
     }
 }

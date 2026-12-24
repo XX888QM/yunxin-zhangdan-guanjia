@@ -15,23 +15,23 @@ enum PaymentRecordError: Error, Equatable, LocalizedError {
     var errorDescription: String? {
         switch self {
         case .invalidAmount:
-            "请输入大于 0 的还款金额"
+            "请输入大于 0 的金额"
         case .exceedsRemaining:
-            "还款金额不能超过待还金额"
+            "金额不能超过本期剩余金额"
         case .amountPending:
-            "请先填写账单金额"
+            "请先填写本期金额"
         case .skippedBill:
-            "已跳过的账期不能记录还款"
+            "本期已跳过，恢复后才能记录"
         case .missingPaymentDate:
-            "请选择还款日期"
+            "请选择日期"
         case .futurePaymentDate:
-            "还款日期不能晚于今天"
+            "日期不能晚于今天"
         case .missingBill:
             "未找到对应的账单"
         case .alreadyVoided:
-            "该笔还款已撤销"
+            "该笔记录已撤销"
         case .ledgerMismatch:
-            "还款流水与账单已还金额不一致，无法安全保存"
+            "各笔记录的合计与本期已记金额不一致，无法保存"
         }
     }
 }

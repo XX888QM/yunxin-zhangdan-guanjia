@@ -7,24 +7,7 @@ final class SettingsConfidenceUITests: XCTestCase {
     }
 
     @MainActor
-    func testAuthorizedUserCanScheduleTestReminderWithLimitedClaim() {
-        let app = launchSettings(arguments: ["-ui-notifications-authorized"])
-        openNotificationPage(in: app)
-
-        let testReminder = app.buttons["settings.notification.test"]
-        XCTAssertTrue(testReminder.waitForExistence(timeout: 5))
-        testReminder.tap()
-
-        let success = testResult(in: app)
-        XCTAssertTrue(success.waitForExistence(timeout: 5))
-        XCTAssertTrue(success.label.contains("5 秒后"), success.label)
-        XCTAssertFalse(success.label.contains("已收到"))
-        XCTAssertFalse(app.alerts.firstMatch.exists, "测试结果写在按钮下方，不弹窗")
-        keepScreenshot(of: app, named: "测试提醒安排成功")
-    }
-
-    @MainActor
-    func testDeniedUserIsShownRecoveryAndIsNotToldReminderWasScheduled() {
+    func testDeniedUserIsShownRecovery() {
         let app = launchSettings(arguments: ["-ui-notifications-denied"])
         let entry = app.buttons["settings.defaultReminder"]
         XCTAssertTrue(entry.waitForExistence(timeout: 5))
@@ -36,23 +19,7 @@ final class SettingsConfidenceUITests: XCTestCase {
         XCTAssertTrue(denied.label.contains("已关闭"))
         XCTAssertTrue(app.buttons["settings.notification.openSystemSettings"].exists)
         XCTAssertFalse(app.buttons["settings.notification.enable"].exists)
-        app.buttons["settings.notification.test"].tap()
-        let result = testResult(in: app)
-        XCTAssertTrue(result.waitForExistence(timeout: 5))
-        XCTAssertTrue(result.label.contains("通知已关闭，未安排测试通知"), result.label)
         keepScreenshot(of: app, named: "通知权限拒绝")
-        XCTAssertTrue(app.buttons["settings.notification.openSystemSettings"].exists)
-    }
-
-    @MainActor
-    func testNotDeterminedPermissionIsRequestedBeforeScheduling() {
-        let app = launchSettings(arguments: ["-ui-notifications-not-determined"])
-        openNotificationPage(in: app)
-        app.buttons["settings.notification.test"].tap()
-
-        let message = testResult(in: app)
-        XCTAssertTrue(message.waitForExistence(timeout: 5))
-        XCTAssertTrue(message.label.contains("通知未开启，未安排测试通知"), message.label)
     }
 
     @MainActor
@@ -64,7 +31,7 @@ final class SettingsConfidenceUITests: XCTestCase {
         openNotificationPage(in: app)
 
         XCTAssertTrue(app.staticTexts["settings.notification.status"].label.contains("未开启"))
-        XCTAssertTrue(app.staticTexts["notification.settings.next.off"].exists, "通知未开启时整组只提示开启后显示")
+        XCTAssertFalse(app.buttons["notification.settings.missingDue"].exists)
         let enable = app.buttons["settings.notification.enable"]
         XCTAssertTrue(enable.exists)
         XCTAssertFalse(app.buttons["settings.notification.openSystemSettings"].exists)
@@ -77,65 +44,48 @@ final class SettingsConfidenceUITests: XCTestCase {
     }
 
     @MainActor
-    func testProvisionalPermissionCanScheduleTestReminder() {
+    func testProvisionalPermissionShowsTemporaryStatus() {
         let app = launchSettings(arguments: ["-ui-notifications-provisional"])
         openNotificationPage(in: app)
-        app.buttons["settings.notification.test"].tap()
-
-        let message = testResult(in: app)
-        XCTAssertTrue(message.waitForExistence(timeout: 5))
-        XCTAssertTrue(message.label.contains("5 秒后"))
-        XCTAssertTrue(message.label.contains("静默"))
-        XCTAssertFalse(message.label.contains("已收到"))
+        let status = app.staticTexts["settings.notification.status"]
+        XCTAssertTrue(waitForLabel(of: status, containing: "通知已获临时授权"), status.label)
     }
 
     @MainActor
-    func testSchedulingFailureIsNotReportedAsSuccess() {
-        let app = launchSettings(arguments: [
-            "-ui-notifications-authorized",
-            "-ui-notifications-add-fails"
-        ])
+    func testSchedulingFailureShowsRetryOnNotificationPage() {
+        let app = XCUIApplication()
+        app.launchArguments = [
+            "-ui-testing", "-ui-seed-dashboard", "-ui-notifications-authorized", "-ui-notifications-add-fails"
+        ]
+        app.launch()
+        let start = app.buttons["onboarding.start"]
+        if start.waitForExistence(timeout: 5) { start.tap() }
+        let prompt = alertText(app, containing: "部分提醒未能安排")
+        XCTAssertTrue(prompt.waitForExistence(timeout: 10))
+        app.alerts.buttons["确定"].tap()
+        app.tabBars.buttons["我的"].tap()
         openNotificationPage(in: app)
-        app.buttons["settings.notification.test"].tap()
 
-        let failure = testResult(in: app)
-        XCTAssertTrue(failure.waitForExistence(timeout: 5))
-        XCTAssertTrue(failure.label.contains("未能安排测试通知"), failure.label)
-        XCTAssertFalse(failure.label.contains("已安排"))
-        keepScreenshot(of: app, named: "测试提醒安排失败")
+        XCTAssertTrue(app.staticTexts["notification.settings.reconcileFailed"].waitForExistence(timeout: 10))
+        // 排不下时才出现「重新安排提醒」；点一次后应重新可用，且不弹窗。
+        let retry = app.buttons["notification.settings.reconcile"]
+        XCTAssertTrue(retry.exists)
+        retry.tap()
+        XCTAssertTrue(waitForLabel(of: retry, containing: "重新安排提醒"), retry.label)
+        XCTAssertFalse(app.alerts.firstMatch.exists)
+        keepScreenshot(of: app, named: "提醒安排失败")
     }
 
     @MainActor
-    func testNotificationPageListsUpcomingRemindersWithType() {
+    func testNotificationPageShowsOnlyNextReminderWhenCovered() {
         let app = launchSettings(arguments: ["-ui-notifications-authorized", "-ui-seed-dashboard"])
         openNotificationPage(in: app)
 
-        let rows = app.descendants(matching: .any).matching(identifier: "notification.settings.next")
-        XCTAssertTrue(rows.firstMatch.waitForExistence(timeout: 10), "已排好的提醒应在通知页列出")
-        XCTAssertLessThanOrEqual(rows.count, 3)
-        let kinds = ["提前提醒", "到期提醒", "填写金额提醒", "逾期提醒", "稍后提醒"]
-        XCTAssertTrue(kinds.contains { rows.firstMatch.label.contains($0) }, rows.firstMatch.label)
         let summary = app.staticTexts["notification.settings.nextSummary"]
-        XCTAssertTrue(summary.label.hasPrefix("下一条提醒："), summary.label)
-        XCTAssertTrue(app.staticTexts["notification.settings.scheduledCount"].label.contains("本应用上限 60 条"))
-        keepScreenshot(of: app, named: "通知页待发送的提醒")
-
-        let showAll = app.buttons["notification.settings.showAll"]
-        scrollUntilHittable(showAll, in: app)
-        showAll.tap()
-        let all = app.navigationBars["全部待发提醒"]
-        XCTAssertTrue(all.waitForExistence(timeout: 5))
-        let fourth = app.buttons.matching(identifier: "notification.settings.allRow").element(boundBy: 3)
-        scrollUntilHittable(fourth, in: app)
-        XCTAssertTrue(kinds.contains { fourth.label.contains($0) }, fourth.label)
-        fourth.tap()
-        XCTAssertTrue(app.descendants(matching: .any)["bill.occurrence.summary"].waitForExistence(timeout: 5),
-                      "完整列表应能打开对应账期")
-        app.navigationBars.buttons.firstMatch.tap()
-        XCTAssertTrue(all.waitForExistence(timeout: 5))
-        all.buttons.firstMatch.tap()
-        XCTAssertTrue(app.navigationBars["通知"].waitForExistence(timeout: 5))
-        XCTAssertTrue(app.buttons["notification.settings.showAll"].exists, "返回后保留完整列表入口")
+        XCTAssertTrue(waitForLabel(of: summary, containing: "下一条提醒："), summary.label)
+        assertNoReminderAttention(in: app)
+        XCTAssertFalse(app.buttons["查看全部待发提醒"].exists)
+        keepScreenshot(of: app, named: "通知页下一条提醒")
     }
 
     @MainActor
@@ -199,20 +149,12 @@ final class SettingsConfidenceUITests: XCTestCase {
         openNotificationPage(in: app)
         let capacity = app.staticTexts["notification.settings.capacity"]
         XCTAssertTrue(capacity.waitForExistence(timeout: 10), "容量状态应在通知页完成异步对账后显示")
-        XCTAssertTrue(capacity.label.contains("受本应用 60 条上限限制"))
+        XCTAssertFalse(capacity.label.contains("60 条"), capacity.label)
         XCTAssertTrue(capacity.label.contains("笔账单暂未安排提醒"))
         XCTAssertFalse(app.alerts.firstMatch.exists, "自动同步不应因容量已满打断用户")
 
-        // 排不下时才出现「重新安排提醒」；点一次后应重新可用，且不弹窗。
-        let reconcile = app.buttons["notification.settings.reconcile"]
-        scrollUntilHittable(reconcile, in: app)
-        reconcile.tap()
-        let reenabled = expectation(
-            for: NSPredicate(format: "enabled == true"),
-            evaluatedWith: reconcile
-        )
-        wait(for: [reenabled], timeout: 10)
-        XCTAssertFalse(app.alerts.firstMatch.exists)
+        XCTAssertTrue(app.buttons["notification.settings.missingDue"].exists)
+        XCTAssertFalse(app.buttons["notification.settings.reconcile"].exists)
         keepScreenshot(of: app, named: "提醒容量说明")
 
         app.navigationBars["通知"].buttons.firstMatch.tap()
@@ -237,11 +179,9 @@ final class SettingsConfidenceUITests: XCTestCase {
 
         app.tabBars.buttons["我的"].tap()
         openNotificationPage(in: app)
-        let capacity = app.staticTexts["notification.settings.capacity"]
-        XCTAssertTrue(capacity.waitForExistence(timeout: 10))
-        XCTAssertTrue(capacity.label.contains("每笔近期账单均已安排至少一条提醒"))
-        XCTAssertTrue(capacity.label.contains("尝试补排"))
-        XCTAssertFalse(app.buttons["notification.settings.reconcile"].exists, "只少排重复提醒时不需要手动刷新")
+        let summary = app.staticTexts["notification.settings.nextSummary"]
+        XCTAssertTrue(waitForLabel(of: summary, containing: "下一条提醒："), summary.label)
+        assertNoReminderAttention(in: app)
         XCTAssertFalse(app.alerts.firstMatch.exists)
         keepScreenshot(of: app, named: "重复提醒暂未排入说明")
 
@@ -286,6 +226,42 @@ final class SettingsConfidenceUITests: XCTestCase {
     }
 
     @MainActor
+    func testMonthlyDetailListsBillsAndBudgetIncludesOverdue() {
+        let app = launchSettings(arguments: [
+            "-ui-notifications-authorized", "-ui-seed-dashboard", "-ui-seed-multiple-occurrences"
+        ])
+        app.tabBars.buttons["待办"].tap()
+        let entry = app.buttons["home.statistics"]
+        XCTAssertTrue(entry.waitForExistence(timeout: 5))
+        entry.tap()
+
+        let budget = app.textFields["settings.budget"]
+        scrollUntilHittable(budget, in: app)
+        budget.tap()
+        budget.typeText("20000")
+        app.buttons["settings.budget.done"].tap()
+        let result = app.descendants(matching: .any)["statistics.budget"].firstMatch
+        XCTAssertTrue(result.waitForExistence(timeout: 5))
+        XCTAssertTrue(result.label.contains("本月应还（含逾期） ¥31,700"), "预算要算上以前逾期未还的：\(result.label)")
+        XCTAssertTrue(result.label.contains("超出预算 ¥11,700"), result.label)
+
+        let calendar = beijingCalendar
+        let earlierCount = [-90, -60, -30].filter {
+            !calendar.isDate(calendar.date(byAdding: .day, value: $0, to: Date())!, equalTo: Date(), toGranularity: .month)
+        }.count
+        scrollUntilExists(app.staticTexts["以前月份未还清 · \(earlierCount) 笔"], in: app)
+        let rows = app.buttons.matching(identifier: "statistics.bill")
+        let oldest = rows.matching(NSPredicate(format: "label CONTAINS %@ AND label CONTAINS %@", "房租", "已逾期")).firstMatch
+        scrollUntilHittable(oldest, in: app)
+        oldest.tap()
+        XCTAssertTrue(app.descendants(matching: .any)["bill.occurrence.summary"].firstMatch.waitForExistence(timeout: 5))
+        app.navigationBars.buttons.firstMatch.tap()
+        scrollUntilExists(app.staticTexts["本月到期 · \(8 - earlierCount) 笔"], in: app)
+        scrollUntilExists(rows.matching(NSPredicate(format: "label CONTAINS %@", "金额待填")).firstMatch, in: app)
+        scrollUntilExists(rows.matching(NSPredicate(format: "label CONTAINS %@", "已还清")).firstMatch, in: app)
+    }
+
+    @MainActor
     func testSettingsExplainsBackupTimeIsLocalSuccessHistoryOnly() {
         let app = launchSettings(arguments: ["-ui-notifications-authorized"])
         let entry = app.buttons["settings.backup"]
@@ -301,7 +277,7 @@ final class SettingsConfidenceUITests: XCTestCase {
     }
 
     @MainActor
-    func testSettingsProvidesReadOnlyBackupCheckAndFilingLink() {
+    func testSettingsShowsFilingNumberAndSingleRestoreEntry() {
         let app = launchSettings(arguments: ["-ui-notifications-authorized"])
 
         let filing = app.staticTexts["settings.filing"]
@@ -311,37 +287,96 @@ final class SettingsConfidenceUITests: XCTestCase {
 
         app.swipeDown()
         openBackupPage(in: app)
-        let backupCheck = app.buttons["settings.backup.verify"]
-        scrollUntilExists(backupCheck, in: app)
-        XCTAssertTrue(backupCheck.exists)
+        scrollUntilExists(app.buttons["settings.import"], in: app)
+        XCTAssertFalse(app.buttons["检查备份文件"].exists, "恢复前会先显示预览，不再单独提供检查入口")
     }
 
     @MainActor
-    func testBackupCheckPickerCanBeCancelledWithoutChangingSettings() {
-        let app = launchSettings(arguments: ["-ui-notifications-authorized"])
-        openBackupPage(in: app)
+    func testEveryBackupFileEntryOpensSystemPickerAndCanBeCancelled() {
+        for arguments in [[], ["-autoBackup.bookmark", "<00>", "-autoBackup.folderName", "测试文件夹"]] {
+            let app = launchSettings(arguments: ["-ui-notifications-authorized"] + arguments)
+            openBackupPage(in: app)
+            let folderEntry = app.buttons[arguments.isEmpty ? "settings.autoBackup.enable" : "settings.autoBackup.changeFolder"]
+            let restoreEntry = app.buttons["settings.import"]
 
-        let backupCheck = app.buttons["settings.backup.verify"]
-        scrollUntilExists(backupCheck, in: app)
-        backupCheck.tap()
-
-        let picker = app.otherElements["Browse View (Picker)"]
-        XCTAssertTrue(picker.waitForExistence(timeout: 5), "检查备份应先打开系统文件选择器")
-        let cancel = picker.buttons["取消"]
-        if cancel.waitForExistence(timeout: 2) {
-            cancel.tap()
-        } else {
-            // iOS 26+ 的文件选择器可能不暴露“取消”按钮；下拉系统 Sheet 等同取消。
-            picker.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.005))
-                .press(forDuration: 0.1, thenDragTo: picker.coordinate(
-                    withNormalizedOffset: CGVector(dx: 0.5, dy: 0.9)
-                ))
+            for entry in [restoreEntry, folderEntry, restoreEntry] {
+                scrollUntilHittable(entry, in: app)
+                let name = entry.label
+                entry.tap()
+                XCTAssertTrue(filePicker(in: app).waitForExistence(timeout: 20), "「\(name)」应打开系统文件选择器")
+                XCTAssertEqual(
+                    filePicker(in: app).buttons["打开"].waitForExistence(timeout: 3), entry == folderEntry,
+                    "只有选文件夹时才能打开整个文件夹"
+                )
+                keepScreenshot(of: app, named: "\(name)打开文件选择器")
+                cancelPicker(in: app)
+                XCTAssertTrue(entry.waitForExistence(timeout: 5), "取消文件选择后应返回备份页")
+                XCTAssertFalse(app.alerts.firstMatch.exists, "取消选择文件不提示、不恢复")
+            }
         }
+    }
 
-        XCTAssertTrue(picker.waitForNonExistence(timeout: 5), "取消后系统文件选择器必须关闭")
-        XCTAssertTrue(backupCheck.waitForExistence(timeout: 5), "取消文件选择后应返回设置页")
-        XCTAssertFalse(app.alerts.firstMatch.exists, "取消检查不能导入数据或显示检查结果")
-        keepScreenshot(of: app, named: "取消备份检查后返回设置")
+    @MainActor
+    func testChoosingFolderTurnsOnAutoBackupAndWritesFile() throws {
+        #if !targetEnvironment(simulator)
+        throw XCTSkip("该验收会写入测试备份文件，只允许在模拟器运行。")
+        #endif
+        let app = launchSettings(arguments: ["-ui-notifications-authorized", "-ui-seed-dashboard"])
+        openBackupPage(in: app)
+        let enable = app.buttons["settings.autoBackup.enable"]
+        scrollUntilHittable(enable, in: app)
+        enable.tap()
+        let picker = browsingPicker(in: app)
+        openLocalFolder(in: app)
+        let open = picker.buttons["打开"]
+        XCTAssertTrue(open.waitForExistence(timeout: 5))
+        open.tap()
+        if !picker.waitForNonExistence(timeout: 5) { open.tap() }
+
+        XCTAssertTrue(alertText(app, containing: "已备份至").waitForExistence(timeout: 10), "选完文件夹应开启并立即备份一次")
+        keepScreenshot(of: app, named: "选择文件夹后已备份")
+        app.alerts.buttons["确定"].tap()
+        XCTAssertTrue(waitForLabel(of: app.staticTexts["settings.autoBackup.lastSuccess"], containing: "上次自动备份："))
+        XCTAssertFalse(app.staticTexts["settings.autoBackup.failure"].exists)
+    }
+
+    @MainActor
+    func testAutoBackupFailureShowsOnHomeOpensBackupPageAndClears() {
+        let app = XCUIApplication()
+        app.launchArguments = [
+            "-ui-testing", "-ui-seed-dashboard", "-ui-notifications-authorized",
+            "-autoBackup.bookmark", "<00>", "-autoBackup.folderName", "测试文件夹"
+        ]
+        app.launch()
+        let start = app.buttons["onboarding.start"]
+        XCTAssertTrue(start.waitForExistence(timeout: 5))
+        start.tap()
+        XCTAssertTrue(app.staticTexts["dashboard.outstanding"].waitForExistence(timeout: 5))
+        let open = app.buttons["home.autoBackupFailure.open"]
+        XCTAssertFalse(open.exists)
+
+        XCUIDevice.shared.press(.home)
+        app.activate()
+        XCTAssertTrue(open.waitForExistence(timeout: 8), "自动备份失败要在待办页直接看到")
+        XCTAssertTrue(app.staticTexts["自动备份失败"].exists)
+        XCTAssertTrue(app.staticTexts.matching(
+            NSPredicate(format: "label CONTAINS %@", "请重新选择文件夹")
+        ).firstMatch.exists)
+        XCTAssertFalse(app.alerts.firstMatch.exists, "自动备份失败不弹窗")
+        keepScreenshot(of: app, named: "待办页自动备份失败提示")
+
+        open.tap()
+        let page = app.navigationBars["备份与恢复"]
+        XCTAssertTrue(page.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["settings.autoBackup.failure"].waitForExistence(timeout: 5))
+        let disable = app.buttons["settings.autoBackup.disable"]
+        scrollUntilHittable(disable, in: app)
+        disable.tap()
+        XCTAssertTrue(app.staticTexts["settings.autoBackup.failure"].waitForNonExistence(timeout: 5))
+        XCTAssertFalse(page.waitForNonExistence(timeout: 3), "处理好后应留在备份页，不能自己退回去")
+        page.buttons.firstMatch.tap()
+        XCTAssertTrue(app.staticTexts["dashboard.outstanding"].waitForExistence(timeout: 5))
+        XCTAssertFalse(open.exists, "处理好后待办页的提示应消失")
     }
 
     @MainActor
@@ -358,7 +393,7 @@ final class SettingsConfidenceUITests: XCTestCase {
 
         // 确认框收起后要能接着打开系统「存储到文件」，不能被弹窗切换吞掉。
         let filenameField = app.textFields["DOCPicker.filenameTextField"]
-        XCTAssertTrue(filenameField.waitForExistence(timeout: 10), "先导出备份应打开系统文件选择器")
+        XCTAssertTrue(filenameField.waitForExistence(timeout: 20), "先导出备份应打开系统文件选择器")
         let navigation = app.navigationBars["FullDocumentManagerViewControllerNavigationBar"]
         let cancel = navigation.buttons["取消"]
         if cancel.exists {
@@ -375,86 +410,169 @@ final class SettingsConfidenceUITests: XCTestCase {
     }
 
     @MainActor
-    func testExportedBackupCanBeCheckedWithoutImporting() throws {
+    func testClearAllDataForgetsBackupTimeWithoutBackupReminder() throws {
         #if !targetEnvironment(simulator)
         throw XCTSkip("该验收会写入测试备份文件，只允许在模拟器运行。")
         #endif
+        let app = launchSettings(arguments: ["-ui-notifications-authorized", "-ui-seed-dashboard"])
+        openBackupPage(in: app)
+        exportBackup(named: "CCM-UI-\(UUID().uuidString)", in: app)
+        let history = app.staticTexts["settings.backup.lastSuccess"]
+        XCTAssertTrue(history.label.hasPrefix("上次备份："), history.label)
+
+        let clear = app.buttons["settings.clearData"]
+        scrollUntilHittable(clear, in: app)
+        clear.tap()
+        let confirm = app.alerts.buttons["清空全部数据"]
+        XCTAssertTrue(confirm.waitForExistence(timeout: 5))
+        keepScreenshot(of: app, named: "清空全部数据确认")
+        confirm.tap()
+        XCTAssertTrue(alertText(app, containing: "全部数据已清空").waitForExistence(timeout: 5))
+        app.alerts.buttons["确定"].tap()
+        app.swipeDown()
+        XCTAssertTrue(waitForLabel(of: history, containing: "尚未备份"), "清空后不能还显示旧的备份时间：\(history.label)")
+
+        app.tabBars.buttons["待办"].tap()
+        XCTAssertTrue(app.staticTexts["home.empty"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.descendants(matching: .any)["home.backupReminder"].exists, "没有账单时不提醒备份")
+        keepScreenshot(of: app, named: "清空后待办页")
+    }
+
+    @MainActor
+    func testRestorePreviewsRecordsAndWritesOnlyAfterConfirmation() throws {
+        #if !targetEnvironment(simulator)
+        throw XCTSkip("该验收会写入测试备份文件，只允许在模拟器运行。")
+        #endif
+        let filename = "CCM-UI-\(UUID().uuidString)"
+        let source = launchSettings(arguments: ["-ui-notifications-authorized", "-ui-seed-dashboard"])
+        openBackupPage(in: source)
+        exportBackup(named: filename, in: source)
+        XCTAssertTrue(source.staticTexts["settings.backup.lastSuccess"].label.hasPrefix("上次备份："))
+
         let app = launchSettings(arguments: ["-ui-notifications-authorized"])
         openBackupPage(in: app)
+        let preview = app.alerts["从备份恢复"]
+        let previewText = alertText(app, containing: "备份包含 4 笔账单")
+
+        pickBackup(named: filename, from: app.buttons["settings.import"], in: app)
+        XCTAssertTrue(preview.waitForExistence(timeout: 10), "选文件后应先显示预览并要求确认")
+        XCTAssertTrue(previewText.label.contains("预计新增 4 条记录"), previewText.label)
+        keepScreenshot(of: app, named: "恢复前预览")
+        preview.buttons["取消"].tap()
+        app.tabBars.buttons["待办"].tap()
+        XCTAssertTrue(app.staticTexts["home.empty"].waitForExistence(timeout: 5), "取消后不得写入任何账单")
+
+        app.tabBars.buttons["我的"].tap()
+        pickBackup(named: filename, from: app.buttons["settings.import"], in: app)
+        XCTAssertTrue(preview.waitForExistence(timeout: 10))
+        preview.buttons["恢复"].tap()
+        XCTAssertTrue(alertText(app, containing: "已恢复 4 条记录").waitForExistence(timeout: 10))
+        app.alerts.buttons["确定"].tap()
+
+        pickBackup(named: filename, from: app.buttons["settings.import"], in: app)
+        let repeated = alertText(app, containing: "没有可恢复的新记录")
+        XCTAssertTrue(repeated.waitForExistence(timeout: 10))
+        XCTAssertTrue(repeated.label.contains("跳过本机已有的 4 条记录"), repeated.label)
+        app.alerts.buttons["确定"].tap()
+        app.tabBars.buttons["待办"].tap()
+        XCTAssertTrue(app.staticTexts["dashboard.outstanding"].waitForExistence(timeout: 5), "确认恢复后账单应出现在待办")
+    }
+
+    @MainActor
+    func testOnboardingRestoreEntersHomeOnlyAfterConfirmedRestore() throws {
+        #if !targetEnvironment(simulator)
+        throw XCTSkip("该验收会写入测试备份文件，只允许在模拟器运行。")
+        #endif
         let filename = "CCM-UI-\(UUID().uuidString)"
+        let source = launchSettings(arguments: ["-ui-notifications-authorized", "-ui-seed-dashboard"])
+        openBackupPage(in: source)
+        exportBackup(named: filename, in: source)
 
-        let export = app.buttons["settings.export"]
-        scrollUntilExists(export, in: app)
-        export.tap()
+        let app = XCUIApplication()
+        app.launchArguments = ["-ui-testing", "-ui-notifications-authorized"]
+        app.launch()
+        let restore = app.buttons["onboarding.restore"]
+        XCTAssertTrue(restore.waitForExistence(timeout: 5), "换手机后在欢迎页就能恢复")
+        keepScreenshot(of: app, named: "欢迎页恢复入口")
+        scrollUntilHittable(restore, in: app)
+        restore.tap()
+        XCTAssertTrue(filePicker(in: app).waitForExistence(timeout: 20))
+        keepScreenshot(of: app, named: "欢迎页打开文件选择器")
+        cancelPicker(in: app)
+        assertStaysOnWelcomePage(app)
 
-        let filenameField = app.textFields["DOCPicker.filenameTextField"]
-        XCTAssertTrue(filenameField.waitForExistence(timeout: 10), "导出应打开系统文件选择器")
-        let navigation = app.navigationBars["FullDocumentManagerViewControllerNavigationBar"]
-        if navigation.buttons["BackButton"].exists {
-            navigation.buttons["BackButton"].tap()
-        }
-        let localLocation = app.cells.matching(identifier: "DOC.sidebar.item.我的iPhone").firstMatch
-        XCTAssertTrue(localLocation.waitForExistence(timeout: 5), "必须能选择测试模拟器的“我的 iPhone”")
-        localLocation.tap()
+        let preview = app.alerts["从备份恢复"]
+        pickBackup(named: filename, from: restore, in: app)
+        XCTAssertTrue(preview.waitForExistence(timeout: 10), "欢迎页恢复也要先看预览再确认")
+        XCTAssertTrue(alertText(app, containing: "预计新增 4 条记录").exists)
+        keepScreenshot(of: app, named: "欢迎页恢复预览")
+        preview.buttons["取消"].tap()
+        assertStaysOnWelcomePage(app)
 
-        let previousName = filenameField.value as? String ?? ""
-        filenameField.tap()
-        filenameField.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: previousName.count))
-        filenameField.typeText(filename)
-        XCTAssertEqual(filenameField.value as? String, filename)
-        navigation.buttons["保存"].tap()
+        pickBackup(named: filename, from: restore, in: app)
+        XCTAssertTrue(preview.waitForExistence(timeout: 10))
+        preview.buttons["恢复"].tap()
+        XCTAssertTrue(app.staticTexts["dashboard.outstanding"].waitForExistence(timeout: 10), "恢复成功后直接进入待办")
+        XCTAssertFalse(app.alerts.firstMatch.exists)
+        let reminder = app.descendants(matching: .any)["home.nextReminder"].firstMatch
+        XCTAssertTrue(waitForLabel(of: reminder, containing: "已安排提醒"), "恢复的账单要排好提醒：\(reminder.label)")
+        keepScreenshot(of: app, named: "欢迎页恢复后进入待办")
 
-        let exported = alertText(app, containing: "备份已导出")
-        XCTAssertTrue(exported.waitForExistence(timeout: 10))
-        XCTAssertTrue(exported.label.contains(filename), "导出后要告诉用户文件名：\(exported.label)")
+        app.launchArguments.append("-ui-notifications-add-fails")
+        app.launch()
+        pickBackup(named: filename, from: restore, in: app)
+        XCTAssertTrue(preview.waitForExistence(timeout: 10))
+        preview.buttons["恢复"].tap()
+        XCTAssertTrue(alertText(app, containing: "部分提醒未能安排").waitForExistence(timeout: 10), "提醒没排上要说明")
         app.alerts.buttons["确定"].tap()
-        XCTAssertTrue(app.staticTexts["settings.backup.lastSuccess"].label.hasPrefix("上次备份："))
+        XCTAssertTrue(app.staticTexts["dashboard.outstanding"].waitForExistence(timeout: 5), "账单已恢复，看完说明仍要进入待办")
+    }
 
-        let backupCheck = app.buttons["settings.backup.verify"]
-        scrollUntilExists(backupCheck, in: app)
-        backupCheck.tap()
+    @MainActor
+    func testOnboardingRestoreWithoutUsableRecordsExplainsAndStays() throws {
+        #if !targetEnvironment(simulator)
+        throw XCTSkip("该验收会写入测试备份文件，只允许在模拟器运行。")
+        #endif
+        let filename = "CCM-UI-\(UUID().uuidString)"
+        let source = launchSettings(arguments: ["-ui-notifications-authorized"])
+        openBackupPage(in: source)
+        exportBackup(named: filename, in: source)
 
-        let picker = app.otherElements["Browse View (Picker)"]
-        XCTAssertTrue(picker.waitForExistence(timeout: 5), "检查备份应打开系统文件选择器")
-        let backup = app.cells.matching(
-            NSPredicate(format: "identifier CONTAINS %@", filename)
-        ).firstMatch
-        let importNavigation = app.navigationBars["FullDocumentManagerViewControllerNavigationBar"]
-        // 系统文件选择器会记住上次位置，有时停在子目录里，侧边栏要多退几层才出现。
-        // 多次运行后「我的 iPhone」里测试文件很多，新文件可能在网格下方，要往下翻。
-        var attempts = 0
-        while !backup.waitForExistence(timeout: 2), attempts < 8 {
-            attempts += 1
-            if localLocation.exists, localLocation.isHittable {
-                localLocation.tap()
-            } else if importNavigation.buttons["BackButton"].exists {
-                importNavigation.buttons["BackButton"].tap()
-            } else {
-                picker.swipeUp()
-            }
-        }
-        guard backup.exists else {
-            XCTFail("找不到刚导出的备份，且无法导航到测试模拟器的“我的 iPhone”")
-            return
-        }
-        guard backup.waitForExistence(timeout: 5) else {
-            XCTFail("应能选回刚导出的唯一测试备份：\(filename)")
-            return
-        }
-        backup.tap()
-        // iOS 27 文件选择器偶尔只聚焦网格项；再次双击才将文件交回 App。
-        if !picker.waitForNonExistence(timeout: 2) {
-            backup.doubleTap()
-        }
-        XCTAssertTrue(picker.waitForNonExistence(timeout: 5), "选中文件后系统选择器必须关闭")
-
-        let checked = alertText(app, containing: "备份文件检查通过")
-        XCTAssertTrue(checked.waitForExistence(timeout: 10))
-        XCTAssertTrue(checked.label.contains("未写入任何数据"))
-        XCTAssertTrue(checked.label.contains("旧版备份"))
-        keepScreenshot(of: app, named: "备份文件只读检查通过")
+        let app = XCUIApplication()
+        app.launchArguments = ["-ui-testing", "-ui-notifications-authorized"]
+        app.launch()
+        let restore = app.buttons["onboarding.restore"]
+        XCTAssertTrue(restore.waitForExistence(timeout: 5))
+        pickBackup(named: filename, from: restore, in: app)
+        XCTAssertTrue(alertText(app, containing: "没有可恢复的新记录").waitForExistence(timeout: 10), "没恢复成要说明原因")
+        keepScreenshot(of: app, named: "欢迎页恢复失败说明")
         app.alerts.buttons["确定"].tap()
-        XCTAssertTrue(backupCheck.waitForExistence(timeout: 5), "检查后应留在设置页，未进入导入确认")
+        assertStaysOnWelcomePage(app)
+    }
+
+    @MainActor
+    func testOnboardingRestoreEntryFitsLargeText() {
+        for (name, arguments) in [
+            ("大字模式", ["-elderModeEnabled", "YES"]),
+            ("最大字号", ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"])
+        ] {
+            let app = XCUIApplication()
+            app.launchArguments = ["-ui-testing"] + arguments
+            app.launch()
+            let restore = app.buttons["onboarding.restore"]
+            XCTAssertTrue(restore.waitForExistence(timeout: 5))
+            for _ in 0..<4 { app.swipeUp() }
+            XCTAssertTrue(restore.isHittable, "\(name)下应能滚动到恢复入口")
+            XCTAssertTrue(app.windows.firstMatch.frame.contains(restore.frame), "\(name)下按钮不能超出屏幕：\(restore.frame)")
+            keepScreenshot(of: app, named: "欢迎页\(name)")
+        }
+    }
+
+    @MainActor
+    private func assertStaysOnWelcomePage(_ app: XCUIApplication) {
+        XCTAssertTrue(app.buttons["onboarding.restore"].waitForExistence(timeout: 5), "没有恢复成功就留在欢迎页")
+        XCTAssertFalse(app.alerts.firstMatch.exists)
+        XCTAssertFalse(app.tabBars.buttons["待办"].exists, "没有恢复成功不能算完成引导")
     }
 
     @MainActor
@@ -472,90 +590,49 @@ final class SettingsConfidenceUITests: XCTestCase {
         XCTAssertEqual(count.label, "测试账单数 1")
 
         let filename = "CCM-Conflict-\(UUID().uuidString)"
-        let export = app.buttons["settings.export"]
-        scrollUntilExists(export, in: app)
-        export.tap()
-
-        let filenameField = app.textFields["DOCPicker.filenameTextField"]
-        XCTAssertTrue(filenameField.waitForExistence(timeout: 10), "导出应打开系统文件选择器")
-        let navigation = app.navigationBars["FullDocumentManagerViewControllerNavigationBar"]
-        if navigation.buttons["BackButton"].exists {
-            navigation.buttons["BackButton"].tap()
-        }
-        let localLocation = app.cells.matching(identifier: "DOC.sidebar.item.我的iPhone").firstMatch
-        XCTAssertTrue(localLocation.waitForExistence(timeout: 5), "必须能选择测试模拟器的“我的 iPhone”")
-        localLocation.tap()
-        let previousName = filenameField.value as? String ?? ""
-        filenameField.tap()
-        filenameField.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: previousName.count))
-        filenameField.typeText(filename)
-        navigation.buttons["保存"].tap()
-
-        XCTAssertTrue(alertText(app, containing: "备份已导出").waitForExistence(timeout: 10))
-        app.alerts.buttons["确定"].tap()
-
-        let importButton = app.buttons["settings.import"]
-        scrollUntilExists(importButton, in: app)
-        importButton.tap()
-        let picker = app.otherElements["Browse View (Picker)"]
-        XCTAssertTrue(picker.waitForExistence(timeout: 5), "导入应打开系统文件选择器")
-        let backup = app.cells.matching(
-            NSPredicate(format: "identifier CONTAINS %@", filename)
-        ).firstMatch
-        let importNavigation = app.navigationBars["FullDocumentManagerViewControllerNavigationBar"]
-        // 与 testBackupCheck 同一套导航：选择器可能停在子目录，或新文件在网格下方。
-        var attempts = 0
-        while !backup.waitForExistence(timeout: 2), attempts < 8 {
-            attempts += 1
-            if localLocation.exists, localLocation.isHittable {
-                localLocation.tap()
-            } else if importNavigation.buttons["BackButton"].exists {
-                importNavigation.buttons["BackButton"].tap()
-            } else {
-                picker.swipeUp()
-            }
-        }
-        XCTAssertTrue(backup.waitForExistence(timeout: 5), "应能选回刚导出的冲突备份")
-        backup.tap()
+        exportBackup(named: filename, in: app)
         // iOS 27 文件选择器偶尔只聚焦网格项；再次双击才将文件交回 App。
-        if !picker.waitForNonExistence(timeout: 2) {
-            backup.doubleTap()
-        }
-        XCTAssertTrue(picker.waitForNonExistence(timeout: 5))
+        pickBackup(named: filename, from: app.buttons["settings.import"], in: app)
 
-        XCTAssertTrue(app.alerts["导入备份"].waitForExistence(timeout: 10), "选文件后应要求确认导入")
-        XCTAssertTrue(alertText(app, containing: "旧版备份").exists)
-        app.alerts["导入备份"].buttons["导入"].tap()
-        let failure = alertText(app, containing: "旧备份与本机计划存在同日账期冲突")
+        let failure = alertText(app, containing: "无法区分的记录，本机数据未更改")
         XCTAssertTrue(failure.waitForExistence(timeout: 10))
-        XCTAssertTrue(failure.label.contains("未导入任何数据"))
+        XCTAssertTrue(failure.label.contains("本机数据未更改"))
+        XCTAssertFalse(app.alerts["从备份恢复"].exists, "有冲突的备份不能进入确认恢复")
         keepScreenshot(of: app, named: "旧备份同日账期冲突被拒绝")
         app.alerts.buttons["确定"].tap()
         XCTAssertEqual(count.label, "测试账单数 1", "冲突导入不得新增账单")
     }
 
     @MainActor
-    func testNotificationPageShowsAllScheduledAndReturnsToSettings() {
+    func testNotificationPageWithoutBillsStaysCleanAndReturnsToSettings() {
         let app = launchSettings(arguments: ["-ui-notifications-authorized"])
         openNotificationPage(in: app)
 
-        let result = app.staticTexts["notification.settings.reconcileResult"]
-        XCTAssertTrue(result.waitForExistence(timeout: 10), "进入页面会自动对账")
-        XCTAssertEqual(result.label, "可在下方设置新账单的默认提醒。")
-        XCTAssertFalse(app.buttons["notification.settings.reconcile"].exists, "都排好时不显示「重新安排提醒」")
-        XCTAssertTrue(app.staticTexts["notification.settings.next.empty"].exists)
+        let summary = app.staticTexts["notification.settings.nextSummary"]
+        XCTAssertTrue(waitForLabel(of: summary, containing: "添加账单后"), summary.label)
+        XCTAssertFalse(app.buttons["发送测试通知"].exists)
+        assertNoReminderAttention(in: app)
         XCTAssertFalse(app.alerts.firstMatch.exists)
-        let learnMore = app.descendants(matching: .any)["notification.settings.learnMore"]
-        scrollUntilHittable(learnMore, in: app)
-        learnMore.tap()
-        let explanation = app.staticTexts.matching(
-            NSPredicate(format: "label CONTAINS %@", "建议每月打开应用核对")
-        ).firstMatch
-        scrollUntilHittable(explanation, in: app)
-        keepScreenshot(of: app, named: "通知页都已排好")
+        keepScreenshot(of: app, named: "通知页无账单")
+
+        let actionsHelp = app.buttons["通知快捷操作"]
+        scrollUntilHittable(actionsHelp, in: app)
+        actionsHelp.tap()
+        scrollUntilHittable(app.staticTexts.matching(
+            NSPredicate(format: "label CONTAINS %@", "「1 小时后提醒」和「明天再提醒」可延后提醒")
+        ).firstMatch, in: app)
+        keepScreenshot(of: app, named: "通知快捷操作说明")
 
         app.navigationBars["通知"].buttons.firstMatch.tap()
         XCTAssertTrue(app.navigationBars["我的"].waitForExistence(timeout: 5), "返回后应回到设置页")
+    }
+
+    @MainActor
+    private func assertNoReminderAttention(in app: XCUIApplication) {
+        XCTAssertFalse(app.buttons["notification.settings.missingDue"].exists)
+        XCTAssertFalse(app.staticTexts["notification.settings.capacity"].exists)
+        XCTAssertFalse(app.staticTexts["notification.settings.reconcileFailed"].exists)
+        XCTAssertFalse(app.buttons["notification.settings.reconcile"].exists)
     }
 
     @MainActor
@@ -592,8 +669,104 @@ final class SettingsConfidenceUITests: XCTestCase {
     }
 
     @MainActor
-    private func testResult(in app: XCUIApplication) -> XCUIElement {
-        app.staticTexts["settings.notification.testResult"]
+    private func exportBackup(named filename: String, in app: XCUIApplication) {
+        let export = app.buttons["settings.export"]
+        scrollUntilExists(export, in: app)
+        export.tap()
+
+        let filenameField = app.textFields["DOCPicker.filenameTextField"]
+        XCTAssertTrue(filenameField.waitForExistence(timeout: 20), "导出应打开系统文件选择器")
+        openLocalFolder(in: app)
+
+        let previousName = filenameField.value as? String ?? ""
+        XCTAssertTrue(previousName.hasPrefix("云鑫账单备份-20"), "默认文件名要带日期：\(previousName)")
+        filenameField.tap()
+        filenameField.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: previousName.count))
+        filenameField.typeText(filename)
+        XCTAssertEqual(filenameField.value as? String, filename)
+        filePicker(in: app).buttons["保存"].tap()
+
+        let exported = alertText(app, containing: "备份已导出")
+        XCTAssertTrue(exported.waitForExistence(timeout: 10))
+        XCTAssertTrue(exported.label.contains(filename), "导出后要告诉用户文件名：\(exported.label)")
+        let confirm = app.alerts.buttons["确定"]
+        confirm.tap()
+        if !confirm.waitForNonExistence(timeout: 3) { confirm.tap() }
+    }
+
+    @MainActor
+    private func pickBackup(named filename: String, from entry: XCUIElement, in app: XCUIApplication) {
+        scrollUntilHittable(entry, in: app)
+        entry.tap()
+        let picker = browsingPicker(in: app)
+        let backup = app.cells.matching(
+            NSPredicate(format: "identifier CONTAINS %@", filename)
+        ).firstMatch
+        let localLocation = app.cells.matching(identifier: "DOC.sidebar.item.我的iPhone").firstMatch
+        // 系统文件选择器会记住上次位置，有时停在子目录里，侧边栏要多退几层才出现。
+        // 多次运行后「我的 iPhone」里测试文件很多，新文件可能在网格下方，要往下翻。
+        // 与 testBackupCheck 同一套导航：选择器可能停在子目录，或新文件在网格下方。
+        var attempts = 0
+        var isInLocalFolder = false
+        while !backup.waitForExistence(timeout: 2), attempts < 15 {
+            attempts += 1
+            if localLocation.exists, localLocation.isHittable {
+                localLocation.tap()
+                isInLocalFolder = true
+            } else if !isInLocalFolder, picker.buttons["BackButton"].exists {
+                picker.buttons["BackButton"].tap()
+            } else {
+                app.swipeUp()
+            }
+        }
+        XCTAssertTrue(backup.waitForExistence(timeout: 5), "应能选回刚导出的唯一测试备份：\(filename)")
+        backup.tap()
+        // iOS 27 文件选择器偶尔只聚焦网格项；再次双击才将文件交回 App。
+        if !picker.waitForNonExistence(timeout: 2) {
+            backup.doubleTap()
+        }
+        XCTAssertTrue(picker.waitForNonExistence(timeout: 20), "选中文件后系统选择器必须关闭")
+    }
+
+    @MainActor
+    private func openLocalFolder(in app: XCUIApplication) {
+        let back = filePicker(in: app).buttons["BackButton"]
+        let localLocation = app.cells.matching(identifier: "DOC.sidebar.item.我的iPhone").firstMatch
+        for _ in 0..<6 where !localLocation.waitForExistence(timeout: 2) {
+            if back.exists { back.tap() }
+        }
+        XCTAssertTrue(localLocation.exists, "必须能选择测试模拟器的“我的 iPhone”")
+        localLocation.tap()
+    }
+
+    @MainActor
+    private func browsingPicker(in app: XCUIApplication) -> XCUIElement {
+        let picker = filePicker(in: app)
+        XCTAssertTrue(picker.waitForExistence(timeout: 20), "应打开系统文件选择器")
+        let browse = app.tabBars["DOC.browsingModeTabBar"].buttons["浏览"]
+        if browse.exists { browse.tap() }
+        return picker
+    }
+
+    @MainActor
+    private func filePicker(in app: XCUIApplication) -> XCUIElement {
+        app.navigationBars["FullDocumentManagerViewControllerNavigationBar"].firstMatch
+    }
+
+    @MainActor
+    private func cancelPicker(in app: XCUIApplication) {
+        let picker = filePicker(in: app)
+        let cancel = picker.buttons["取消"]
+        if cancel.waitForExistence(timeout: 2) {
+            cancel.tap()
+        } else {
+            // iOS 26+ 的文件选择器可能不暴露“取消”按钮；下拉系统 Sheet 等同取消。
+            picker.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.005))
+                .press(forDuration: 0.1, thenDragTo: app.coordinate(
+                    withNormalizedOffset: CGVector(dx: 0.5, dy: 0.95)
+                ))
+        }
+        XCTAssertTrue(picker.waitForNonExistence(timeout: 5), "取消后系统文件选择器必须关闭")
     }
 
     @MainActor
@@ -601,7 +774,7 @@ final class SettingsConfidenceUITests: XCTestCase {
         let predicate = NSPredicate(format: "label CONTAINS %@", text)
         return XCTWaiter.wait(
             for: [XCTNSPredicateExpectation(predicate: predicate, object: element)],
-            timeout: 5
+            timeout: 15
         ) == .completed
     }
 

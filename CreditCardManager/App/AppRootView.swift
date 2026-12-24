@@ -37,8 +37,11 @@ struct AppRootView: View {
     @State private var unlockRequestID: UUID?
     @State private var unlockPrompt = UnlockPromptPolicy()
     @StateObject private var privacyWindow = PrivacyShieldWindowController()
+    @StateObject private var lockWindow = LockScreenWindowController()
     @StateObject private var autoBackup = AutoBackupService(defaults: AppRootView.autoBackupDefaults)
     @State private var hostWindowScene: UIWindowScene?
+    @State private var hasBeenUnlocked = false
+    @State private var mainNavigation = AppNavigationModel()
     @ObservedObject private var session: AppSession
     @ObservedObject private var appLock: AppLockService
     private let navigation: AppNavigationModel
@@ -94,22 +97,27 @@ struct AppRootView: View {
         )
     }
 
+    private var isLocked: Bool {
+        session.hasCompletedOnboarding && !session.canShowProtectedContent
+    }
+
     var body: some View {
-        Group {
+        ZStack {
             if !session.hasCompletedOnboarding {
                 OnboardingView(
                     session: session,
                     notificationScheduler: notificationScheduler,
                     requestsSystemPermission: requestsSystemPermission
                 )
-            } else if session.canShowProtectedContent {
+            } else if session.canShowProtectedContent || lockWindow.isShowing {
                 RootTabView(
                     session: session,
                     notificationScheduler: notificationScheduler,
-                    navigation: navigation
+                    navigation: mainNavigation
                 )
+                .id(ObjectIdentifier(mainNavigation))
             } else {
-                lockView
+                lockScreen
             }
         }
         // 大字模式只改字号下限，必须是不带条件分支的修饰符：`if` 会换掉子树身份，
@@ -134,6 +142,14 @@ struct AppRootView: View {
         .onChange(of: scenePhase, initial: true) { _, newPhase in
             handleScenePhase(newPhase)
         }
+        .onChange(of: isLocked, initial: true) { _, locked in
+            updateLockWindow()
+            guard !locked else { return }
+            hasBeenUnlocked = true
+            deliverPendingNavigation()
+        }
+        .onChange(of: navigation.route) { deliverPendingNavigation() }
+        .onChange(of: navigation.transientMessage) { deliverPendingNavigation() }
         .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in
             // 一直停留在前台跨日时也要补齐新账期并更新待办和角标。
             if scenePhase == .active, session.hasCompletedOnboarding { refreshReminders() }
@@ -165,6 +181,7 @@ struct AppRootView: View {
             privacyWindow.hide()
             hostWindowScene = nil
         }
+        updateLockWindow()
     }
 
     private func shouldShowWindowShield(for phase: ScenePhase) -> Bool {
@@ -203,6 +220,7 @@ struct AppRootView: View {
                 startUnlock(manual: false)
             }
             runAutoBackupIfNeeded()
+            deliverPendingNavigation()
         case .inactive:
             presentWindowShieldIfPossible()
             if appLock.isAuthenticating {
@@ -221,6 +239,29 @@ struct AppRootView: View {
             unlockPrompt.noteLockedDueToLifecycle(isAuthenticationPanel: false)
         @unknown default:
             break
+        }
+        updateLockWindow()
+    }
+
+    private func updateLockWindow() {
+        if isLocked, hasBeenUnlocked, let hostWindowScene {
+            lockWindow.show(lockScreen, on: hostWindowScene)
+        } else {
+            lockWindow.hide()
+        }
+    }
+
+    private func deliverPendingNavigation() {
+        guard !isLocked else { return }
+        if let route = navigation.consumeRoute() {
+            let fresh = AppNavigationModel()
+            fresh.handle(route)
+            mainNavigation = fresh
+        }
+        let root = hostWindowScene?.windows.first { $0.windowLevel == .normal }?.rootViewController
+        if let message = navigation.transientMessage, root?.presentedViewController == nil {
+            navigation.transientMessage = nil
+            mainNavigation.showMessage(message)
         }
     }
 
@@ -258,37 +299,13 @@ struct AppRootView: View {
         }
     }
 
-    private var lockView: some View {
-        GeometryReader { proxy in
-            ScrollView {
-                VStack(spacing: 18) {
-                    AppIconTile("lock-keyhole", size: 72)
-                    Text("已锁定").font(.title.bold()).foregroundStyle(AppStyle.ink)
-                    Text("使用设备身份验证解锁后查看账单")
-                        .font(.body)
-                        .foregroundStyle(AppStyle.secondary)
-                    if let message = appLock.lockErrorMessage {
-                        Text(message)
-                            .font(.subheadline)
-                            .foregroundStyle(AppStatusColor.overdue)
-                            .accessibilityIdentifier("lock.error")
-                    }
-                    Button("验证身份并解锁") { startUnlock(manual: true) }
-                        .buttonStyle(PrimaryButtonStyle())
-                        .disabled(unlockRequestID != nil || appLock.isAuthenticating)
-                        .accessibilityIdentifier("lock.unlock")
-                        .padding(.top, 8)
-                }
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: 420)
-                .padding(26)
-                .frame(maxWidth: .infinity, minHeight: proxy.size.height)
-                .accessibilityElement(children: .contain)
-                .accessibilityIdentifier("lock.screen")
-            }
-            .scrollBounceBehavior(.basedOnSize)
+    private var lockScreen: LockScreenView {
+        LockScreenView(
+            appLock: appLock,
+            colorScheme: AppTheme(rawValue: appTheme)?.colorScheme ?? nil
+        ) {
+            startUnlock(manual: true)
         }
-        .background(AppStyle.canvas)
     }
 
     private func startUnlock(manual: Bool) {
@@ -326,6 +343,46 @@ struct AppRootView: View {
         unlockTask?.cancel()
         unlockTask = nil
         unlockRequestID = nil
+    }
+}
+
+struct LockScreenView: View {
+    @ObservedObject var appLock: AppLockService
+    let colorScheme: ColorScheme?
+    let unlock: () -> Void
+
+    var body: some View {
+        GeometryReader { proxy in
+            ScrollView {
+                VStack(spacing: 18) {
+                    AppIconTile("lock-keyhole", size: 72)
+                    Text("已锁定").font(.title.bold()).foregroundStyle(AppStyle.ink)
+                    Text("验证身份后即可查看账单")
+                        .font(.body)
+                        .foregroundStyle(AppStyle.secondary)
+                    if let message = appLock.lockErrorMessage {
+                        Text(message)
+                            .font(.subheadline)
+                            .foregroundStyle(AppStatusColor.overdue)
+                            .accessibilityIdentifier("lock.error")
+                    }
+                    Button("验证身份并解锁", action: unlock)
+                        .buttonStyle(PrimaryButtonStyle())
+                        .disabled(appLock.isAuthenticating)
+                        .accessibilityIdentifier("lock.unlock")
+                        .padding(.top, 8)
+                }
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 420)
+                .padding(26)
+                .frame(maxWidth: .infinity, minHeight: proxy.size.height)
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("lock.screen")
+            }
+            .scrollBounceBehavior(.basedOnSize)
+        }
+        .background(AppStyle.canvas)
+        .preferredColorScheme(colorScheme)
     }
 }
 
@@ -390,7 +447,7 @@ struct RootTabView: View {
         }
         .environment(navigation)
         .alert(
-            "提醒",
+            "提示",
             isPresented: Binding(
                 get: { navigation.transientMessage != nil },
                 set: { if !$0 { navigation.transientMessage = nil } }

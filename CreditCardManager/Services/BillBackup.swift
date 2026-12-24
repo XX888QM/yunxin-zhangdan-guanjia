@@ -99,34 +99,39 @@ enum BackupError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .emptyAutomaticBackup:
-            "本机暂无账单或计划，已保留文件夹中的原有备份。"
+            "本机暂无账单，已保留文件夹中的原有备份。"
         case .unsupportedVersion(let version):
-            "备份版本不支持（v\(version)），请用同版本 App 打开。"
+            "不支持此备份的版本（v\(version)），请更新本应用后重试。"
         case .backupTooLarge:
-            "备份文件过大，未导入任何数据。"
+            "备份文件过大，本机数据未更改。"
         case .tooManyRecords:
-            "备份中的记录数量异常，未导入任何数据。"
+            "备份中的记录数量异常，本机数据未更改。"
         case .tooManyGeneratedOccurrences:
-            "备份中的账单计划会生成过多账期，未导入任何数据。"
+            "备份中部分账单的期数过多，本机数据未更改。"
         case .duplicateIdentifier:
-            "备份中存在重复记录，未导入任何数据。"
+            "备份中存在重复记录，本机数据未更改。"
         case .duplicateOccurrenceKey:
-            "备份中存在重复账期，未导入任何数据。"
+            "备份中有账单的同一期重复，本机数据未更改。"
         case .legacyOccurrenceDateConflict:
-            "旧备份与本机计划存在同日账期冲突，未导入任何数据。"
+            "旧版备份中有与本机同日到期、无法区分的记录，本机数据未更改。"
         case .invalidContent:
-            "备份内容损坏或不合法，未导入任何数据。"
+            "备份内容已损坏或无效，本机数据未更改。"
         case .missingPaymentLedger:
-            "备份中的还款流水不完整，未导入任何数据。"
+            "备份中的还款记录不完整，本机数据未更改。"
         case .invalidPaymentRecord:
-            "备份中存在无效还款记录，未导入任何数据。"
+            "备份中存在无效还款记录，本机数据未更改。"
         case .paymentLedgerMismatch:
-            "备份中的还款流水与已还总额不一致，未导入任何数据。"
+            "备份中的还款记录与已还总额不一致，本机数据未更改。"
         case .paymentTotalExceedsBill:
-            "备份中的已还总额超过账单金额，未导入任何数据。"
+            "备份中的已还总额超过账单金额，本机数据未更改。"
         case let .exportNoteTooLong(billName, dueDate):
-            "「\(billName)」\(dueDate.formatted(.dateTime.year().month().day().locale(Locale(identifier: "zh-Hans-CN"))))这一期的备注超过 \(BillInputRules.maximumNoteLength) 字，请到该账期详情缩短备注后再导出。"
+            "「\(billName)」\(Self.dayText(dueDate))这一期的备注超过 \(BillInputRules.maximumNoteLength) 字，请打开该期详情，缩短备注后再导出。"
         }
+    }
+
+    private static func dayText(_ date: Date) -> String {
+        let parts = Calendar.current.dateComponents([.year, .month, .day], from: date)
+        return "\(parts.year ?? 0)年\(parts.month ?? 0)月\(parts.day ?? 0)日"
     }
 }
 
@@ -217,13 +222,41 @@ enum BillBackupService {
     }
 
     /// 解析并校验备份文件（含版本校验），供导入前预览确认。
-    static func decode(_ data: Data) throws -> BillBackupDocumentModel {
+    static func decode(
+        _ data: Data, systemTimeZone: TimeZone = NSTimeZone.system
+    ) throws -> BillBackupDocumentModel {
         guard data.count <= maximumImportBytes else { throw BackupError.backupTooLarge }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        let document = try decoder.decode(BillBackupDocumentModel.self, from: data)
+        var document = try decoder.decode(BillBackupDocumentModel.self, from: data)
+        alignDays(in: &document, from: systemTimeZone)
         try validateImportDocument(document)
         return document
+    }
+
+    private static func alignDays(in document: inout BillBackupDocumentModel, from system: TimeZone) {
+        func aligned(_ bills: [BillBackupRecord]) -> [BillBackupRecord] {
+            bills.map { bill in
+                var bill = bill
+                bill.billingMonth = BeijingTime.day(bill.billingMonth, from: system)
+                bill.dueDate = BeijingTime.day(bill.dueDate, from: system)
+                bill.scheduledDueDate = bill.scheduledDueDate.map { BeijingTime.day($0, from: system) }
+                bill.payments = bill.payments?.map { payment in
+                    var payment = payment
+                    payment.paidAt = payment.paidAt.map { BeijingTime.day($0, from: system) }
+                    return payment
+                }
+                return bill
+            }
+        }
+        for index in document.plans.indices {
+            document.plans[index].startDate = BeijingTime.day(document.plans[index].startDate, from: system)
+            document.plans[index].scheduleEffectiveDate = document.plans[index].scheduleEffectiveDate.map {
+                BeijingTime.day($0, from: system)
+            }
+            document.plans[index].bills = aligned(document.plans[index].bills)
+        }
+        document.looseBills = aligned(document.looseBills)
     }
 
     /// 合并导入：按 id 补齐缺失的计划与账单（不覆盖已有），返回新增条数。
@@ -242,6 +275,7 @@ enum BillBackupService {
         var existing = 0
         var conflictingOccurrences = 0
         var outdatedFuture = 0
+        var different = 0
     }
 
     private struct RestorePreparation {
@@ -266,7 +300,8 @@ enum BillBackupService {
         let existingPlans = try modelContext.fetch(FetchDescriptor<BillPlan>())
         let planByID = Dictionary(existingPlans.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let existingBills = try modelContext.fetch(FetchDescriptor<Bill>())
-        let existingBillIDs = Set(existingBills.map(\.id))
+        let existingBillByID = Dictionary(existingBills.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let existingBillIDs = Set(existingBillByID.keys)
         let existingOccurrenceKeys = Set(existingBills.map(\.occurrenceKey))
         let existingPaymentIDs = Set(try modelContext.fetch(FetchDescriptor<PaymentRecord>()).map(\.id))
         try validateNoPaymentIDConflicts(
@@ -300,8 +335,8 @@ enum BillBackupService {
         var summary = RestoreSummary()
         var billIDsToRestore = Set<UUID>()
         func consider(_ bill: BillBackupRecord, plan: BillPlan?) {
-            if existingBillIDs.contains(bill.id) {
-                summary.existing += 1
+            if let local = existingBillByID[bill.id] {
+                if isDifferent(bill, from: local) { summary.different += 1 } else { summary.existing += 1 }
             } else if bill.occurrenceKey.map(existingOccurrenceKeys.contains) == true {
                 summary.conflictingOccurrences += 1
             } else if let plan, isOutdatedFuture(bill, plan: plan, today: today, calendar: calendar) {
@@ -321,6 +356,14 @@ enum BillBackupService {
             planByID: planByID, existingIndexFloorByPlan: existingIndexFloorByPlan,
             billIDsToRestore: billIDsToRestore, summary: summary
         )
+    }
+
+    private static func isDifferent(_ record: BillBackupRecord, from bill: Bill) -> Bool {
+        record.amount != bill.amount
+            || record.paidAmount != bill.paidAmount
+            || record.amountPending != bill.amountPending
+            || record.isSkipped != bill.isSkipped
+            || (record.completedAt == nil) != (bill.completedAt == nil)
     }
 
     static func restoreWithSummary(
@@ -441,7 +484,21 @@ enum BillBackupService {
     private static func record(for bill: Bill) -> BillBackupRecord {
         // 旧版「仅卡片」账单（无 title、无 plan）名称完全来自 card；备份不含 CreditCard，
         // 故把 displayName 落进 title，避免换机恢复后卡片关联丢失、名称退化成「账单」。
-        let resolvedTitle = bill.title ?? (bill.plan == nil ? bill.displayName : nil)
+        let isLoose = bill.plan == nil
+        let resolvedTitle = bill.title ?? (isLoose ? bill.displayName : nil)
+        var payments = bill.payments
+            .sorted { lhs, rhs in
+                if lhs.createdAt != rhs.createdAt { return lhs.createdAt < rhs.createdAt }
+                return lhs.id.uuidString < rhs.id.uuidString
+            }
+            .map(paymentRecord(for:))
+        let unrecorded = payments.reduce(bill.paidAmount) { $1.voidedAt == nil ? $0 - $1.amount : $0 }
+        if unrecorded > 0 {
+            payments.append(PaymentBackupRecord(
+                id: UUID(), amount: unrecorded, sourceRaw: PaymentRecordSource.migratedAggregate.rawValue,
+                createdAt: bill.updatedAt, updatedAt: bill.updatedAt
+            ))
+        }
         return BillBackupRecord(
             id: bill.id,
             billingMonth: bill.billingMonth,
@@ -454,17 +511,12 @@ enum BillBackupService {
             amountPending: bill.amountPending,
             isEdited: bill.isEdited,
             isSkipped: bill.isSkipped,
-            occurrenceIndex: bill.occurrenceIndex,
+            occurrenceIndex: isLoose ? -1 : bill.occurrenceIndex,
             scheduledDueDate: bill.scheduledDueDate,
-            occurrenceKey: bill.occurrenceKey,
+            occurrenceKey: isLoose ? Bill.legacyOccurrenceKey(id: bill.id) : bill.occurrenceKey,
             createdAt: bill.createdAt,
             updatedAt: bill.updatedAt,
-            payments: bill.payments
-                .sorted { lhs, rhs in
-                    if lhs.createdAt != rhs.createdAt { return lhs.createdAt < rhs.createdAt }
-                    return lhs.id.uuidString < rhs.id.uuidString
-                }
-                .map(paymentRecord(for:)),
+            payments: payments,
             minimumPayment: bill.minimumPayment,
             completedAt: bill.completedAt
         )
@@ -912,7 +964,7 @@ enum BillBackupService {
         }
 
         do {
-            _ = try SensitiveReferenceFormatter.validateTitle(record.title)
+            try validateOptionalText(record.title, maxLength: BillInputRules.maximumNoteLength)
             try validateOptionalText(record.note, maxLength: SensitiveReferenceFormatter.noteMaxLength)
             if let note = record.note { _ = try SensitiveReferenceFormatter.validateNote(note) }
             try validateSensitiveFields(record, category: category)
@@ -938,17 +990,11 @@ enum BillBackupService {
         _ record: PlanBackupRecord,
         category: BillCategory
     ) throws {
-        if let reference = record.bankCardNumber {
-            try validateOptionalText(reference, maxLength: SensitiveReferenceFormatter.referenceMaxLength)
-            guard try SensitiveReferenceFormatter.validateReference(reference, category: category) != nil else {
-                throw BackupError.invalidContent
-            }
-        }
-        if let payee = record.payeeName {
-            try validateOptionalText(payee, maxLength: SensitiveReferenceFormatter.payeeMaxLength)
-            guard try SensitiveReferenceFormatter.validatePayee(payee, category: category) != nil else {
-                throw BackupError.invalidContent
-            }
+        let keepsLastFourOnly = SensitiveReferenceFormatter.maxInputLength(for: category) == 4
+        try validateOptionalText(record.bankCardNumber, maxLength: keepsLastFourOnly ? 4 : BillInputRules.maximumNoteLength)
+        try validateOptionalText(record.payeeName, maxLength: BillInputRules.maximumNoteLength)
+        guard record.payeeName == nil || SensitiveReferenceFormatter.payeeLabel(for: category) != nil else {
+            throw BackupError.invalidContent
         }
     }
 
@@ -998,10 +1044,7 @@ enum BillBackupService {
         }
 
         do {
-            if let title = record.title {
-                try validateOptionalText(title, maxLength: SensitiveReferenceFormatter.titleMaxLength)
-                _ = try SensitiveReferenceFormatter.validateTitle(title)
-            }
+            try validateOptionalText(record.title, maxLength: BillInputRules.maximumNoteLength)
             try validateOptionalText(record.note, maxLength: BillInputRules.maximumNoteLength)
         } catch {
             throw BackupError.invalidContent

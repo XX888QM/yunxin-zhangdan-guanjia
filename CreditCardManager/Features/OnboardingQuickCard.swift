@@ -54,13 +54,13 @@ struct OnboardingQuickCardSheet: View {
                             Text("通知权限未开启，无法发送还款提醒。")
                                 .foregroundStyle(AppStatusColor.overdue)
                                 .accessibilityIdentifier("onboarding.quick.notificationsOff")
-                            Button("前往系统设置") {
+                            Button("前往设置") {
                                 guard let url = URL(string: UIApplication.openNotificationSettingsURLString) else { return }
                                 openURL(url)
                             }
                             .accessibilityIdentifier("onboarding.quick.openSystemSettings")
                         } else if saved.outcome == .failed {
-                            Text("提醒未能全部安排。请前往「我的 → 通知」重新安排提醒。")
+                            Text("提醒未能全部安排。请前往「我的」→「通知」重新安排提醒。")
                                 .foregroundStyle(AppStatusColor.overdue)
                                 .accessibilityIdentifier("onboarding.quick.reminderFailed")
                         } else {
@@ -69,7 +69,7 @@ struct OnboardingQuickCardSheet: View {
                                     .accessibilityIdentifier(saved.outcome == .noReminder
                                         ? "onboarding.quick.noReminder" : "onboarding.quick.firstReminder")
                             }
-                            Text("可在「我的 → 通知」查看待发提醒。")
+                            Text("可在「我的」→「通知」中修改提醒设置。")
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
                         }
@@ -97,12 +97,6 @@ struct OnboardingQuickCardSheet: View {
                         Text(statementDay > 0
                              ? "出账后将按设置提醒填写本期金额。"
                              : "账单日为选填项，可在出账后补充本期金额。")
-                    }
-                    if let errorMessage {
-                        Text(errorMessage)
-                            .foregroundStyle(AppStatusColor.overdue)
-                            .font(.footnote)
-                            .accessibilityIdentifier("onboarding.quick.error")
                     }
                 }
             }
@@ -133,6 +127,7 @@ struct OnboardingQuickCardSheet: View {
             .safeAreaInset(edge: .bottom) {
                 if !isTyping { bottomBar }
             }
+            .onChange(of: [bankName, lastFour, String(dueDay)]) { errorMessage = nil }
         }
         // 加完卡后只能点「查看待办」完成引导；下滑关掉会回到引导页，再点加卡就会重复建一张。
         .interactiveDismissDisabled(isSaving || saved != nil)
@@ -141,10 +136,18 @@ struct OnboardingQuickCardSheet: View {
     private var bottomBar: some View {
         VStack(spacing: 8) {
             if saved == nil {
-                Text("保存后可授权发送通知，以接收还款提醒。")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
+                if let errorMessage {
+                    Text(errorMessage)
+                        .font(.subheadline)
+                        .foregroundStyle(AppStatusColor.overdue)
+                        .multilineTextAlignment(.center)
+                        .accessibilityIdentifier("onboarding.quick.error")
+                } else {
+                    Text("保存后可授权发送通知，以接收还款提醒。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                }
                 Button(isSaving ? "正在保存…" : "保存信用卡") { save() }
                     .buttonStyle(PrimaryButtonStyle())
                     .disabled(isSaving)
@@ -165,14 +168,20 @@ struct OnboardingQuickCardSheet: View {
         return name.hasSuffix("卡") ? name : name + "信用卡"
     }
 
+    private func showError(_ message: String) {
+        isTyping = false
+        errorMessage = message
+        UIAccessibility.post(notification: .announcement, argument: message)
+    }
+
     private func save() {
         errorMessage = nil
         guard !bankName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            errorMessage = "请选择或填写发卡银行"
+            showError("请选择或填写发卡银行")
             return
         }
         guard dueDay > 0 else {
-            errorMessage = "请选择还款日"
+            showError("请选择还款日")
             return
         }
         let reference: String?
@@ -180,7 +189,7 @@ struct OnboardingQuickCardSheet: View {
             reference = try SensitiveReferenceFormatter.validateReference(lastFour, category: .creditCard)
             _ = try SensitiveReferenceFormatter.validateTitle(cardTitle)
         } catch {
-            errorMessage = (error as? LocalizedError)?.errorDescription ?? "请检查输入"
+            showError((error as? LocalizedError)?.errorDescription ?? "请检查输入")
             return
         }
         isTyping = false
@@ -212,7 +221,7 @@ struct OnboardingQuickCardSheet: View {
                 try BillPlanCoordinator(modelContext: modelContext)
                     .installNewPlan(plan, asOf: Date(), skipPastPeriods: anchor != nil)
             } catch {
-                errorMessage = "保存失败，请稍后重试。"
+                showError("保存失败，请稍后重试。")
                 return
             }
             onSaved()

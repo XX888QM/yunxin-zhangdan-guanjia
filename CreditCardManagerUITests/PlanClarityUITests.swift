@@ -32,7 +32,7 @@ final class PlanClarityUITests: XCTestCase {
         XCTAssertFalse(instances.firstMatch.label.contains("金额待填"), "首项不能是未来金额待填的那期")
         let later = app.buttons["plan.detail.later"]
         XCTAssertTrue(later.waitForExistence(timeout: 5))
-        XCTAssertEqual(later.label, "未来账期（12 期）", "应提前生成当前期和 12 个未来账期")
+        XCTAssertEqual(later.label, "以后各期（12 期）", "应提前生成当前期和 12 个未来账期")
         XCTAssertEqual(later.value as? String, "已收起")
         XCTAssertFalse(instances.element(boundBy: 1).exists)
         openFuturePeriods(in: app)
@@ -157,10 +157,10 @@ final class PlanClarityUITests: XCTestCase {
         openFirstPlan(in: app)
         assertPlanRetainsMultipleInstances(in: app)
         tapPlanAction("plan.detail.stop", in: app)
-        let confirmation = app.alerts["停止后续账期？"]
+        let confirmation = app.alerts["停止账单？"]
         XCTAssertTrue(confirmation.waitForExistence(timeout: 3))
         XCTAssertTrue(confirmation.staticTexts.matching(
-            NSPredicate(format: "label CONTAINS %@", "移除尚未到期且未处理的账期及其提醒")
+            NSPredicate(format: "label CONTAINS %@", "尚未到期且未处理的各期及其提醒将移除")
         ).firstMatch.exists)
         capture("stop-plan-confirmation", in: app)
         confirmation.buttons["取消"].tap()
@@ -180,6 +180,20 @@ final class PlanClarityUITests: XCTestCase {
         let edit = planManagementAction("plan.detail.edit", in: app)
         XCTAssertTrue(edit.exists)
         XCTAssertFalse(app.buttons["plan.detail.stop"].exists, "已停止时不再提供停止操作")
+        XCTAssertEqual(planManagementAction("plan.detail.resume", in: app).label, "恢复账单")
+        tapPlanAction("plan.detail.resume", in: app)
+        let resume = app.alerts["恢复账单？"]
+        XCTAssertTrue(resume.waitForExistence(timeout: 3))
+        capture("resume-plan-confirmation", in: app)
+        resume.buttons["取消"].tap()
+        XCTAssertTrue(app.staticTexts["plan.detail.stopped"].exists, "取消后仍保持停止")
+        tapPlanAction("plan.detail.resume", in: app)
+        resume.buttons["恢复"].tap()
+        XCTAssertTrue(app.buttons["plan.detail.stop"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.staticTexts["plan.detail.stopped"].exists)
+        XCTAssertFalse(app.buttons["plan.detail.resume"].exists)
+        assertPlanRetainsMultipleInstances(in: app)
+        capture("resumed-plan", in: app)
     }
 
     @MainActor
@@ -200,7 +214,7 @@ final class PlanClarityUITests: XCTestCase {
         XCTAssertTrue(card.waitForExistence(timeout: 5))
         XCTAssertTrue(app.buttons["bill.form.billingYear"].exists)
         let originalMonth = month.label
-        let changedMonth = Calendar.current.component(.month, from: Date()) == 1 ? "2 月" : "1 月"
+        let changedMonth = beijingCalendar.component(.month, from: Date()) == 1 ? "2 月" : "1 月"
         month.tap()
         app.buttons[changedMonth].tap()
         app.buttons["bill.form.cancel"].tap()
@@ -267,7 +281,7 @@ final class PlanClarityUITests: XCTestCase {
         let confirmation = app.alerts["确认调整总期数？"]
         XCTAssertTrue(confirmation.waitForExistence(timeout: 5))
         XCTAssertTrue(confirmation.staticTexts.matching(
-            NSPredicate(format: "label CONTAINS %@", "已还款或已修改的账期不受影响")
+            NSPredicate(format: "label CONTAINS %@", "已有记录或已修改的各期不受影响")
         ).firstMatch.exists)
         capture("shorten-installments-confirmation", in: app)
         confirmation.buttons["取消"].tap()
@@ -316,8 +330,8 @@ final class PlanClarityUITests: XCTestCase {
         XCTAssertTrue(selectedDay.contains("31 号"), selectedDay)
         XCTAssertTrue(preview.waitForExistence(timeout: 5))
         XCTAssertEqual(preview.label.components(separatedBy: " · ").first, firstDue)
-        if let length = Calendar.current.range(of: .day, in: .month, for: Date())?.count, length < 31 {
-            XCTAssertTrue(preview.label.contains("下期") && preview.label.contains("31日"), preview.label)
+        if let length = beijingCalendar.range(of: .day, in: .month, for: Date())?.count, length < 31 {
+            XCTAssertTrue(preview.label.contains("下一期") && preview.label.contains("31日"), preview.label)
         }
     }
 
@@ -347,6 +361,104 @@ final class PlanClarityUITests: XCTestCase {
         revealInForm(picker, in: app)
         XCTAssertTrue(picker.label.contains("每月"), picker.label)
         XCTAssertEqual(recurrence.count, 1)
+    }
+
+    @MainActor
+    func testChoosingDayHidesKeyboardAndLeavesSaveTappable() {
+        let app = launchApp()
+        app.buttons["bill.add"].tap()
+        app.buttons["bill.category.rent"].tap()
+        let amount = app.textFields["plan.form.amount"]
+        let keyboard = app.keyboards.firstMatch
+        let save = app.buttons["plan.form.save"]
+        let dueDay = app.buttons["plan.form.dueDay"]
+        XCTAssertTrue(amount.waitForExistence(timeout: 5))
+        amount.tap()
+        amount.typeText("6500")
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 3))
+        dueDay.tap()
+        XCTAssertTrue(app.buttons["1 号"].firstMatch.waitForExistence(timeout: 3))
+        app.navigationBars["缴费日"].buttons["取消"].tap()
+        XCTAssertTrue(dueDay.waitForExistence(timeout: 3))
+        XCTAssertTrue(keyboard.waitForNonExistence(timeout: 3), "没选就返回时键盘也不能挡住保存")
+
+        amount.tap()
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 3))
+        pickDay(beijingCalendar.component(.day, from: Date()), from: dueDay, in: app)
+        XCTAssertTrue(keyboard.waitForNonExistence(timeout: 3), "选完日期应收起键盘")
+        XCTAssertTrue(save.isHittable)
+        save.tap()
+        XCTAssertTrue(app.buttons["plan.form.more"].waitForNonExistence(timeout: 8), "选完日期应能直接保存")
+    }
+
+    @MainActor
+    func testReminderNamesChooseRepeatUntilUserPicksOne() {
+        let app = launchApp()
+        app.buttons["bill.add"].tap()
+        let reminder = app.buttons["bill.category.reminder"]
+        for _ in 0..<4 where !reminder.isHittable { app.swipeUp() }
+        reminder.tap()
+        let title = app.textFields["plan.form.title"]
+        let recurrence = app.buttons["plan.form.recurrence"]
+        XCTAssertTrue(recurrence.waitForExistence(timeout: 5))
+
+        func choose(_ name: String, repeats label: String) {
+            app.buttons[name].tap()
+            XCTAssertEqual(title.value as? String, name)
+            XCTAssertTrue(recurrence.label.contains(label), "\(name)：\(recurrence.label)")
+        }
+
+        choose("车险", repeats: "每年")
+        choose("身份证到期", repeats: "仅一次")
+        choose("年检", repeats: "每年")
+        choose("驾照换证", repeats: "仅一次")
+        choose("信用卡年费", repeats: "每年")
+        recurrence.tap()
+        app.buttons["每半年"].tap()
+        choose("身份证到期", repeats: "每半年")
+        choose("车险", repeats: "每半年")
+    }
+
+    @MainActor
+    func testChoosingNameRepeatOrDateHidesKeyboard() {
+        let app = launchApp()
+        app.buttons["bill.add"].tap()
+        let reminder = app.buttons["bill.category.reminder"]
+        for _ in 0..<4 where !reminder.isHittable { app.swipeUp() }
+        reminder.tap()
+        let title = app.textFields["plan.form.title"]
+        let keyboard = app.keyboards.firstMatch
+        XCTAssertTrue(title.waitForExistence(timeout: 5))
+
+        func startTyping() {
+            title.tap()
+            XCTAssertTrue(keyboard.waitForExistence(timeout: 3))
+        }
+
+        startTyping()
+        app.buttons["车险"].tap()
+        XCTAssertTrue(keyboard.waitForNonExistence(timeout: 3), "点选名称后应收起键盘")
+
+        startTyping()
+        let recurrence = app.buttons["plan.form.recurrence"]
+        let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.02, dy: 0.5))
+        for _ in 0..<4 where !recurrence.isHittable || recurrence.frame.maxY > app.buttons["plan.form.save"].frame.minY {
+            start.press(forDuration: 0.05, thenDragTo: start.withOffset(CGVector(dx: 0, dy: -80)))
+        }
+        recurrence.tap()
+        app.buttons["每半年"].tap()
+        XCTAssertTrue(keyboard.waitForNonExistence(timeout: 3), "选完重复周期应收起键盘")
+
+        startTyping()
+        app.datePickers["plan.form.dueDate"].firstMatch.tap()
+        let day = app.staticTexts[beijingCalendar.component(.day, from: Date()) == 15 ? "16" : "15"].firstMatch
+        XCTAssertTrue(day.waitForExistence(timeout: 3))
+        day.tap()
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.1, dy: 0.78)).tap()
+        XCTAssertTrue(day.waitForNonExistence(timeout: 3))
+        XCTAssertFalse(keyboard.waitForExistence(timeout: 2), "选完日期应收起键盘")
+        XCTAssertEqual(title.value as? String, "车险", "收起键盘不能丢掉已填的名称")
+        XCTAssertTrue(app.buttons["plan.form.save"].isHittable)
     }
 
     @MainActor
@@ -436,18 +548,18 @@ final class PlanClarityUITests: XCTestCase {
 extension XCTestCase {
     /// 首页种子使用模拟器的本地时间，把所有日期限制在当前月份。
     var seededDashboardDaysUntilMonthEnd: Int {
-        let calendar = Calendar.current
+        let calendar = beijingCalendar
         let today = Date()
         return (calendar.range(of: .day, in: .month, for: today)?.count ?? 0) - calendar.component(.day, from: today)
     }
 
     var seededRentDueLabel: String {
         let offset = min(8, seededDashboardDaysUntilMonthEnd)
-        return monthDayLabel(for: Calendar.current.date(byAdding: .day, value: offset, to: Date())!)
+        return monthDayLabel(for: beijingCalendar.date(byAdding: .day, value: offset, to: Date())!)
     }
 
     func monthDayLabel(for date: Date) -> String {
-        let parts = Calendar.current.dateComponents([.month, .day], from: date)
+        let parts = beijingCalendar.dateComponents([.month, .day], from: date)
         return "\(parts.month ?? 0)月\(parts.day ?? 0)日"
     }
 
@@ -476,7 +588,7 @@ extension XCTestCase {
 
     /// 点「每月几号」选一天；默认选今天的号，新账单今天到期，首页马上能看到。
     @MainActor
-    func chooseDueDay(_ day: Int = Calendar.current.component(.day, from: Date()), in app: XCUIApplication) {
+    func chooseDueDay(_ day: Int = beijingCalendar.component(.day, from: Date()), in app: XCUIApplication) {
         let picker = app.buttons["plan.form.dueDay"]
         revealInForm(picker, in: app)
         pickDay(day, from: picker, in: app)
@@ -539,3 +651,9 @@ extension XCTestCase {
         _ = app.keyboards.firstMatch.waitForNonExistence(timeout: 3)
     }
 }
+
+let beijingCalendar: Calendar = {
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = TimeZone(identifier: "Asia/Shanghai")!
+    return calendar
+}()

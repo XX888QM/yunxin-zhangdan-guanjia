@@ -58,7 +58,7 @@ struct BillQuickActions {
         var errorDescription: String? {
             switch self {
             case .billNotFound: "账单不存在或已删除。"
-            case .nothingToPay: "本期账单已还清。"
+            case .nothingToPay: "本期已处理，无需重复操作。"
             case .invalidAmount: "请输入大于 0 的金额，最多保留两位小数。"
             case .alreadyUndone: "此操作已撤销。"
             case .amountAlreadyFilled: "本期金额已填写。请在应用中修改本期账单。"
@@ -255,7 +255,7 @@ enum NotificationQuickActionPerformer {
             if let report = outcome.report {
                 let warning: String?
                 if report.scheduleErrorMessage != nil {
-                    warning = "账期更新失败，请重新打开应用核对。"
+                    warning = "以后各期未能更新，请重新打开应用核对。"
                 } else if report.notificationReport.failedOnlyForAuthorization {
                     warning = "通知权限未开启，提醒未更新。请在系统设置中开启通知。"
                 } else if !report.notificationReport.isSuccessful {

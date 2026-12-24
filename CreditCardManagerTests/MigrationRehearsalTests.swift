@@ -181,7 +181,7 @@ final class MigrationRehearsalTests: XCTestCase {
     @MainActor
     func testRealV1BackupImportExportRoundTrip() throws {
         let data = try fixtureData(named: "rehearsal-v1-backup.json")
-        let document = try BillBackupService.decode(data)
+        let document = try BillBackupService.decode(data, systemTimeZone: BeijingTime.zone)
         XCTAssertEqual(document.version, 1)
         XCTAssertEqual(document.plans.count, 2)
         XCTAssertEqual(document.looseBills.count, 1)
@@ -298,7 +298,7 @@ final class MigrationRehearsalTests: XCTestCase {
                 sourceOccurrenceKeys = Set(sourceBills.map(\.occurrenceKey))
 
                 let exported = try BillBackupService.exportData(modelContext: context, now: date(2026, 7, 24))
-                v3Document = try BillBackupService.decode(exported)
+                v3Document = try BillBackupService.decode(exported, systemTimeZone: BeijingTime.zone)
                 XCTAssertEqual(v3Document.version, BillBackupService.currentVersion)
             }
 

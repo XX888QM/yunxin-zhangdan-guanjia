@@ -8,8 +8,8 @@ options:
     iOS: "17.0"
 settings:
   base:
-    MARKETING_VERSION: "1.0.13"
-    CURRENT_PROJECT_VERSION: "22"
+    MARKETING_VERSION: "1.0.14"
+    CURRENT_PROJECT_VERSION: "23"
     SWIFT_VERSION: "6.0"
     CODE_SIGN_STYLE: Automatic
     DEVELOPMENT_TEAM: GQ88TJ8DVY
@@ -31,7 +31,7 @@ targets:
             CFBundleURLSchemes:
               - ccm
         ITSAppUsesNonExemptEncryption: false
-        NSFaceIDUsageDescription: 用于通过 Face ID 保护您在本机保存的账单信息
+        NSFaceIDUsageDescription: 用于通过面容 ID 保护您保存在本机的账单信息
         BGTaskSchedulerPermittedIdentifiers:
           - com.yunxin.creditcardmanager.refresh
         UIBackgroundModes:
@@ -52,6 +52,7 @@ targets:
         PRODUCT_NAME: 信用卡管家
         PRODUCT_MODULE_NAME: CreditCardManager
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
         TARGETED_DEVICE_FAMILY: "1"
         GENERATE_INFOPLIST_FILE: NO
         CODE_SIGN_ENTITLEMENTS: CreditCardManager/CreditCardManager.entitlements
@@ -73,6 +74,7 @@ targets:
       - path: CreditCardManagerWidget
         excludes:
           - "**/*.local.md"
+      - CreditCardManager/Shared/BeijingTime.swift
       - CreditCardManager/Shared/WidgetSnapshotStore.swift
       - path: CreditCardManager/Resources/PrivacyInfo.xcprivacy
         buildPhase: resources

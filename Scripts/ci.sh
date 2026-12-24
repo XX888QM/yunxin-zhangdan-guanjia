@@ -40,7 +40,7 @@ TOOLS="$ROOT/Scripts/pbxproj_tools.py"
 XCODEGEN="${XCODEGEN:-xcodegen}"
 DERIVED_DATA="${DERIVED_DATA:-.ci-derived-data}"
 EXPECT_XCODEGEN="2.45.4"
-EXPECT_XCODE="26.6"
+EXPECT_XCODE="27.3"
 SMOKE_UI_TESTS="${SMOKE_UI_TESTS:-\
 CreditCardManagerUITests/CreditCardManagerUITests/testDashboardShowsTotalsAndPendingAmountWithoutCategoryFilters \
 CreditCardManagerUITests/CreditCardManagerUITests/testDashboardShowsMultipleOccurrencesOfSamePlan}"

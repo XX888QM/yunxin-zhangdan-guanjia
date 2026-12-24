@@ -41,7 +41,7 @@ func installmentProgressText(
     let base = min(plan.installmentCountingBase, limit)
     let total = limit - base
     guard total > 0 else { return nil }
-    guard plan.isActive else { return "原计划 \(total) 期 · 已停止" }
+    guard plan.isActive else { return "原定 \(total) 期 · 已停止" }
     let inRange = plan.bills.filter { (base..<limit).contains($0.occurrenceIndex) }
     let open = plan.bills
         .filter(\.isOpen)
@@ -49,18 +49,19 @@ func installmentProgressText(
 
     if let open {
         guard (base..<limit).contains(open.occurrenceIndex) else {
-            return "保留账期待处理"
+            return "总期数外仍有待处理"
         }
         let number = min(total, max(1, open.occurrenceIndex - base + 1))
         return number == total
             ? "第 \(number)/\(total) 期 · 最后一期待处理"
             : "第 \(number)/\(total) 期 · 进行中"
     }
-    let expectedIndexes = Set(base..<limit)
     let generatedIndexes = Set(inRange.map(\.occurrenceIndex))
-    guard plan.hasGeneratedLastOccurrence, generatedIndexes == expectedIndexes else {
+    guard plan.hasGeneratedLastOccurrence,
+          (min(max(base, plan.scheduleBaseIndex), limit)..<limit).allSatisfy(generatedIndexes.contains) else {
         return "进行中 · 共 \(total) 期"
     }
+    guard generatedIndexes.count == total else { return "共 \(total) 期 · 已结束" }
     return inRange.contains(where: \.isSkipped)
         ? "共 \(total) 期 · 已结束（含跳过）"
         : "共 \(total) 期 · " + (plan.category == .reminder ? "已全部办理" : "已全部还清")
@@ -76,13 +77,16 @@ struct BillPlanDetailView: View {
     private let planID: UUID
 
     private let calendar = Calendar.current
+    private enum Destination: Hashable {
+        case edit, copy, bill(Bill)
+    }
+
     @State private var fillAmountBill: Bill?
-    @State private var recordedBill: Bill?
-    @State private var editPlan = false
-    @State private var copyPlan = false
+    @State private var destination: Destination?
     @State private var showsLater = false
     @State private var showDeleteConfirm = false
     @State private var showStopConfirm = false
+    @State private var showResumeConfirm = false
     @State private var isStopping = false
     @State private var isActing = false
     @State private var lastCompletedBillID: UUID?
@@ -124,7 +128,10 @@ struct BillPlanDetailView: View {
         )
     }
 
+    @Environment(\.scenePhase) private var scenePhase
+
     var body: some View {
+        let _ = scenePhase
         Group {
             if isPlanAvailable {
                 planContent
@@ -146,19 +153,19 @@ struct BillPlanDetailView: View {
                     OccurrenceReminderRow(
                         bill: first,
                         notificationScheduler: notificationScheduler,
-                        isUpdating: isActing || isStopping || fillAmountBill != nil || editPlan
+                        isUpdating: isActing || isStopping || fillAmountBill != nil || destination == .edit
                     )
                     .id(first.id)
                 }
             }
             header
             if groups.due.count > 1 {
-                Section("其他待处理账期") {
+                Section("其他待处理") {
                     ForEach(groups.due.dropFirst()) { periodRow($0) }
                 }
             }
             if !groups.done.isEmpty {
-                Section("历史账期 · \(groups.done.count)") {
+                Section("已处理 · \(groups.done.count)") {
                     ForEach(groups.done) { periodRow($0) }
                 }
             }
@@ -168,7 +175,7 @@ struct BillPlanDetailView: View {
                         withAnimation { showsLater.toggle() }
                     } label: {
                         HStack {
-                            Text("未来账期（\(groups.later.count) 期）").font(.headline)
+                            Text("以后各期（\(groups.later.count) 期）").font(.headline)
                             Spacer()
                             AppIcon(showsLater ? "chevron-up" : "chevron-down", size: 18)
                                 .foregroundStyle(AppStyle.secondary)
@@ -189,35 +196,42 @@ struct BillPlanDetailView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
-                Button("复制计划") { copyPlan = true }
+                Button("复制账单") { destination = .copy }
                     .accessibilityIdentifier("plan.detail.copy")
                     .disabled(isStopping || isActing)
             }
         }
-        .navigationDestination(isPresented: $editPlan) {
-            BillPlanFormView(plan: plan, notificationScheduler: notificationScheduler)
-        }
-        .navigationDestination(isPresented: $copyPlan) {
-            BillPlanFormView(plan: plan, copying: true, notificationScheduler: notificationScheduler)
-        }
-        .navigationDestination(item: $recordedBill) { bill in
-            BillOccurrenceDetailView(bill: bill, notificationScheduler: notificationScheduler, showsPlanLink: false)
+        .navigationDestination(item: $destination) { destination in
+            switch destination {
+            case .edit:
+                BillPlanFormView(plan: plan, notificationScheduler: notificationScheduler)
+            case .copy:
+                BillPlanFormView(plan: plan, copying: true, notificationScheduler: notificationScheduler)
+            case let .bill(bill):
+                BillOccurrenceDetailView(bill: bill, notificationScheduler: notificationScheduler, showsPlanLink: false)
+            }
         }
         .alert("删除「\(planTitle)」？", isPresented: $showDeleteConfirm) {
             Button("删除", role: .destructive) { deletePlan() }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("账单计划、全部 \(plan.bills.count) 期及相关还款记录将永久删除，相关提醒将取消。此操作无法撤销。")
+            Text("整笔账单（共 \(plan.bills.count) 期）及全部记录将永久删除，相关提醒将取消。此操作无法撤销。")
         }
-        .alert("停止后续账期？", isPresented: $showStopConfirm) {
+        .alert("停止账单？", isPresented: $showStopConfirm) {
             Button("确认停止", role: .destructive) { stopPlan() }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("停止后不再生成新账期，并移除尚未到期且未处理的账期及其提醒。已到期、已还款、已修改或已跳过的账期及相关记录将保留。未结清账期仍按原规则安排提醒。")
+            Text("停止后不再新增以后各期，尚未到期且未处理的各期及其提醒将移除。已到期、已有记录、已修改或已跳过的各期会保留，未结清的仍按原设置提醒。之后可恢复账单。")
+        }
+        .alert("恢复账单？", isPresented: $showResumeConfirm) {
+            Button("恢复") { resumePlan() }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("从今天起继续安排以后各期和提醒，停止期间错过的各期不再补上。")
         }
         // 撤销条挂在列表上，底部操作栏在它外面，撤销条不会盖住操作栏。
         .undoToast($toast, isBusy: isActing || isStopping, onViewBill: { id in
-            recordedBill = plan.bills.first { $0.id == id }
+            destination = plan.bills.first { $0.id == id }.map(Destination.bill)
         }) { token in
             run { try await $0.undo(token) }
         }
@@ -253,14 +267,14 @@ struct BillPlanDetailView: View {
     }
 
     private var header: some View {
-        Section("账单计划") {
+        Section("账单设置") {
             VStack(alignment: .leading, spacing: 8) {
                 Text(summaryText)
                     .font(.body.weight(.medium))
                     .foregroundStyle(AppStyle.ink)
                     .accessibilityIdentifier("plan.detail.summary")
                 if !plan.isActive {
-                    Text("已停止生成新账期，历史记录已保留")
+                    Text("账单已停止，已有记录仍保留")
                         .font(.subheadline)
                         .foregroundStyle(AppStyle.secondary)
                         .accessibilityIdentifier("plan.detail.stopped")
@@ -306,21 +320,30 @@ struct BillPlanDetailView: View {
 
     @ViewBuilder
     private var planActions: some View {
-        Button { editPlan = true } label: {
-            Text("修改计划").frame(minHeight: 44).contentShape(Rectangle())
+        Button { destination = .edit } label: {
+            Text("修改账单").frame(minHeight: 44).contentShape(Rectangle())
         }
         .accessibilityIdentifier("plan.detail.edit")
         if plan.isActive {
             Button { showStopConfirm = true } label: {
-                Text("停止计划").frame(minHeight: 44).contentShape(Rectangle())
+                Text("停止账单").frame(minHeight: 44).contentShape(Rectangle())
             }
-            .accessibilityHint("保留历史记录，停止生成后续账期")
+            .accessibilityHint("已有记录会保留，不再新增以后各期")
             .accessibilityIdentifier("plan.detail.stop")
+        } else if BillPlanCoordinator.resumeSchedule(
+            for: plan, rule: plan.recurrenceRule, limit: plan.occurrenceLimit,
+            today: calendar.startOfDay(for: Date()), calendar: calendar
+        ) != nil {
+            Button { showResumeConfirm = true } label: {
+                Text("恢复账单").frame(minHeight: 44).contentShape(Rectangle())
+            }
+            .accessibilityHint("从今天起继续安排以后各期")
+            .accessibilityIdentifier("plan.detail.resume")
         }
         Button(role: .destructive) { showDeleteConfirm = true } label: {
-            Text("删除整笔账单").frame(minHeight: 44).contentShape(Rectangle())
+            Text("删除账单").frame(minHeight: 44).contentShape(Rectangle())
         }
-        .accessibilityLabel("删除整笔账单，共 \(plan.bills.count) 期")
+        .accessibilityLabel("删除账单，共 \(plan.bills.count) 期")
         .accessibilityIdentifier("plan.detail.delete")
     }
 
@@ -349,7 +372,7 @@ struct BillPlanDetailView: View {
         }
         var parts = [rule]
         if let earliest = plan.reminderOffsets.first {
-            parts.append(earliest == 0 ? "设置为当天提醒" : "提前 \(earliest) 天提醒")
+            parts.append(earliest == 0 ? "当天提醒" : "提前 \(earliest) 天提醒")
         }
         let paid = plan.bills.filter { !$0.isOpen && !$0.isSkipped }.count
         if paid > 0 { parts.append((plan.category == .reminder ? "已办理" : "已还清") + " \(paid) 期") }
@@ -380,7 +403,7 @@ struct BillPlanDetailView: View {
                     }
                     VStack(alignment: .leading, spacing: 8) {
                         date
-                        BillAmountStatus(bill: bill)
+                        BillAmountStatus(bill: bill, alignment: .leading)
                     }
                 }
             }
@@ -396,7 +419,7 @@ struct BillPlanDetailView: View {
             // 撤销条消失后，原位置也不能自动变回写账按钮。
             let preview = lastCompletedBillID != nil && lastCompletedBillID != bill.id
             Button(primaryTitle(bill, hasMoreDue: due.count > 1, preview: preview)) {
-                if preview { recordedBill = bill } else { primaryAction(bill) }
+                if preview { destination = .bill(bill) } else { primaryAction(bill) }
             }
             .buttonStyle(PrimaryButtonStyle())
             .disabled(isActing || isStopping)
@@ -413,7 +436,7 @@ struct BillPlanDetailView: View {
         if bill.amountPending { return (preview ? "查看下一期" : "填写本期金额") + " · " + date }
         let amount = AppFormat.currency(BillRules.remaining(amount: bill.amount, paid: bill.paidAmount))
         if preview { return "查看下一期 · \(date) · \(amount)" }
-        return hasMoreDue ? "记录全额还款 · 最早一期 \(amount) · \(date)" : "记录全额还款 \(amount) · \(date)"
+        return hasMoreDue ? "记录全额还款 · 最早一期 \(amount)" : "记录全额还款 \(amount) · \(date)"
     }
 
     private func primaryAction(_ bill: Bill) {
@@ -466,10 +489,22 @@ struct BillPlanDetailView: View {
 
     /// 停止重复计划但保留用户历史；先保存，再精确清理被移除账期的提醒。
     private func stopPlan() {
-        guard !isStopping, plan.isActive else { return }
+        guard plan.isActive else { return }
+        updatePlan(done: "账单已停止", failed: "停止失败。账单未变更，请稍后重试。") {
+            try $0.stopPlan(plan, asOf: Date())
+        }
+    }
+
+    private func resumePlan() {
+        updatePlan(done: "账单已恢复", failed: "恢复失败。账单未变更，请稍后重试或先修改还款日。") {
+            try $0.resumePlan(plan, asOf: Date())
+        }
+    }
+
+    private func updatePlan(done: String, failed: String, _ change: (BillPlanCoordinator) throws -> Set<UUID>) {
+        guard !isStopping else { return }
         do {
-            let removedIDs = try BillPlanCoordinator(modelContext: modelContext)
-                .stopPlan(plan, asOf: Date())
+            let removedIDs = try change(BillPlanCoordinator(modelContext: modelContext))
             isStopping = true
             Task {
                 await notificationScheduler.cancel(billIDs: Array(removedIDs)).value
@@ -479,13 +514,13 @@ struct BillPlanDetailView: View {
                 ).reconcile()
                 isStopping = false
                 if notificationScheduler.shouldPresentCapacityWarning(for: report) {
-                    message = "已停止后续账期，但\(report.capacityDescription)"
+                    message = "\(done)，但\(report.capacityDescription)"
                 } else if !report.isSuccessful, !report.failedOnlyForAuthorization {
-                    message = "已停止后续账期，部分提醒更新失败。请稍后重新打开应用。"
+                    message = "\(done)，部分提醒更新失败。请稍后重新打开应用。"
                 }
             }
         } catch {
-            message = "停止失败。账单未变更，请稍后重试。"
+            message = failed
         }
     }
 

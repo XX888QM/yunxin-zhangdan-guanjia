@@ -76,37 +76,34 @@ struct BillHistoryView: View {
         }
     }
 
+    @Environment(\.scenePhase) private var scenePhase
+
     var body: some View {
+        let _ = scenePhase
         // 每次刷新只筛选排序一次；以前列表/月历每格都重新算全部账单，数据多了会卡。
         let showsFoundList = isFiltering || !searchText.isEmpty
         let visibleBills = displayMode == .calendar || showsFoundList ? filteredBills : []
         let overview = displayMode == .plans && !showsFoundList ? overviewItems : []
         NavigationStack {
             List {
-                Section {
-                    Picker("显示方式", selection: $displayMode) {
-                        ForEach(BillHistoryDisplayMode.allCases) { mode in
-                            Text(mode.title).tag(mode)
+                if !showsFoundList {
+                    Section {
+                        Picker("显示方式", selection: $displayMode) {
+                            ForEach(BillHistoryDisplayMode.allCases) { mode in
+                                Text(mode.title).tag(mode)
+                            }
                         }
+                        .pickerStyle(.segmented)
+                        .accessibilityIdentifier("bills.displayMode")
+                        .listRowInsets(EdgeInsets())
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
                     }
-                    .pickerStyle(.segmented)
-                    .accessibilityIdentifier("bills.displayMode")
-                    .listRowInsets(EdgeInsets())
-                    .listRowBackground(Color.clear)
-                    .listRowSeparator(.hidden)
-
-                    if isFiltering, !visibleBills.isEmpty {
-                        filterSummary
-                    }
+                } else if isFiltering, !visibleBills.isEmpty {
+                    Section { filterSummary }
                 }
 
-                if displayMode == .calendar {
-                    if visibleBills.isEmpty {
-                        Section { emptyState }
-                    } else {
-                        calendarSection(visibleBills)
-                    }
-                } else if showsFoundList {
+                if showsFoundList {
                     if visibleBills.isEmpty {
                         Section { emptyState }
                     } else {
@@ -115,6 +112,12 @@ struct BillHistoryView: View {
                                 billLink(bill, identifier: "bills.row")
                             }
                         }
+                    }
+                } else if displayMode == .calendar {
+                    if visibleBills.isEmpty {
+                        Section { emptyState }
+                    } else {
+                        calendarSection(visibleBills)
                     }
                 } else if overview.isEmpty {
                     Section { emptyState }
@@ -170,7 +173,6 @@ struct BillHistoryView: View {
                 ToolbarItemGroup(placement: .topBarLeading) {
                     filterMenu
                     Button(filter == .paid ? "显示全部" : "已还清") {
-                        displayMode = .plans
                         filter = filter == .paid ? .all : .paid
                     }
                     .accessibilityIdentifier("bills.paid")
@@ -217,7 +219,7 @@ struct BillHistoryView: View {
         switch item {
         case let .plan(plan, next):
             NavigationLink {
-                BillPlanDetailView(plan: plan, notificationScheduler: notificationScheduler)
+                BillPlanDetailPage(plan: plan, notificationScheduler: notificationScheduler)
             } label: {
                 BillHistoryRow(item: .plan(plan, next: next))
             }
@@ -302,6 +304,7 @@ struct BillHistoryView: View {
             if isTrulyEmpty {
                 Button("添加账单") { showsAddBill = true }
                     .buttonStyle(PrimaryButtonStyle())
+                    .frame(maxWidth: 200)
                     .accessibilityIdentifier("bills.empty.add")
             } else {
                 Button("显示全部账单") {
@@ -309,6 +312,7 @@ struct BillHistoryView: View {
                     searchText = ""
                 }
                 .buttonStyle(SecondaryButtonStyle())
+                .frame(maxWidth: 200)
                 .accessibilityIdentifier("bills.clearFilters")
             }
         }
@@ -350,7 +354,7 @@ struct BillHistoryView: View {
             HStack {
                 monthButton(offset: -1)
                 Spacer(minLength: 4)
-                Text(calendarMonth.formatted(.dateTime.year().month().locale(Locale(identifier: "zh-Hans-CN"))))
+                Text(verbatim: "\(gridCalendar.component(.year, from: calendarMonth))年\(gridCalendar.component(.month, from: calendarMonth))月")
                     .font(.headline)
                     .foregroundStyle(AppStyle.ink)
                     .lineLimit(1)
@@ -359,6 +363,7 @@ struct BillHistoryView: View {
                 monthButton(offset: 1)
             }
             .buttonStyle(.borderless)
+            .alignmentGuide(.listRowSeparatorLeading) { _ in 0 }
             .accessibilityIdentifier("bills.calendar.month")
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(minimum: 0), spacing: 2), count: 7), spacing: 3) {
                 ForEach(["日", "一", "二", "三", "四", "五", "六"], id: \.self) {
@@ -431,27 +436,30 @@ struct BillHistoryView: View {
         let pastDue = open && date < calendar.startOfDay(for: Date())
         let tint = pastDue ? AppStatusColor.overdue : (open ? AppStyle.accent : AppStyle.secondary)
         let state = pastDue ? "已过到期日" : (open ? "待处理" : "已处理")
-        return Button {
-            selectedDay = SelectedCalendarDay(date: date)
-        } label: {
-            VStack(spacing: 4) {
-                Text("\(calendar.component(.day, from: date))")
-                    .font(.subheadline.weight(bills.isEmpty && !isToday ? .regular : .semibold).monospacedDigit())
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.7)
-                    .foregroundStyle(isSelected ? Color.white : isToday ? AppStyle.accent : AppStyle.ink)
-                Circle()
-                    .fill(isSelected ? Color.white : tint)
-                    .frame(width: 5, height: 5)
-                    .opacity(bills.isEmpty ? 0 : 1)
-            }
-            .frame(maxWidth: .infinity, minHeight: 44)
-            .background(isSelected ? AppStyle.navy : isToday ? AppStyle.tintSurface : Color.clear,
-                        in: RoundedRectangle(cornerRadius: 10))
-            .contentShape(Rectangle())
+        let cell = VStack(spacing: 4) {
+            Text("\(calendar.component(.day, from: date))")
+                .font(.subheadline.weight(bills.isEmpty && !isToday ? .regular : .semibold).monospacedDigit())
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+                .foregroundStyle(isSelected ? Color.white
+                    : isToday ? AppStyle.accent : bills.isEmpty ? AppStyle.secondary : AppStyle.ink)
+            Circle()
+                .fill(isSelected ? Color.white : tint)
+                .frame(width: 5, height: 5)
+                .opacity(bills.isEmpty ? 0 : 1)
         }
-        .buttonStyle(.plain)
-        .disabled(bills.isEmpty)
+        .frame(maxWidth: .infinity, minHeight: 44)
+        .background(isSelected ? AppStyle.navy : isToday ? AppStyle.tintSurface : Color.clear,
+                    in: RoundedRectangle(cornerRadius: 10))
+        .contentShape(Rectangle())
+        return Group {
+            if bills.isEmpty {
+                cell.accessibilityElement(children: .ignore)
+            } else {
+                Button { selectedDay = SelectedCalendarDay(date: date) } label: { cell }
+                    .buttonStyle(.plain)
+            }
+        }
         .accessibilityLabel("\(isToday ? "今天，" : "")\(AppFormat.dueDate(date))，\(bills.isEmpty ? "无账单" : "\(bills.count) 笔账单，\(state)")")
         .accessibilityIdentifier(bills.isEmpty ? "bills.calendar.emptyDay" : "bills.calendar.day")
     }
@@ -468,7 +476,7 @@ private struct SelectedCalendarDay: Identifiable {
     var id: Date { date }
 }
 
-private enum OverviewItem: Identifiable {
+enum OverviewItem: Identifiable {
     case plan(BillPlan, next: Bill?)
     case legacy(Bill)
 
@@ -553,10 +561,13 @@ private enum BillHistoryCategoryFilter: String, CaseIterable, Identifiable {
 }
 
 /// 账单总览、筛选结果和月历使用相同的名称、日期和金额列。
-private struct BillHistoryRow: View {
+struct BillHistoryRow: View {
     let item: OverviewItem
 
+    @Environment(\.scenePhase) private var scenePhase
+
     var body: some View {
+        let _ = scenePhase
         switch item {
         case let .legacy(bill):
             row(title: bill.displayName, category: bill.category, bill: bill, plan: bill.plan, isOverview: false)
@@ -566,7 +577,8 @@ private struct BillHistoryRow: View {
     }
 
     private func row(title: String, category: BillCategory, bill: Bill?, plan: BillPlan?, isOverview: Bool) -> some View {
-        let overdue = isOverview ? plan?.bills.filter { $0.isOverdue() }.count ?? 0 : 0
+        let overdueBills = isOverview ? plan?.bills.filter { $0.isOverdue() } ?? [] : []
+        let overdue = overdueBills.count
         let name = VStack(alignment: .leading, spacing: 5) {
             Text(title)
                 .font(.headline)
@@ -582,11 +594,19 @@ private struct BillHistoryRow: View {
                     .foregroundStyle(AppStyle.secondary)
             }
         }
-        let balance = Group {
-            if let bill {
-                BillAmountStatus(bill: bill, overdueCount: overdue)
-            } else if let plan {
-                closedStatus(plan)
+        func balance(_ alignment: HorizontalAlignment) -> some View {
+            Group {
+                if let bill {
+                    BillAmountStatus(
+                        bill: bill, overdueCount: overdue,
+                        overdueTotal: overdue > 1 ? overdueBills.reduce(Decimal.zero) {
+                            $0 + BillRules.remaining(amount: $1.amount, paid: $1.paidAmount)
+                        } : nil,
+                        alignment: alignment
+                    )
+                } else if let plan {
+                    closedStatus(plan)
+                }
             }
         }
         return HStack(alignment: .top, spacing: 12) {
@@ -595,12 +615,13 @@ private struct BillHistoryRow: View {
                 HStack(alignment: .top, spacing: 8) {
                     name
                     Spacer(minLength: 2)
-                    balance
+                    balance(.trailing)
                 }
                 VStack(alignment: .leading, spacing: 8) {
                     name
-                    balance
+                    balance(.leading)
                 }
+                .fixedSize(horizontal: false, vertical: true)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -611,7 +632,7 @@ private struct BillHistoryRow: View {
     private func closedStatus(_ plan: BillPlan) -> some View {
         let completed = plan.bills.first { !$0.isSkipped }
         let status = (completed ?? plan.bills.first)?.statusStyle()
-        return Text(plan.isActive ? status?.title ?? "暂无账期" : "已停止")
+        return Text(plan.isActive ? status?.title ?? "暂无记录" : "已停止")
             .font(.subheadline.weight(.medium))
             .foregroundStyle(plan.isActive ? status?.tint ?? AppStyle.secondary : AppStyle.secondary)
     }
@@ -621,14 +642,24 @@ private struct BillHistoryRow: View {
 struct BillAmountStatus: View {
     let bill: Bill
     var overdueCount = 0
+    var overdueTotal: Decimal?
+    var alignment = HorizontalAlignment.trailing
+
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
+        let _ = scenePhase
         let status = bill.statusStyle()
         let partial = bill.isOpen && !bill.isReminderItem && !bill.amountPending && bill.paidAmount > 0
         let label = overdueCount > 0 ? "已逾期 \(overdueCount) 期"
             : partial ? (bill.isOverdue() ? "已逾期" : "部分还款") : status.title
-        return VStack(alignment: .trailing, spacing: 4) {
-            if !bill.isReminderItem, !bill.amountPending {
+        return VStack(alignment: alignment, spacing: 4) {
+            if let overdueTotal, !bill.isReminderItem {
+                Text(AppFormat.currency(overdueTotal))
+                    .font(.headline.monospacedDigit())
+                    .foregroundStyle(AppStyle.ink)
+                    .accessibilityLabel("逾期合计 " + historySpokenCurrency(overdueTotal))
+            } else if !bill.isReminderItem, !bill.amountPending {
                 let amount = partial ? BillRules.remaining(amount: bill.amount, paid: bill.paidAmount) : bill.amount
                 Text((partial ? "待还 " : "") + AppFormat.currency(amount))
                     .font(.headline.monospacedDigit())
@@ -648,10 +679,10 @@ struct BillAmountStatus: View {
 func quickActionWarning(_ report: PaymentRecordPostSaveReport?, scheduler: NotificationScheduler) -> String? {
     guard let report else { return nil }
     if report.scheduleErrorMessage != nil {
-        return "已保存记录，但下一期生成失败，请稍后重新打开应用。"
+        return "已保存，但以后各期未能更新，请稍后重新打开应用。"
     }
     if scheduler.shouldPresentCapacityWarning(for: report.notificationReport) {
-        return "已记录，但\(report.notificationReport.capacityDescription)"
+        return "已保存，但\(report.notificationReport.capacityDescription)"
     }
     if !report.notificationReport.isSuccessful, !report.notificationReport.failedOnlyForAuthorization {
         return "记录已保存，部分提醒更新失败。"
@@ -735,7 +766,7 @@ struct OccurrenceReminderRow: View {
     var body: some View {
         let key = refreshKey
         NavigationLink {
-            ReminderSettingsView(notificationScheduler: notificationScheduler)
+            ReminderSettingsPage(notificationScheduler: notificationScheduler)
         } label: {
             HStack(alignment: .top, spacing: 10) {
                 AppIcon("bell", size: 18).foregroundStyle(AppStyle.secondary)
@@ -802,16 +833,16 @@ struct OccurrenceReminderRow: View {
                         .foregroundStyle(AppStyle.secondary)
                 }
             case .passed:
-                Text("\(next.kind.title) · 到期当天的提醒时间已过").foregroundStyle(AppStyle.secondary)
+                Text(next.kind.title).foregroundStyle(AppStyle.secondary)
             case .missing:
-                Text("\(next.kind.title) · 到期当天的提醒暂未安排").foregroundStyle(warning)
+                Text(isFarFutureOccurrence ? next.kind.title : "\(next.kind.title) · 到期当天的提醒暂未安排").foregroundStyle(warning)
             }
         } else if status.overdueRemindersOff {
             Text("到期提醒时间已过，逾期提醒已关闭").foregroundStyle(AppStyle.secondary)
         } else if status.due == .passed {
-            Text("到期提醒时间已过，暂无待发提醒").foregroundStyle(warning)
+            Text("到期提醒时间已过，暂无后续提醒").foregroundStyle(warning)
         } else {
-            Text("本期暂无待发提醒，到期当天提醒尚未安排").foregroundStyle(warning)
+            Text(isFarFutureOccurrence ? "应用将在临近到期时安排提醒" : "本期提醒尚未安排").foregroundStyle(warning)
         }
     }
 
@@ -832,6 +863,23 @@ struct OccurrenceReminderRow: View {
         return earliestOpen?.id != bill.id
     }
 
+}
+
+private struct BillPlanDetailPage: View {
+    let plan: BillPlan
+    let notificationScheduler: NotificationScheduler
+
+    var body: some View {
+        BillPlanDetailView(plan: plan, notificationScheduler: notificationScheduler)
+    }
+}
+
+struct ReminderSettingsPage: View {
+    let notificationScheduler: NotificationScheduler
+
+    var body: some View {
+        ReminderSettingsView(notificationScheduler: notificationScheduler)
+    }
 }
 
 struct BillOccurrenceDetailView: View {
@@ -890,7 +938,10 @@ struct BillOccurrenceDetailView: View {
         bill.plan.map { $0.bills.count == 1 } ?? true
     }
 
+    @Environment(\.scenePhase) private var scenePhase
+
     var body: some View {
+        let _ = scenePhase
         Group {
             if isBillAvailable {
                 occurrenceContent
@@ -910,7 +961,7 @@ struct BillOccurrenceDetailView: View {
         let days = calendar.dateComponents(
             [.day], from: calendar.startOfDay(for: now), to: calendar.startOfDay(for: bill.dueDate)
         ).day ?? 0
-        if days < 0, bill.amountPending, !bill.isReminderItem { return "已过还款日 · " + formatted }
+        if days < 0, bill.amountPending, !bill.isReminderItem { return "已过到期日 · " + formatted }
         let relative = days > 0 ? "距到期 \(days) 天" : days == 0 ? "今日到期" : "已逾期 \(-days) 天"
         return date + " · " + relative
     }
@@ -957,7 +1008,7 @@ struct BillOccurrenceDetailView: View {
                     .font(.subheadline).foregroundStyle(AppStyle.secondary)
             } else if !bill.isOpen, !bill.isSkipped,
                       let paidAt = bill.payments.filter({ !$0.isVoided }).compactMap(\.paidAt).max() {
-                Text("最近还款日  " + AppFormat.dueDate(paidAt))
+                Text("结清日期  " + AppFormat.dueDate(paidAt))
                     .font(.subheadline).foregroundStyle(AppStyle.secondary)
             }
         }
@@ -1021,11 +1072,12 @@ struct BillOccurrenceDetailView: View {
                     VStack(spacing: 10) { secondaryButtons }
                 }
                 if bill.plan != nil, bill.isOpen {
-                    Button("跳过本期") { showsSkipConfirm = true }
-                        .buttonStyle(.borderless)
-                        .frame(minHeight: 44)
-                        .disabled(isUpdating || bill.paidAmount > 0)
-                        .accessibilityIdentifier("bill.occurrence.skip")
+                    Button { showsSkipConfirm = true } label: {
+                        Text("跳过本期").frame(minHeight: 44).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(isUpdating || bill.paidAmount > 0)
+                    .accessibilityIdentifier("bill.occurrence.skip")
                 }
                 if bill.plan != nil, bill.isOpen, bill.paidAmount > 0 {
                     Text("本期已有还款记录，无法跳过。")
@@ -1046,7 +1098,7 @@ struct BillOccurrenceDetailView: View {
                 showsRepayment = true
             }
         }
-        secondaryButton(bill.isReminderItem ? "修改日期" : "修改本期账单", id: "bill.occurrence.edit") {
+        secondaryButton(bill.isReminderItem ? "修改本期事项" : "修改本期账单", id: "bill.occurrence.edit") {
             showsEditBill = true
         }
     }
@@ -1063,7 +1115,7 @@ struct BillOccurrenceDetailView: View {
             Section {
                 summaryCard
                 if let minimum = bill.minimumPayment, !bill.isReminderItem {
-                    LabeledContent("最低还款", value: AppFormat.currency(minimum))
+                    LabeledContent("最低还款额", value: AppFormat.currency(minimum))
                         .accessibilityIdentifier("bill.occurrence.minimum")
                 }
                 if bill.isOpen {
@@ -1086,13 +1138,13 @@ struct BillOccurrenceDetailView: View {
             if showsPlanLink, let plan = bill.plan {
                 Section {
                     NavigationLink {
-                        BillPlanDetailView(plan: plan, notificationScheduler: notificationScheduler)
+                        BillPlanDetailPage(plan: plan, notificationScheduler: notificationScheduler)
                     } label: {
                         Label {
                             VStack(alignment: .leading, spacing: 4) {
-                                Text("全部账期与计划设置").foregroundStyle(AppStyle.ink)
+                                Text("各期记录与账单设置").foregroundStyle(AppStyle.ink)
                                 if !canDelete {
-                                    Text("修改计划或删除整笔账单（共 \(plan.bills.count) 期）")
+                                    Text("修改或删除账单（共 \(plan.bills.count) 期）")
                                         .font(.subheadline)
                                         .foregroundStyle(AppStyle.secondary)
                                         .fixedSize(horizontal: false, vertical: true)
@@ -1120,7 +1172,7 @@ struct BillOccurrenceDetailView: View {
                     Button(role: .destructive) {
                         showsDeleteConfirm = true
                     } label: {
-                        Label { Text("删除账单") } icon: { AppIcon("trash-2", size: 20) }
+                        Label { Text("删除账单") } icon: { AppIcon("trash-2", size: 20).foregroundStyle(.red) }
                     }
                     .disabled(isUpdating)
                     .accessibilityIdentifier("bill.occurrence.delete")
@@ -1176,15 +1228,15 @@ struct BillOccurrenceDetailView: View {
             Button("跳过本期", role: .destructive) { setSkipped(true) }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("跳过后本期不再提醒，可在账单详情中恢复。")
+            Text("跳过后本期不再提醒，可在本期详情中恢复。")
         }
         .alert("删除账单？", isPresented: $showsDeleteConfirm) {
             Button("删除", role: .destructive) { deleteBill() }
             Button("取消", role: .cancel) {}
         } message: {
             Text(bill.plan == nil
-                 ? "「\(bill.homeName)」及相关还款记录将永久删除，相关提醒将取消。此操作无法撤销。"
-                 : "「\(bill.homeName)」的账单计划、唯一账期和还款记录将永久删除，相关提醒将取消。此操作无法撤销。")
+                 ? "「\(bill.homeName)」（\(AppFormat.dueDate(bill.dueDate))到期）及相关还款记录将永久删除，相关提醒将取消。此操作无法撤销。"
+                 : "「\(bill.homeName)」只有这一期，整笔账单及全部记录将永久删除，相关提醒将取消。此操作无法撤销。")
         }
         .alert(
             "提示",
@@ -1206,7 +1258,7 @@ struct BillOccurrenceDetailView: View {
             }
             .buttonStyle(.plain)
             .disabled(payment.isVoided)
-            .accessibilityHint(payment.isVoided ? "" : "修改这笔还款记录")
+            .accessibilityHint(payment.isVoided ? "" : "修改这笔记录")
             .accessibilityIdentifier("payment.row")
             if !payment.isVoided {
                 HStack(spacing: 22) {
@@ -1325,12 +1377,12 @@ struct BillOccurrenceDetailView: View {
                 let result = try await PaymentRecordCoordinator(modelContext: modelContext)
                     .voidAndReconcile(payment, notificationScheduler: notificationScheduler)
                 if result.postSaveReport.scheduleErrorMessage != nil {
-                    message = "还款已撤销，但下一期生成失败，请稍后重新打开应用。"
+                    message = "已撤销，但以后各期未能更新，请稍后重新打开应用。"
                 } else if notificationScheduler.shouldPresentCapacityWarning(for: result.postSaveReport.notificationReport) {
-                    message = "还款已撤销，但\(result.postSaveReport.notificationReport.capacityDescription)"
+                    message = "已撤销，但\(result.postSaveReport.notificationReport.capacityDescription)"
                 } else if !result.postSaveReport.notificationReport.isSuccessful,
                           !result.postSaveReport.notificationReport.failedOnlyForAuthorization {
-                    message = "还款已撤销，部分提醒更新失败。"
+                    message = "已撤销，部分提醒更新失败。"
                 }
             } catch let error as PaymentRecordError {
                 message = error.errorDescription ?? "撤销失败，请稍后重试。"
@@ -1424,7 +1476,7 @@ private struct PaymentRecordEditSheet: View {
                     } else {
                         LabeledContent("还款日期", value: "旧版未记录")
                     }
-                    TextField("备注（可选）", text: $note, axis: .vertical)
+                    TextField("备注（选填）", text: $note, axis: .vertical)
                         .accessibilityIdentifier("payment.edit.note")
                 }
                 if let errorMessage {
@@ -1455,7 +1507,7 @@ private struct PaymentRecordEditSheet: View {
         errorMessage = nil
         guard let amount = PendingAmountFillSheet.parsedAmount(amountText), amount > 0,
               (BillInputRules.isAllowedNewAmount(amount) || amount == payment.amount) else {
-            errorMessage = "请输入大于 0 的还款金额，最多保留两位小数"
+            errorMessage = "请输入大于 0 的金额，最多保留两位小数"
             return
         }
         isSaving = true
@@ -1471,12 +1523,12 @@ private struct PaymentRecordEditSheet: View {
                         notificationScheduler: notificationScheduler
                     )
                 if result.postSaveReport.scheduleErrorMessage != nil {
-                    errorMessage = "还款已保存，但下一期生成失败，请稍后重新打开应用。"
+                    errorMessage = "已保存，但以后各期未能更新，请稍后重新打开应用。"
                 } else if notificationScheduler.shouldPresentCapacityWarning(for: result.postSaveReport.notificationReport) {
-                    errorMessage = "还款已保存，但\(result.postSaveReport.notificationReport.capacityDescription)"
+                    errorMessage = "已保存，但\(result.postSaveReport.notificationReport.capacityDescription)"
                 } else if !result.postSaveReport.notificationReport.isSuccessful,
                           !result.postSaveReport.notificationReport.failedOnlyForAuthorization {
-                    errorMessage = "还款已保存，部分提醒更新失败。"
+                    errorMessage = "已保存，部分提醒更新失败。"
                 } else {
                     dismiss()
                 }

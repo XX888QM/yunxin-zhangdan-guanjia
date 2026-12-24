@@ -156,7 +156,7 @@ struct NotificationReconcileReport: Sendable, Equatable {
     /// 远期缺口留在通知页，近期缺口还应主动告知。
     var isAtCapacity: Bool { !nearTermUncoveredBillIDs.isEmpty }
     var capacityDescription: String {
-        "提醒名额有限，近 \(Self.nearTermDays) 天内有 \(nearTermUncoveredBillCount) 笔账单暂未安排提醒或缺少到期当天提醒。请在「我的」→「通知」中查看。"
+        "近 \(Self.nearTermDays) 天内有 \(nearTermUncoveredBillCount) 笔账单暂未安排提醒或缺少到期当天提醒。请在「我的」→「通知」中查看。"
     }
     /// 已成功调用通知中心但仍有候选未进入待发队列，需向用户说明而非按完整成功处理。
     var requiresAttention: Bool { !isSuccessful || isAtCapacity }
@@ -203,7 +203,7 @@ struct UpcomingBillReminder: Sendable, Equatable {
             case .dueToday: "到期提醒"
             case .fillAmount: "填写金额提醒"
             case .overdue: "逾期提醒"
-            case .snoozed: "稍后提醒"
+            case .snoozed: "延后提醒"
             }
         }
     }
@@ -299,11 +299,11 @@ final class NotificationPresentationDelegate: NSObject, UNUserNotificationCenter
         for identifier: String
     ) -> UNNotificationPresentationOptions {
         // 横幅消失后仍可在通知中心核对本期提醒。
-        if identifier == NotificationScheduler.testIdentifier
-            || identifier.hasPrefix(NotificationScheduler.identifierPrefix)
+        if identifier.hasPrefix(NotificationScheduler.identifierPrefix)
             || identifier.hasPrefix(NotificationScheduler.snoozeIdentifierPrefix) {
             return [.list, .banner, .sound]
         }
+        if identifier == NotificationScheduler.reopenReminderIdentifier { return [] }
         return [.banner, .sound]
     }
     var responseHandler: ((UNNotificationResponse) async -> Void)?
@@ -336,11 +336,12 @@ final class NotificationScheduler: ObservableObject {
     @Published private(set) var queueRevision: UInt = 0
     private(set) var lastReconcileReport: NotificationReconcileReport?
     nonisolated static let identifierPrefix = "ccm.bill."
-    nonisolated static let testIdentifier = "ccm.test"
     nonisolated static let snoozeIdentifierPrefix = "ccm.snooze."
+    nonisolated static let reopenReminderIdentifier = "ccm.reopen"
     static let notificationCategoryIdentifier = "ccm.bill.actions"
     static let openBillActionIdentifier = "ccm.openBill"
     static let snoozeActionIdentifier = "ccm.snoozeOneHour"
+    static let snoozeTomorrowActionIdentifier = "ccm.snoozeTomorrow"
     /// 1.0.10 及以前已安排的通知仍带此按钮：只打开预填还款页。
     static let confirmPaidActionIdentifier = "ccm.confirmPaid"
     static let fillCategoryIdentifier = "ccm.bill.fill"
@@ -359,6 +360,7 @@ final class NotificationScheduler: ObservableObject {
     private static let threeTimesHours = [9, 12, 20]
     private static let overdueHorizonDays = 7
     private static let maxLeadDays = 10
+    private static let systemPendingLimit = 64
     static let fillChaseOffsets = [0, 1, 3]
     private static let presentationDelegate = NotificationPresentationDelegate()
 
@@ -414,6 +416,12 @@ final class NotificationScheduler: ObservableObject {
         quickActionPerformer = performer
     }
 
+    private var openBillsProvider: (() -> [BillReminderSnapshot]?)?
+
+    func setOpenBillsProvider(_ provider: @escaping () -> [BillReminderSnapshot]?) {
+        openBillsProvider = provider
+    }
+
     init(
         center: any NotificationCenterClient = SystemNotificationCenterClient(),
         calendar: Calendar = .current,
@@ -446,12 +454,14 @@ final class NotificationScheduler: ObservableObject {
         // 完成后再推一条可撤销的确认通知；「打开账单」才进入 App（仍受应用锁保护）。
         let open = UNNotificationAction(identifier: openBillActionIdentifier, title: "打开账单", options: [.foreground])
         let snooze = UNNotificationAction(identifier: snoozeActionIdentifier, title: "1 小时后提醒", options: [])
+        let snoozeTomorrow = UNNotificationAction(identifier: snoozeTomorrowActionIdentifier, title: "明天再提醒", options: [])
         center.setNotificationCategories([
             UNNotificationCategory(
                 identifier: notificationCategoryIdentifier,
                 actions: [
                     UNNotificationAction(identifier: markPaidActionIdentifier, title: "记录全额还款", options: [.authenticationRequired]),
                     snooze,
+                    snoozeTomorrow,
                     open
                 ],
                 intentIdentifiers: [],
@@ -465,9 +475,10 @@ final class NotificationScheduler: ObservableObject {
                         title: "填写金额",
                         options: [.authenticationRequired],
                         textInputButtonTitle: "保存",
-                        textInputPlaceholder: "本期应还金额"
+                        textInputPlaceholder: "本期金额"
                     ),
                     snooze,
+                    snoozeTomorrow,
                     open
                 ],
                 intentIdentifiers: [],
@@ -478,6 +489,7 @@ final class NotificationScheduler: ObservableObject {
                 actions: [
                     UNNotificationAction(identifier: markDoneActionIdentifier, title: "标记为已办理", options: [.authenticationRequired]),
                     snooze,
+                    snoozeTomorrow,
                     open
                 ],
                 intentIdentifiers: [],
@@ -919,9 +931,9 @@ final class NotificationScheduler: ObservableObject {
             var report = await performReconcile(snapshots, cleanupOnlyBillIDs: cleanupOnlyBillIDs)
             let current = now()
             let cutoff = nearTermCutoff(at: current)
+            let pending = await center.pendingRequests()
             // 写入失败可能已回滚到旧时刻，不能拿原目标表充当实际待发结果。
             if !report.isSuccessful, !report.failedOnlyForAuthorization {
-                let pending = await center.pendingRequests()
                 let actual = Dictionary(pending.compactMap { request -> (String, Date)? in
                     guard request.identifier.hasSuffix(".day.0"), let date = fireDate(of: request.trigger) else { return nil }
                     return (request.identifier, date)
@@ -937,6 +949,10 @@ final class NotificationScheduler: ObservableObject {
             }
             let missing = report.missingDueDays.filter { $0.value > current && $0.value < cutoff }
             if missingDueDays != missing { missingDueDays = missing }
+            if !report.failedOnlyForAuthorization { await refreshSnoozes(for: snapshots, pending: pending) }
+            if let failure = await updateReopenReminder(before: Array(report.missingDueDays.values), pending: pending) {
+                report.failures.append(failure)
+            }
             lastReconcileReport = report
             queueRevision &+= 1
             return report
@@ -946,6 +962,60 @@ final class NotificationScheduler: ObservableObject {
     private func nearTermCutoff(at date: Date) -> Date {
         calendar.date(byAdding: .day, value: NotificationReconcileReport.nearTermDays + 1,
                       to: calendar.startOfDay(for: date)) ?? date
+    }
+
+    private func updateReopenReminder(
+        before dueTimes: [Date],
+        pending: [UNNotificationRequest]
+    ) async -> NotificationReconcileFailure? {
+        let id = Self.reopenReminderIdentifier
+        center.removeDelivered(ids: [id])
+        let current = now()
+        let existing = pending.first { $0.identifier == id }
+        let reminderDate = dueTimes.map { due in
+            let dayBefore = calendar.date(byAdding: .day, value: -1, to: due) ?? due
+            return dayBefore > current ? dayBefore : due
+        }.min()
+        guard let reminderDate, pending.count(where: { $0.identifier != id }) < Self.systemPendingLimit else {
+            if existing != nil { center.removePending(ids: [id]) }
+            return nil
+        }
+        guard fireDate(of: existing?.trigger) != reminderDate else { return nil }
+        let content = UNMutableNotificationContent()
+        content.title = "请打开一次\(AppIdentity.displayName)"
+        content.body = "打开后，后续账单的到期提醒会自动安排好。"
+        content.sound = .default
+        do {
+            try await center.add(UNNotificationRequest(identifier: id, content: content, trigger: trigger(at: reminderDate)))
+            return nil
+        } catch {
+            return NotificationReconcileFailure(
+                billID: nil, identifier: id, stage: .add, message: error.localizedDescription
+            )
+        }
+    }
+
+    private func refreshSnoozes(for snapshots: [BillReminderSnapshot], pending: [UNNotificationRequest]) async {
+        for request in pending where request.identifier.hasPrefix(Self.snoozeIdentifierPrefix) {
+            guard let bill = snapshots.first(where: { Self.snoozeIdentifier(for: $0.billID) == request.identifier }),
+                  let date = fireDate(of: request.trigger), date > now() else { continue }
+            if pending.contains(where: {
+                Self.billID(fromIdentifier: $0.identifier) == bill.billID && fireDate(of: $0.trigger) == date
+            }) {
+                center.removePending(ids: [request.identifier])
+                continue
+            }
+            let updated = UNNotificationRequest(
+                identifier: request.identifier,
+                content: snoozeContent(for: bill, at: date, among: snapshots),
+                trigger: request.trigger
+            )
+            if signature(of: updated) != signature(of: request) { try? await center.add(updated) }
+        }
+    }
+
+    private func isFiring(_ request: UNNotificationRequest) -> Bool {
+        fireDate(of: request.trigger).map { abs($0.timeIntervalSince(now())) < 3 } ?? false
     }
 
     private func performReconcile(
@@ -1023,6 +1093,18 @@ final class NotificationScheduler: ObservableObject {
             try? await Task.sleep(for: .milliseconds(50))
             pending = await center.pendingRequests()
         }
+        let settled = pending.map(\.identifier).filter {
+            Self.billID(fromIdentifier: $0).map(effectiveCleanup.contains) == true
+        }
+        if !settled.isEmpty {
+            center.removePending(ids: settled)
+            pending.removeAll { settled.contains($0.identifier) }
+        }
+        for _ in 0..<24 where pending.contains(where: isFiring) {
+            try? await Task.sleep(for: .milliseconds(250))
+            pending = await center.pendingRequests()
+        }
+        pending.removeAll { $0.identifier == Self.reopenReminderIdentifier }
         let existing = pending.filter { $0.identifier.hasPrefix(Self.identifierPrefix) }
         // 待发上限由同一 App 的全部本地通知共享；测试和稍后提醒也必须预留位置。
         let nonBillPendingCount = pending.count { !$0.identifier.hasPrefix(Self.identifierPrefix) }
@@ -1048,9 +1130,21 @@ final class NotificationScheduler: ObservableObject {
         })
         let existingIDs = Set(existing.map(\.identifier))
         let candidates = snapshots.filter { !failedPlanningBillIDs.contains($0.billID) }.flatMap { snapshot in
-            plans(for: snapshot, preferences: preferences,
-                  deferredKeeping: deferredBillIDs.contains(snapshot.billID) ? existingIDs : nil)
+            let snoozedUntil = pending.first { $0.identifier == Self.snoozeIdentifier(for: snapshot.billID) }
+                .flatMap { fireDate(of: $0.trigger) } ?? .distantPast
+            return plans(for: snapshot, preferences: preferences,
+                         deferredKeeping: deferredBillIDs.contains(snapshot.billID) ? existingIDs : nil)
+                .filter { $0.kind != .overdue || $0.fireDate > snoozedUntil }
         }
+        let dueDayBillIDs = Set(candidates.filter(\.isDueDay).map(\.billID))
+        let nextPeriodCutoff = calendar.date(byAdding: .day, value: 93, to: currentDay) ?? currentDay
+        let nextBillIDs = Set(Dictionary(grouping: snapshots.filter {
+            $0.planID != nil && dueDayBillIDs.contains($0.billID)
+        }, by: \.planID).values.compactMap { bills in
+            bills.sorted {
+                ($0.dueDate, $0.billID.uuidString) < ($1.dueDate, $1.billID.uuidString)
+            }.dropFirst().first.flatMap { $0.dueDate < nextPeriodCutoff ? $0.billID : nil }
+        })
         let dueDates = snapshots.map(\.dueDate)
         // ponytail: 角标只在通知送达或打开 App 时更新；60 条配额外的提醒、以及按天/周计划尚未生成的
         // 后续账期，要等下一次送达/打开 App 才计入。月度计划基本不受影响。
@@ -1066,7 +1160,8 @@ final class NotificationScheduler: ObservableObject {
                     - nonBillPendingCount
             ),
             nearTermCutoff: nearTermLimit,
-            deferredBillIDs: deferredBillIDs
+            deferredBillIDs: deferredBillIDs,
+            nextBillIDs: nextBillIDs
         )
         let selectedPlans = selectedFreshPlans.map { plan in
             var plan = plan
@@ -1397,7 +1492,7 @@ final class NotificationScheduler: ObservableObject {
         content.categoryIdentifier = request.content.categoryIdentifier.isEmpty
             ? notificationCategoryIdentifier : request.content.categoryIdentifier
         content.userInfo = request.content.userInfo
-        content.userInfo[privacyUserInfoKey] = NotificationPrivacyMode.hideNameAndAmount.rawValue
+        content.userInfo[privacyUserInfoKey] = privacy.rawValue
         return UNNotificationRequest(identifier: request.identifier, content: content, trigger: request.trigger)
     }
 
@@ -1472,35 +1567,6 @@ final class NotificationScheduler: ObservableObject {
         }
     }
 
-    func scheduleTestNotification() async throws {
-        let privacy = preferencesProvider().privacyMode
-        let contentText = NotificationContentFormatter.content(
-            billName: "",
-            remainingAmount: 100,
-            amountPending: false,
-            occasion: .test,
-            privacy: privacy
-        )
-        let content = UNMutableNotificationContent()
-        content.title = contentText.title
-        content.body = contentText.body
-        content.sound = .default
-        let request = UNNotificationRequest(
-            identifier: Self.testIdentifier,
-            content: content,
-            trigger: UNTimeIntervalNotificationTrigger(timeInterval: 5, repeats: false)
-        )
-        let result = await enqueueMutation { [center] in
-            do {
-                try await center.add(request)
-                return Result<Void, Error>.success(())
-            } catch {
-                return .failure(error)
-            }
-        }.value
-        try result.get()
-    }
-
     private func enqueueMutation<Output: Sendable>(
         _ mutation: @escaping @MainActor @Sendable () async -> Output
     ) -> Task<Output, Never> {
@@ -1525,16 +1591,13 @@ final class NotificationScheduler: ObservableObject {
         content.categoryIdentifier = Self.categoryIdentifier(for: plan)
         content.userInfo = Self.userInfo(for: plan.billID, revision: plan.revision)
         content.userInfo[Self.privacyUserInfoKey] = privacy.rawValue
-        var components = calendar.dateComponents(
-            [.year, .month, .day, .hour, .minute],
-            from: plan.fireDate
-        )
+        return UNNotificationRequest(identifier: plan.identifier, content: content, trigger: trigger(at: plan.fireDate))
+    }
+
+    private func trigger(at date: Date) -> UNCalendarNotificationTrigger {
+        var components = calendar.dateComponents([.year, .month, .day, .hour, .minute, .second], from: date)
         components.timeZone = calendar.timeZone
-        return UNNotificationRequest(
-            identifier: plan.identifier,
-            content: content,
-            trigger: UNCalendarNotificationTrigger(dateMatching: components, repeats: false)
-        )
+        return UNCalendarNotificationTrigger(dateMatching: components, repeats: false)
     }
 
     /// 核对可见内容、实际时刻和动作归属。系统调整展示属性不能导致撤回其它已安排的提醒。
@@ -1681,12 +1744,14 @@ final class NotificationScheduler: ObservableObject {
         if let route = Self.route(forNotificationAction: response.actionIdentifier, billID: billID) {
             // “确认已还清”也只生成路由；真正写账仍需用户在 App 内点保存。
             navigation?.handle(route)
-        } else if response.actionIdentifier == Self.snoozeActionIdentifier {
+        } else if [Self.snoozeActionIdentifier, Self.snoozeTomorrowActionIdentifier].contains(response.actionIdentifier) {
+            let tomorrow = response.actionIdentifier == Self.snoozeTomorrowActionIdentifier
             let scheduled = await scheduleSnooze(
                 for: billID,
-                from: response.notification.request.content
+                from: response.notification.request.content,
+                tomorrow: tomorrow
             )
-            navigation?.showMessage(scheduled ? "已将提醒延后 1 小时。" : "延后提醒失败，请稍后重试。")
+            if !scheduled { navigation?.showMessage("延后提醒失败，请稍后重试。") }
         }
     }
 
@@ -1730,48 +1795,103 @@ final class NotificationScheduler: ObservableObject {
         }
     }
 
-    func scheduleSnooze(for billID: UUID, from source: UNNotificationContent) async -> Bool {
-        let text = NotificationContentFormatter.snooze(
-            sourceTitle: source.title,
-            sourceBody: source.body,
-            privacy: preferencesProvider().privacyMode
-        )
-        let content = UNMutableNotificationContent()
-        content.title = text.title
-        content.body = text.body
-        content.sound = source.sound
-        content.badge = source.badge
-        Self.copyPresentation(from: source, to: content)
-        // 延后后仍保留原来的按钮（已还清 / 填写金额 / 已办）。
-        content.categoryIdentifier = source.categoryIdentifier.isEmpty
-            ? Self.notificationCategoryIdentifier : source.categoryIdentifier
-        content.userInfo = Self.userInfo(for: billID, revision: source.userInfo[Self.revisionUserInfoKey] as? String)
-        // 写死完整送达时刻：时间间隔触发器读出来总是「现在 + 1 小时」，隐私重写时重新加入还会从头计时。
-        var components = calendar.dateComponents(
-            [.year, .month, .day, .hour, .minute, .second],
-            from: now().addingTimeInterval(3_600)
-        )
-        components.timeZone = calendar.timeZone
-        let request = UNNotificationRequest(
-            identifier: Self.snoozeIdentifier(for: billID),
-            content: content,
-            trigger: UNCalendarNotificationTrigger(dateMatching: components, repeats: false)
-        )
-        return await enqueueMutation { [self] in
+    func scheduleSnooze(for billID: UUID, from source: UNNotificationContent, tomorrow: Bool = false) async -> Bool {
+        let scheduled = await enqueueMutation { [self] in
+            let bills = openBillsProvider?()
+            let bill = bills?.first { $0.billID == billID }
+            guard bills == nil || bill != nil,
+                  let nextDay = calendar.date(byAdding: .day, value: 1, to: now()) else { return false }
+            // 写死完整送达时刻：时间间隔触发器读出来总是「现在 + 1 小时」，隐私重写时重新加入还会从头计时。
+            let date = tomorrow
+                ? bill.flatMap {
+                    calendar.date(bySettingHour: $0.reminderHour, minute: $0.reminderMinute, second: 0, of: nextDay)
+                } ?? nextDay
+                : now().addingTimeInterval(3_600)
+            let content: UNNotificationContent
+            if let bill, let bills {
+                content = snoozeContent(for: bill, at: date, among: bills)
+            } else {
+                content = snoozeContent(
+                    for: billID, from: source,
+                    privacy: tomorrow ? .hideNameAndAmount : preferencesProvider().privacyMode
+                )
+            }
+            let request = UNNotificationRequest(
+                identifier: Self.snoozeIdentifier(for: billID), content: content, trigger: trigger(at: date)
+            )
             do {
-                let safe = Self.privacySanitized(request, privacy: preferencesProvider().privacyMode)
-                try await center.add(safe)
+                try await center.add(request)
                 queueRevision &+= 1
                 return await center.pendingRequests().contains {
-                    $0.identifier == safe.identifier && fireDate(of: $0.trigger) == fireDate(of: safe.trigger)
-                        && $0.content.title == safe.content.title && $0.content.body == safe.content.body
-                        && $0.content.categoryIdentifier == safe.content.categoryIdentifier
-                        && $0.content.userInfo[Self.revisionUserInfoKey] as? String == safe.content.userInfo[Self.revisionUserInfoKey] as? String
+                    $0.identifier == request.identifier && fireDate(of: $0.trigger) == fireDate(of: request.trigger)
+                        && $0.content.title == content.title && $0.content.body == content.body
+                        && $0.content.categoryIdentifier == content.categoryIdentifier
+                        && $0.content.userInfo[Self.revisionUserInfoKey] as? String == content.userInfo[Self.revisionUserInfoKey] as? String
                 }
             } catch {
                 return false
             }
         }.value
+        if scheduled, let bills = openBillsProvider?() { _ = await reconcile(bills) }
+        return scheduled
+    }
+
+    private func snoozeContent(
+        for bill: BillReminderSnapshot,
+        at date: Date,
+        among bills: [BillReminderSnapshot]
+    ) -> UNNotificationContent {
+        let privacy = preferencesProvider().privacyMode
+        let dueDay = calendar.startOfDay(for: bill.dueDate)
+        let days = calendar.dateComponents([.day], from: calendar.startOfDay(for: date), to: dueDay).day ?? 0
+        let needsAmount = bill.amountPending && !bill.isReminderItem && days > (bill.reminderOffsets.max() ?? 0)
+        let occasion: NotificationContentFormatter.Occasion = if days < 0 {
+            .overdue(days: -days)
+        } else if needsAmount {
+            .fillAmount(chase: 1)
+        } else {
+            .preDue(
+                month: calendar.component(.month, from: dueDay), day: calendar.component(.day, from: dueDay), daysUntil: days
+            )
+        }
+        let text = NotificationContentFormatter.content(
+            billName: bill.cardName,
+            remainingAmount: bill.remainingAmount,
+            amountPending: bill.amountPending,
+            occasion: occasion,
+            privacy: privacy,
+            isReminderItem: bill.isReminderItem
+        )
+        return request(for: ReminderPlan(
+            billID: bill.billID,
+            kind: days < 0 ? .overdue : needsAmount ? .fillAmount : .preDue,
+            identifier: Self.identifier(for: bill.billID, suffix: "day.\(days)"),
+            fireDate: date,
+            title: text.title,
+            body: text.body,
+            badge: BadgeCounter.count(at: date, dueDates: bills.map(\.dueDate), calendar: calendar),
+            isReminderItem: bill.isReminderItem,
+            isAmountPending: bill.amountPending,
+            revision: bill.revision
+        ), privacy: privacy).content
+    }
+
+    private func snoozeContent(
+        for billID: UUID,
+        from source: UNNotificationContent,
+        privacy: NotificationPrivacyMode
+    ) -> UNNotificationContent {
+        let text = NotificationContentFormatter.snooze(sourceTitle: source.title, sourceBody: source.body, privacy: privacy)
+        let content = UNMutableNotificationContent()
+        content.title = text.title
+        content.body = text.body
+        content.sound = source.sound
+        Self.copyPresentation(from: source, to: content)
+        // 延后后仍保留原来的按钮（已还清 / 填写金额 / 已办）。
+        content.categoryIdentifier = source.categoryIdentifier.isEmpty
+            ? Self.notificationCategoryIdentifier : source.categoryIdentifier
+        content.userInfo = Self.userInfo(for: billID, revision: source.userInfo[Self.revisionUserInfoKey] as? String)
+        return content
     }
 
     static func identifier(for billID: UUID, suffix: String) -> String {

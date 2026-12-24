@@ -174,6 +174,68 @@ final class SchemaMigrationTests: XCTestCase {
         XCTAssertNil(loosePayment.paidAt)
     }
 
+    @MainActor
+    func testDataEnteredInFirstVersionStillExportsAndRestoresUnchanged() throws {
+        let longText = String(repeating: "长", count: 60)
+        let cases: [(name: String, category: BillCategory, title: String, reference: String?, payee: String?)] = [
+            ("名称超过 40 字", .custom, longText, nil, nil),
+            ("卡号不足四位", .creditCard, "招商银行", "12", nil),
+            ("卡号混有文字", .rent, "房租", "尾号12", nil),
+            ("手机号填客服短号", .phone, "手机话费", "10086", nil),
+            ("宽带账号超过 40 字", .broadband, "宽带费", longText, nil),
+            ("收款人超过 40 字", .rent, "房租", "8888", longText)
+        ]
+        for item in cases {
+            let directory = FileManager.default.temporaryDirectory
+                .appendingPathComponent(UUID().uuidString, isDirectory: true)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let storeURL = directory.appendingPathComponent("default.store")
+            do {
+                let container = try ModelContainer(
+                    for: Schema(AppSchemaV1.models), configurations: [ModelConfiguration(url: storeURL)]
+                )
+                let plan = AppSchemaV1.BillPlan(
+                    title: item.title, kind: item.category == .creditCard ? .creditCard : .life,
+                    category: item.category, amountMode: .fixed, fixedAmount: 100,
+                    startDate: date(2026, 1, 10), recurrenceUnit: .month, recurrenceInterval: 1,
+                    bankCardNumber: item.reference, payeeName: item.payee
+                )
+                container.mainContext.insert(plan)
+                container.mainContext.insert(AppSchemaV1.Bill(
+                    billingMonth: date(2026, 1, 1), amount: 100, paidAmount: 40, dueDate: date(2026, 1, 10),
+                    title: item.title, category: item.category, plan: plan, card: nil
+                ))
+                try container.mainContext.save()
+            }
+            let migrated = try ModelContainer(
+                for: Schema(versionedSchema: AppSchemaV5.self), migrationPlan: AppSchemaMigrationPlan.self,
+                configurations: [ModelConfiguration(url: storeURL)]
+            )
+            let data: Data
+            do {
+                data = try BillBackupService.exportData(modelContext: migrated.mainContext, now: date(2026, 3, 1))
+            } catch {
+                XCTFail("\(item.name)：无法导出备份，\(error)")
+                continue
+            }
+            let target = try ModelContainer(
+                for: CreditCard.self, Bill.self, BillPlan.self, PaymentRecord.self,
+                configurations: ModelConfiguration(isStoredInMemoryOnly: true)
+            )
+            let context = target.mainContext
+            let summary = try BillBackupService.restoreWithSummary(BillBackupService.decode(data), modelContext: context)
+            XCTAssertEqual(summary.added, 2, item.name)
+            let plan = try XCTUnwrap(try context.fetch(FetchDescriptor<BillPlan>()).first, item.name)
+            let bill = try XCTUnwrap(try context.fetch(FetchDescriptor<Bill>()).first, item.name)
+            XCTAssertEqual(plan.title, item.title, item.name)
+            XCTAssertEqual(plan.bankCardNumber, item.reference, item.name)
+            XCTAssertEqual(plan.payeeName, item.payee, item.name)
+            XCTAssertEqual(bill.title, item.title, item.name)
+            XCTAssertEqual(bill.paidAmount, 40, item.name)
+        }
+    }
+
     func testCurrentSchemaVersionIsFiveZeroZero() {
         XCTAssertEqual(AppSchemaV3.versionIdentifier, Schema.Version(3, 0, 0))
         XCTAssertEqual(AppSchemaV4.versionIdentifier, Schema.Version(4, 0, 0))
