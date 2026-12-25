@@ -304,8 +304,9 @@ final class SettingsConfidenceUITests: XCTestCase {
                 let name = entry.label
                 entry.tap()
                 XCTAssertTrue(filePicker(in: app).waitForExistence(timeout: 20), "「\(name)」应打开系统文件选择器")
+                let open = filePicker(in: app).documentPickerButton("打开", "Open")
                 XCTAssertEqual(
-                    filePicker(in: app).buttons["打开"].waitForExistence(timeout: 3), entry == folderEntry,
+                    open.waitForExistence(timeout: entry == folderEntry ? 10 : 3), entry == folderEntry,
                     "只有选文件夹时才能打开整个文件夹"
                 )
                 keepScreenshot(of: app, named: "\(name)打开文件选择器")
@@ -328,7 +329,7 @@ final class SettingsConfidenceUITests: XCTestCase {
         enable.tap()
         let picker = browsingPicker(in: app)
         openLocalFolder(in: app)
-        let open = picker.buttons["打开"]
+        let open = picker.documentPickerButton("打开", "Open")
         XCTAssertTrue(open.waitForExistence(timeout: 5))
         open.tap()
         if !picker.waitForNonExistence(timeout: 5) { open.tap() }
@@ -380,6 +381,33 @@ final class SettingsConfidenceUITests: XCTestCase {
     }
 
     @MainActor
+    func testAutoBackupFailureRemainsVisibleWhenNotificationsAreDenied() {
+        let app = XCUIApplication()
+        app.launchArguments = [
+            "-ui-testing", "-ui-seed-dashboard", "-ui-notifications-denied",
+            "-autoBackup.bookmark", "<00>", "-autoBackup.folderName", "测试文件夹"
+        ]
+        app.launch()
+        let start = app.buttons["onboarding.start"]
+        XCTAssertTrue(start.waitForExistence(timeout: 5))
+        start.tap()
+        let denied = app.staticTexts["home.notification.denied"]
+        let open = app.buttons["home.autoBackupFailure.open"]
+        XCTAssertTrue(denied.waitForExistence(timeout: 5))
+        XCTAssertFalse(open.exists)
+
+        XCUIDevice.shared.press(.home)
+        app.activate()
+        XCTAssertTrue(open.waitForExistence(timeout: 8))
+        XCTAssertTrue(denied.exists)
+        XCTAssertTrue(app.buttons["home.notification.openSystemSettings"].exists)
+        XCTAssertFalse(app.alerts.firstMatch.exists)
+        scrollUntilHittable(open, in: app)
+        open.tap()
+        XCTAssertTrue(app.staticTexts["settings.autoBackup.failure"].waitForExistence(timeout: 5))
+    }
+
+    @MainActor
     func testClearDataConfirmationCanExportFirst() {
         let app = launchSettings(arguments: ["-ui-notifications-authorized"])
         openBackupPage(in: app)
@@ -395,7 +423,7 @@ final class SettingsConfidenceUITests: XCTestCase {
         let filenameField = app.textFields["DOCPicker.filenameTextField"]
         XCTAssertTrue(filenameField.waitForExistence(timeout: 20), "先导出备份应打开系统文件选择器")
         let navigation = app.navigationBars["FullDocumentManagerViewControllerNavigationBar"]
-        let cancel = navigation.buttons["取消"]
+        let cancel = navigation.documentPickerButton("取消", "Cancel")
         if cancel.exists {
             cancel.tap()
         } else {
@@ -671,20 +699,24 @@ final class SettingsConfidenceUITests: XCTestCase {
     @MainActor
     private func exportBackup(named filename: String, in app: XCUIApplication) {
         let export = app.buttons["settings.export"]
-        scrollUntilExists(export, in: app)
+        scrollUntilHittable(export, in: app)
         export.tap()
 
-        let filenameField = app.textFields["DOCPicker.filenameTextField"]
-        XCTAssertTrue(filenameField.waitForExistence(timeout: 20), "导出应打开系统文件选择器")
+        let picker = filePicker(in: app)
+        XCTAssertTrue(picker.waitForExistence(timeout: 30), "导出应打开系统文件选择器")
         openLocalFolder(in: app)
 
+        let filenameField = app.textFields["DOCPicker.filenameTextField"]
+        XCTAssertTrue(filenameField.waitForExistence(timeout: 20), "选择本机位置后应显示文件名输入框")
         let previousName = filenameField.value as? String ?? ""
         XCTAssertTrue(previousName.hasPrefix("云鑫账单备份-20"), "默认文件名要带日期：\(previousName)")
         filenameField.tap()
         filenameField.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: previousName.count))
         filenameField.typeText(filename)
         XCTAssertEqual(filenameField.value as? String, filename)
-        filePicker(in: app).buttons["保存"].tap()
+        let save = picker.documentPickerButton("保存", "Save")
+        XCTAssertTrue(save.waitForExistence(timeout: 5))
+        save.tap()
 
         let exported = alertText(app, containing: "备份已导出")
         XCTAssertTrue(exported.waitForExistence(timeout: 10))
@@ -702,7 +734,7 @@ final class SettingsConfidenceUITests: XCTestCase {
         let backup = app.cells.matching(
             NSPredicate(format: "identifier CONTAINS %@", filename)
         ).firstMatch
-        let localLocation = app.cells.matching(identifier: "DOC.sidebar.item.我的iPhone").firstMatch
+        let localLocation = app.localIPhoneLocations.firstMatch
         // 系统文件选择器会记住上次位置，有时停在子目录里，侧边栏要多退几层才出现。
         // 多次运行后「我的 iPhone」里测试文件很多，新文件可能在网格下方，要往下翻。
         // 与 testBackupCheck 同一套导航：选择器可能停在子目录，或新文件在网格下方。
@@ -731,11 +763,14 @@ final class SettingsConfidenceUITests: XCTestCase {
     @MainActor
     private func openLocalFolder(in app: XCUIApplication) {
         let back = filePicker(in: app).buttons["BackButton"]
-        let localLocation = app.cells.matching(identifier: "DOC.sidebar.item.我的iPhone").firstMatch
+        let locations = app.localIPhoneLocations
+        let localLocation = locations.firstMatch
         for _ in 0..<6 where !localLocation.waitForExistence(timeout: 2) {
-            if back.exists { back.tap() }
+            if back.exists, back.isHittable { back.tap() }
         }
-        XCTAssertTrue(localLocation.exists, "必须能选择测试模拟器的“我的 iPhone”")
+        XCTAssertTrue(localLocation.waitForExistence(timeout: 5), "必须能选择测试模拟器的“我的 iPhone”")
+        XCTAssertEqual(locations.count, 1)
+        XCTAssertTrue(localLocation.isHittable)
         localLocation.tap()
     }
 
@@ -743,8 +778,8 @@ final class SettingsConfidenceUITests: XCTestCase {
     private func browsingPicker(in app: XCUIApplication) -> XCUIElement {
         let picker = filePicker(in: app)
         XCTAssertTrue(picker.waitForExistence(timeout: 20), "应打开系统文件选择器")
-        let browse = app.tabBars["DOC.browsingModeTabBar"].buttons["浏览"]
-        if browse.exists { browse.tap() }
+        let browse = app.tabBars["DOC.browsingModeTabBar"].documentPickerButton("浏览", "Browse")
+        if browse.waitForExistence(timeout: 3) { browse.tap() }
         return picker
     }
 
@@ -756,7 +791,7 @@ final class SettingsConfidenceUITests: XCTestCase {
     @MainActor
     private func cancelPicker(in app: XCUIApplication) {
         let picker = filePicker(in: app)
-        let cancel = picker.buttons["取消"]
+        let cancel = picker.documentPickerButton("取消", "Cancel")
         if cancel.waitForExistence(timeout: 2) {
             cancel.tap()
         } else {
@@ -802,5 +837,17 @@ final class SettingsConfidenceUITests: XCTestCase {
         attachment.name = name
         attachment.lifetime = .keepAlways
         add(attachment)
+    }
+}
+
+@MainActor
+extension XCUIElement {
+    var localIPhoneLocations: XCUIElementQuery {
+        cells.matching(NSPredicate(format: "identifier MATCHES %@", #"DOC\.sidebar\.item\.(我的\s*iPhone|On\s*My\s*iPhone)"#))
+    }
+
+    func documentPickerButton(_ chinese: String, _ english: String) -> XCUIElement {
+        let names = [chinese, english] as NSArray
+        return buttons.matching(NSPredicate(format: "label IN %@ OR identifier IN %@", names, names)).firstMatch
     }
 }

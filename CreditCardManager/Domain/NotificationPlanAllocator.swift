@@ -10,7 +10,7 @@ enum ReminderKind: String, Sendable, Equatable {
 struct ReminderPlan: Sendable, Equatable {
     let billID: UUID
     let kind: ReminderKind
-    let identifier: String
+    var identifier: String
     let fireDate: Date
     let title: String
     let body: String

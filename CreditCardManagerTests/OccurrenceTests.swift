@@ -49,6 +49,71 @@ final class OccurrenceTests: XCTestCase {
     }
 
     @MainActor
+    func testReconcileRollsBackAlignedDatesAndGeneratedBillsTogether() throws {
+        let start = date(2026, 1, 10)
+        let today = date(2026, 1, 15)
+        var beijing = calendar
+        beijing.timeZone = BeijingTime.zone
+        for unit in [RecurrenceUnit.none, .month] {
+            let (container, plan) = try makePlan(start: start, recurrence: unit)
+            let context = container.mainContext
+            let bill = Bill.makeOccurrence(
+                plan: plan, occurrence: RecurrenceOccurrence(index: 0, scheduledDate: start),
+                calendar: calendar, now: start
+            )
+            context.insert(bill)
+            let payment = try PaymentRecordCoordinator(modelContext: context, calendar: calendar, now: { today })
+                .add(to: bill, amount: 30, paidAt: start)
+            let coordinator = BillPlanCoordinator(
+                modelContext: context, calendar: beijing, now: { today }, systemTimeZone: calendar.timeZone
+            )
+            var attempts = 0
+            XCTAssertThrowsError(try coordinator.reconcile(save: {
+                attempts += 1
+                XCTAssertEqual(bill.dueDate, beijing.startOfDay(for: start))
+                throw CocoaError(.fileWriteUnknown)
+            }))
+            XCTAssertEqual(attempts, 1)
+            XCTAssertEqual(plan.startDate, start)
+            XCTAssertEqual(plan.scheduleEffectiveDate, start)
+            XCTAssertEqual(bill.billingMonth, date(2026, 1, 1))
+            XCTAssertEqual(bill.dueDate, start)
+            XCTAssertEqual(bill.scheduledDueDate, start)
+            XCTAssertEqual(payment.paidAt, start)
+            XCTAssertEqual(try bills(for: plan, in: context).map(\.id), [bill.id])
+            let fresh = ModelContext(container)
+            let persisted = try XCTUnwrap(try fresh.fetch(FetchDescriptor<Bill>()).first)
+            XCTAssertEqual(persisted.plan?.startDate, start)
+            XCTAssertEqual(persisted.dueDate, start)
+            XCTAssertEqual(persisted.payments.first?.paidAt, start)
+
+            try coordinator.reconcile()
+            XCTAssertEqual(try bills(for: plan, in: context).count, unit == .none ? 1 : 13)
+            XCTAssertEqual(bill.dueDate, beijing.startOfDay(for: start))
+            XCTAssertEqual(payment.paidAt, beijing.startOfDay(for: start))
+            try coordinator.reconcile(save: { XCTFail("日期和账单都没有变化时不应再次保存") })
+        }
+    }
+
+    @MainActor
+    func testReconcileRestoresAlignedDatesWhenProjectionFailsBeforeSave() throws {
+        let start = date(2019, 1, 10)
+        let (container, plan) = try makePlan(start: start, recurrence: .day)
+        var beijing = calendar
+        beijing.timeZone = BeijingTime.zone
+        let coordinator = BillPlanCoordinator(
+            modelContext: container.mainContext, calendar: beijing,
+            now: { self.date(2026, 1, 15) }, systemTimeZone: calendar.timeZone
+        )
+        XCTAssertThrowsError(try coordinator.reconcile(save: { XCTFail("超出账单数量限制时不应保存") }))
+        XCTAssertEqual(plan.startDate, start)
+        XCTAssertEqual(plan.scheduleEffectiveDate, start)
+        let fresh = ModelContext(container)
+        XCTAssertEqual(try fresh.fetch(FetchDescriptor<BillPlan>()).first?.startDate, start)
+        XCTAssertEqual(try fresh.fetchCount(FetchDescriptor<Bill>()), 0)
+    }
+
+    @MainActor
     func testDailyPlanKeepsOnlyTwelveFutureOccurrences() throws {
         let today = date(2026, 3, 20)
         let (container, plan) = try makePlan(start: date(2026, 3, 1), recurrence: .day)
@@ -611,7 +676,7 @@ final class OccurrenceTests: XCTestCase {
             for: CreditCard.self, Bill.self, BillPlan.self, PaymentRecord.self,
             configurations: ModelConfiguration(isStoredInMemoryOnly: true)
         )
-        try BillBackupService.restore(BillBackupService.decode(data), modelContext: restored.mainContext)
+        try BillBackupService.restore(BillBackupService.decode(data, systemTimeZone: BeijingTime.zone), modelContext: restored.mainContext)
         try BillPlanCoordinator(modelContext: restored.mainContext, calendar: calendar, now: { now }).reconcile()
         let copy = try XCTUnwrap(try restored.mainContext.fetch(FetchDescriptor<BillPlan>()).first)
         XCTAssertEqual(try bills(for: copy, in: restored.mainContext).map { "\($0.occurrenceKey) \(day($0.dueDate))" }, expected)
@@ -1870,6 +1935,82 @@ final class OccurrenceTests: XCTestCase {
     }
 
     @MainActor
+    func testSwitchingToOneTimeKeepsHandledBillInsteadOfItsCleanDuplicate() throws {
+        let today = date(2026, 12, 12)
+        let chosen = date(2026, 12, 25)
+        for partiallyPaid in [true, false] {
+            let (container, plan) = try makePlan(start: date(2026, 11, 25))
+            let context = container.mainContext
+            plan.fixedAmount = 100
+            let coordinator = BillPlanCoordinator(modelContext: context, calendar: calendar, now: { today })
+            try coordinator.reconcile()
+            let original = try bills(for: plan, in: context)
+            let first = try XCTUnwrap(original.first)
+            let key = first.occurrenceKey
+            let futureIDs = Set(original.dropFirst().map(\.id))
+            XCTAssertEqual(original.dropFirst().first?.dueDate, chosen)
+            if partiallyPaid {
+                try PaymentRecordCoordinator(modelContext: context, calendar: calendar, now: { today })
+                    .add(to: first, amount: 30, paidAt: today)
+            } else {
+                first.amount = 90
+                first.isEdited = true
+                try context.save()
+            }
+
+            let removed = try coordinator.replaceFutureInstances(for: plan, from: today) {
+                $0.recurrenceUnit = .none
+                $0.startDate = chosen
+            }
+            try coordinator.reconcile()
+            let rows = try bills(for: plan, in: context)
+            XCTAssertEqual(removed, futureIDs)
+            XCTAssertEqual(rows.map(\.id), [first.id])
+            XCTAssertEqual(rows.map(\.occurrenceKey), [key])
+            XCTAssertEqual(rows.map(\.dueDate), [chosen])
+            XCTAssertEqual(first.payments.map(\.amount), partiallyPaid ? [30] : [])
+            XCTAssertEqual(first.amount - first.paidAmount, partiallyPaid ? 70 : 90)
+        }
+    }
+
+    @MainActor
+    func testBackdatingReusedOneTimeBillKeepsTheUnpaidBillAndSettledHistory() throws {
+        let paidDate = date(2026, 11, 25)
+        let today = date(2026, 12, 12)
+        let future = date(2026, 12, 25)
+        let past = date(2026, 12, 5)
+        let (container, plan) = try makePlan(start: paidDate, recurrence: .none)
+        let context = container.mainContext
+        plan.fixedAmount = 100
+        let coordinator = BillPlanCoordinator(modelContext: context, calendar: calendar, now: { today })
+        try coordinator.reconcile()
+        let paid = try XCTUnwrap(plan.bills.first)
+        let payment = try PaymentRecordCoordinator(modelContext: context, calendar: calendar, now: { today })
+            .add(to: paid, amount: 100, paidAt: paidDate)
+        try coordinator.replaceFutureInstances(for: plan, from: today) { $0.startDate = future }
+        let unpaid = try XCTUnwrap(plan.bills.first(where: \.isOpen))
+        let key = unpaid.occurrenceKey
+
+        XCTAssertThrowsError(try coordinator.replaceFutureInstances(for: plan, from: today) { $0.startDate = paidDate })
+        XCTAssertEqual(plan.startDate, future)
+        XCTAssertEqual(unpaid.dueDate, future)
+        let removed = try coordinator.replaceFutureInstances(for: plan, from: today) {
+            $0.startDate = past
+            $0.fixedAmount = 350
+        }
+        try coordinator.reconcile()
+        let rows = try bills(for: plan, in: context)
+        XCTAssertTrue(removed.isEmpty)
+        XCTAssertEqual(rows.map(\.id), [paid.id, unpaid.id])
+        XCTAssertEqual(rows.map(\.dueDate), [paidDate, past])
+        XCTAssertEqual(rows.map(\.amount), [100, 350])
+        XCTAssertEqual(paid.payments.map(\.id), [payment.id])
+        XCTAssertEqual(unpaid.occurrenceKey, key)
+        XCTAssertEqual(unpaid.scheduledDueDate, past)
+        XCTAssertTrue(unpaid.isOverdue(now: today, calendar: calendar))
+    }
+
+    @MainActor
     func testReusingSettledOneTimePlanCreatesTheNewDateAndKeepsHistory() throws {
         var now = date(2026, 12, 21)
         let (container, plan) = try makePlan(start: date(2026, 12, 20))
@@ -2112,7 +2253,7 @@ final class OccurrenceTests: XCTestCase {
                 for: CreditCard.self, Bill.self, BillPlan.self, PaymentRecord.self,
                 configurations: ModelConfiguration(isStoredInMemoryOnly: true)
             )
-            try BillBackupService.restore(BillBackupService.decode(data), modelContext: target.mainContext)
+            try BillBackupService.restore(BillBackupService.decode(data, systemTimeZone: BeijingTime.zone), modelContext: target.mainContext)
             let restored = try XCTUnwrap(try target.mainContext.fetch(FetchDescriptor<BillPlan>()).first)
             let other = BillPlanCoordinator(modelContext: target.mainContext, calendar: calendar, now: { now })
             for later in [date(2026, 12, 12), date(2027, 2, 3), date(2029, 1, 1)] {

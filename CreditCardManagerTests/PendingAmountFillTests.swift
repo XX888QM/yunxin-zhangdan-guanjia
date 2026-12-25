@@ -1,9 +1,65 @@
 import SwiftData
+import UserNotifications
 import XCTest
 @testable import CreditCardManager
 
 @MainActor
 final class PendingAmountFillTests: XCTestCase {
+    func testDraftCannotOverwriteAmountFilledByNotification() async throws {
+        let (container, bills) = try makePlan(category: .creditCard, amounts: [nil])
+        let bill = bills[0]
+        let version = BillDraftVersion(bill)
+        XCTAssertTrue(version.canFill(bill, amountSaved: false))
+        let scheduler = NotificationScheduler(center: UITestNotificationCenterClient(status: .authorized))
+        _ = await NotificationQuickActionPerformer.perform(
+            .fillAmount(billID: bill.id, text: "200", revision: NotificationQuickActionPerformer.revision(for: bill.updatedAt)),
+            actions: BillQuickActions(modelContext: container.mainContext, notificationScheduler: scheduler)
+        )
+        XCTAssertEqual(bill.amount, 200)
+        XCTAssertFalse(version.isCurrent(bill))
+        XCTAssertFalse(version.canFill(bill, amountSaved: false))
+        XCTAssertFalse(BillDraftVersion(bill).canFill(bill, amountSaved: false))
+    }
+
+    func testDraftRejectsChangesAndAllowsRetryOnlyForItsOwnSave() throws {
+        let (container, bills) = try makePlan(category: .creditCard, amounts: [nil])
+        let bill = bills[0]
+        let original = BillDraftVersion(bill)
+        bill.dueDate = bill.dueDate.addingTimeInterval(86_400)
+        XCTAssertFalse(original.canFill(bill, amountSaved: false))
+        bill.dueDate = original.dueDate
+        bill.updatedAt = original.updatedAt.addingTimeInterval(1)
+        XCTAssertFalse(original.canFill(bill, amountSaved: false))
+        try BillEditTransaction.perform(bill: bill, modelContext: container.mainContext) {
+            bill.amount = 100
+            bill.amountPending = false
+        }
+        let saved = BillDraftVersion(bill)
+        XCTAssertTrue(saved.canFill(bill, amountSaved: true))
+        bill.updatedAt = bill.updatedAt.addingTimeInterval(1)
+        XCTAssertFalse(saved.canFill(bill, amountSaved: true))
+    }
+
+    func testPaidBillAllowsCurrentEditAndRetryButNotAnOldDraft() throws {
+        let (container, bills) = try makePlan(category: .creditCard, amounts: [100])
+        let bill = bills[0]
+        let context = container.mainContext
+        try PaymentRecordCoordinator(modelContext: context).add(to: bill, amount: 100, paidAt: Date())
+        let original = BillDraftVersion(bill)
+        XCTAssertFalse(bill.isOpen)
+        XCTAssertTrue(original.isCurrent(bill))
+        XCTAssertFalse(original.canFill(bill, amountSaved: true))
+        try BillEditTransaction.perform(bill: bill, modelContext: context) {
+            bill.note = "已核对"
+            bill.updatedAt = original.updatedAt.addingTimeInterval(1)
+        }
+        XCTAssertFalse(original.isCurrent(bill))
+        let saved = BillDraftVersion(bill)
+        XCTAssertTrue(saved.isCurrent(bill))
+        bill.dueDate = bill.dueDate.addingTimeInterval(86_400)
+        XCTAssertFalse(saved.isCurrent(bill))
+    }
+
     func testEditKeepsBlankPendingAndRejectsNewZeroAmounts() throws {
         let (container, bills) = try makePlan(category: .creditCard, amounts: [nil, 75, 0])
         defer { withExtendedLifetime(container) {} }

@@ -94,6 +94,31 @@ final class AutoBackupServiceTests: XCTestCase {
         XCTAssertEqual(try backupContents(), ["x"], "已写出的备份文件保留")
     }
 
+    func testReenablingAutoBackupCannotReviveClearedBackupHistory() async throws {
+        let service = try enabledService()
+        let session = AppSession(defaults: defaults)
+        let now = day(2026, 11, 11, hour: 9)
+        let other = folder.appendingPathComponent("other", isDirectory: true)
+        try FileManager.default.createDirectory(at: other, withIntermediateDirectories: true)
+        session.recordSuccessfulBackup(at: now)
+
+        let outcome = await service.runIfNeededInBackground(makeData: {
+            service.disable()
+            session.clearBackupHistory()
+            try service.setFolder(other)
+            XCTAssertEqual(service.runNow(makeData: { throw BackupError.emptyAutomaticBackup }, now: now), .skipped)
+            return Data("old".utf8)
+        }, now: now)
+        if case .succeeded = outcome { session.recordSuccessfulBackup(at: now) }
+
+        XCTAssertEqual(outcome, .skipped)
+        XCTAssertNil(session.lastSuccessfulBackupAt)
+        XCTAssertNil(service.lastAutoBackupAt)
+        XCTAssertTrue(service.shouldRun(now: now))
+        XCTAssertEqual(try backupContents(), ["old"])
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: other.path).isEmpty)
+    }
+
     func testClockRollbackKeepsJustWrittenBackupAndFourLatestOtherDates() throws {
         let service = try enabledService()
         for date in [11, 12, 13, 14, 15, 7] {

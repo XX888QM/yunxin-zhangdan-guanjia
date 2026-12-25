@@ -276,7 +276,7 @@ final class PaymentRecordTests: XCTestCase {
         XCTAssertGreaterThan(bill.createdAt, bill.updatedAt, "设备时钟回拨不应让合法备份失效")
 
         let data = try BillBackupService.exportData(modelContext: context, now: today)
-        let document = try BillBackupService.decode(data)
+        let document = try BillBackupService.decode(data, systemTimeZone: BeijingTime.zone)
         XCTAssertEqual(document.version, BillBackupService.currentVersion)
         XCTAssertEqual(document.looseBills.first?.payments?.count, 2)
 

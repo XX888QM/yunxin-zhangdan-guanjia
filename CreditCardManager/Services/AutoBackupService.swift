@@ -53,6 +53,7 @@ final class AutoBackupService: ObservableObject {
     /// 后台自动备份正在写的文件夹（书签）：同一天的备份写同一个文件，同一文件夹期间不再开始另一次写入，
     /// 免得旧数据晚写完覆盖新备份。换了文件夹则互不影响。
     private var writingBookmark: Data?
+    private var disableGeneration: UInt = 0
 
     init(
         defaults: UserDefaults = .standard,
@@ -80,6 +81,7 @@ final class AutoBackupService: ObservableObject {
 
     /// 关闭自动备份：只清本机设置，已写出的备份文件保留。
     func disable() {
+        disableGeneration &+= 1
         defaults.removeObject(forKey: Self.bookmarkKey)
         setFolderName(nil)
         setLastSuccess(nil)
@@ -122,6 +124,7 @@ final class AutoBackupService: ObservableObject {
     /// iCloud 云盘或网盘响应慢时不卡界面。
     func runIfNeededInBackground(makeData: () throws -> Data, now: Date) async -> AutoBackupOutcome {
         guard shouldRun(now: now), writingBookmark == nil else { return .skipped }
+        let generation = disableGeneration
         defer { writingBookmark = nil }
         let outcome: AutoBackupOutcome
         let prepared = prepare(makeData: makeData)
@@ -137,6 +140,7 @@ final class AutoBackupService: ObservableObject {
                 Self.write(data: data, fileName: fileName, deviceTag: deviceTag, to: folder)
             }.value
         }
+        guard generation == disableGeneration else { return .skipped }
         // 写的过程中用户换了文件夹：这次结果属于旧位置，不能记成新位置「今天已备份」。
         guard defaults.data(forKey: Self.bookmarkKey) == writingBookmark else { return isEnabled ? outcome : .skipped }
         switch outcome {

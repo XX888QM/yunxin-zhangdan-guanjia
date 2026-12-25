@@ -242,7 +242,7 @@ struct BackupSettingsView: View {
         _ document: BillBackupDocumentModel, summary: BillBackupService.RestoreSummary
     ) -> String {
         backupTime(document)
-            + (summary.different > 0 ? "未恢复任何记录。" : "备份中没有可恢复的新记录。")
+            + (summary.different > 0 || summary.differentSettings > 0 ? "未恢复任何记录。" : "备份中没有可恢复的新记录。")
             + skipDetails(summary)
     }
 
@@ -257,8 +257,11 @@ struct BackupSettingsView: View {
     private static func skipDetails(_ summary: BillBackupService.RestoreSummary) -> String {
         var text = ""
         if summary.existing > 0 { text += "跳过本机已有的 \(summary.existing) 条记录。" }
+        if summary.differentSettings > 0 {
+            text += "有 \(summary.differentSettings) 笔账单的设置与备份不同，保留本机设置。请核对还款安排和提醒时间。"
+        }
         if summary.different > 0 {
-            text += "备份中有 \(summary.different) 期与本机不同，保留本机记录。如需改用这份备份，请先清空全部数据再恢复。"
+            text += "备份中有 \(summary.different) 期与本机不同，保留本机记录。请核对还款日、金额和还款记录。"
         }
         if summary.conflictingOccurrences > 0 {
             text += "另有 \(summary.conflictingOccurrences) 期与本机记录冲突，保留本机记录，不合并备份中的还款记录。"

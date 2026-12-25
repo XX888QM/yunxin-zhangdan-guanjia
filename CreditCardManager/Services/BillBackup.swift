@@ -238,21 +238,24 @@ enum BillBackupService {
         func aligned(_ bills: [BillBackupRecord]) -> [BillBackupRecord] {
             bills.map { bill in
                 var bill = bill
-                bill.billingMonth = BeijingTime.day(bill.billingMonth, from: system)
-                bill.dueDate = BeijingTime.day(bill.dueDate, from: system)
-                bill.scheduledDueDate = bill.scheduledDueDate.map { BeijingTime.day($0, from: system) }
+                let source = BeijingTime.sourceZone(for: bill.billingMonth, fallback: system)
+                bill.billingMonth = BeijingTime.day(bill.billingMonth, from: source)
+                bill.dueDate = BeijingTime.day(bill.dueDate, from: source)
+                bill.scheduledDueDate = bill.scheduledDueDate.map { BeijingTime.day($0, from: source) }
                 bill.payments = bill.payments?.map { payment in
                     var payment = payment
-                    payment.paidAt = payment.paidAt.map { BeijingTime.day($0, from: system) }
+                    payment.paidAt = payment.paidAt.map { BeijingTime.day($0, from: source) }
                     return payment
                 }
                 return bill
             }
         }
         for index in document.plans.indices {
-            document.plans[index].startDate = BeijingTime.day(document.plans[index].startDate, from: system)
+            let first = document.plans[index].bills.min { $0.billingMonth < $1.billingMonth }
+            let source = BeijingTime.sourceZone(for: first?.billingMonth, fallback: system)
+            document.plans[index].startDate = BeijingTime.day(document.plans[index].startDate, from: source)
             document.plans[index].scheduleEffectiveDate = document.plans[index].scheduleEffectiveDate.map {
-                BeijingTime.day($0, from: system)
+                BeijingTime.day($0, from: source)
             }
             document.plans[index].bills = aligned(document.plans[index].bills)
         }
@@ -276,6 +279,7 @@ enum BillBackupService {
         var conflictingOccurrences = 0
         var outdatedFuture = 0
         var different = 0
+        var differentSettings = 0
     }
 
     private struct RestorePreparation {
@@ -336,7 +340,7 @@ enum BillBackupService {
         var billIDsToRestore = Set<UUID>()
         func consider(_ bill: BillBackupRecord, plan: BillPlan?) {
             if let local = existingBillByID[bill.id] {
-                if isDifferent(bill, from: local) { summary.different += 1 } else { summary.existing += 1 }
+                if isDifferent(bill, from: local, calendar: calendar) { summary.different += 1 } else { summary.existing += 1 }
             } else if bill.occurrenceKey.map(existingOccurrenceKeys.contains) == true {
                 summary.conflictingOccurrences += 1
             } else if let plan, isOutdatedFuture(bill, plan: plan, today: today, calendar: calendar) {
@@ -348,7 +352,15 @@ enum BillBackupService {
         }
         for record in document.plans {
             let existing = planByID[record.id]
-            if existing == nil { summary.added += 1 } else { summary.existing += 1 }
+            if let existing {
+                if isDifferent(record, from: existing, calendar: calendar) {
+                    summary.differentSettings += 1
+                } else {
+                    summary.existing += 1
+                }
+            } else {
+                summary.added += 1
+            }
             for bill in record.bills { consider(bill, plan: existing) }
         }
         for bill in document.looseBills { consider(bill, plan: nil) }
@@ -358,12 +370,52 @@ enum BillBackupService {
         )
     }
 
-    private static func isDifferent(_ record: BillBackupRecord, from bill: Bill) -> Bool {
-        record.amount != bill.amount
+    private static func isDifferent(_ record: PlanBackupRecord, from plan: BillPlan, calendar: Calendar) -> Bool {
+        let offsets = record.reminderOffsetsRaw.split(separator: ",").compactMap { Int($0) }
+        return record.reminderHour != plan.reminderHour
+            || record.reminderMinute != plan.reminderMinute
+            || Set(offsets + [0]) != Set(plan.reminderOffsets + [0])
+            || record.isActive != plan.isActive
+            || record.recurrenceUnitRaw != plan.recurrenceUnitRaw
+            || record.recurrenceInterval != plan.recurrenceInterval
+            || record.occurrenceLimit != plan.occurrenceLimit
+            || record.statementDay != plan.card?.statementDay
+            || record.dueDaysAfterStatement != plan.dueDaysAfterStatement
+            || !calendar.isDate(record.startDate, inSameDayAs: plan.startDate)
+            || record.amountModeRaw != plan.amountModeRaw
+            || record.fixedAmount != plan.fixedAmount
+            || record.categoryRaw != plan.categoryRaw
+            || record.title != plan.title
+            || record.note != plan.note
+            || record.payeeName != plan.payeeName
+            || record.bankCardNumber != plan.bankCardNumber
+    }
+
+    private static func isDifferent(_ record: BillBackupRecord, from bill: Bill, calendar: Calendar) -> Bool {
+        if record.amount != bill.amount
             || record.paidAmount != bill.paidAmount
             || record.amountPending != bill.amountPending
+            || record.minimumPayment != bill.minimumPayment
+            || !calendar.isDate(record.dueDate, inSameDayAs: bill.dueDate)
+            || !calendar.isDate(record.billingMonth, equalTo: bill.billingMonth, toGranularity: .month)
+            || record.title != (bill.title ?? (bill.plan == nil ? bill.displayName : nil))
+            || record.categoryRaw != bill.categoryRaw
+            || record.note != bill.note
             || record.isSkipped != bill.isSkipped
-            || (record.completedAt == nil) != (bill.completedAt == nil)
+            || (record.completedAt == nil) != (bill.completedAt == nil) {
+            return true
+        }
+        let incoming = (record.payments ?? []).filter { $0.paidAt != nil || $0.note != nil || $0.voidedAt != nil }
+        let local = bill.payments.filter { $0.paidAt != nil || $0.note != nil || $0.isVoided }
+        guard incoming.count == local.count else { return true }
+        guard !incoming.isEmpty else { return false }
+        let byID = Dictionary(local.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        return incoming.contains { payment in
+            guard let saved = byID[payment.id] else { return true }
+            return payment.amount != saved.amount || payment.note != saved.note
+                || payment.paidAt.map(calendar.startOfDay(for:)) != saved.paidAt.map(calendar.startOfDay(for:))
+                || (payment.voidedAt != nil) != saved.isVoided
+        }
     }
 
     static func restoreWithSummary(

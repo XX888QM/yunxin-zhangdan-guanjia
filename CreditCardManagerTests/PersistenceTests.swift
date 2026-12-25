@@ -327,7 +327,7 @@ final class PersistenceTests: XCTestCase {
         var backup = try BillBackupService.decode(BillBackupService.exportData(modelContext: context, now: now))
         XCTAssertEqual(try coordinator.stopPlan(plan, asOf: now).count, 4)
         let summary = try BillBackupService.restoreWithSummary(backup, modelContext: context)
-        XCTAssertEqual(summary, .init(added: 0, existing: 1, outdatedFuture: 4))
+        XCTAssertEqual(summary, .init(outdatedFuture: 4, differentSettings: 1))
         XCTAssertFalse(plan.isActive)
         XCTAssertEqual(try context.fetchCount(FetchDescriptor<Bill>()), 0)
 
@@ -338,7 +338,7 @@ final class PersistenceTests: XCTestCase {
             voidedAt: now, createdAt: now, updatedAt: now
         )]
         let preview = try BillBackupService.preflight(backup, modelContext: context)
-        XCTAssertEqual(preview, .init(added: 3, existing: 1, outdatedFuture: 1))
+        XCTAssertEqual(preview, .init(added: 3, outdatedFuture: 1, differentSettings: 1))
         XCTAssertFalse(context.hasChanges)
         XCTAssertEqual(try context.fetchCount(FetchDescriptor<Bill>()), 0)
         XCTAssertEqual(try BillBackupService.restoreWithSummary(backup, modelContext: context), preview)
@@ -381,7 +381,7 @@ final class PersistenceTests: XCTestCase {
         plan.recurrenceInterval = 2
         try context.save()
         let summary = try BillBackupService.restoreWithSummary(backup, modelContext: context)
-        XCTAssertEqual(summary, .init(added: 1, existing: 1, outdatedFuture: 2))
+        XCTAssertEqual(summary, .init(added: 1, outdatedFuture: 2, differentSettings: 1))
         try BillPlanCoordinator(modelContext: context).reconcile()
         let bills = try context.fetch(FetchDescriptor<Bill>()).sorted { $0.occurrenceIndex < $1.occurrenceIndex }
         XCTAssertEqual(bills.map(\.occurrenceIndex), [0, 1])
@@ -461,7 +461,7 @@ final class PersistenceTests: XCTestCase {
         try sourceContext.save()
 
         let data = try BillBackupService.exportData(modelContext: sourceContext, now: Date())
-        let document = try BillBackupService.decode(data)
+        let document = try BillBackupService.decode(data, systemTimeZone: BeijingTime.zone)
         let target = try ModelContainer(
             for: CreditCard.self, Bill.self, BillPlan.self, PaymentRecord.self,
             configurations: ModelConfiguration(isStoredInMemoryOnly: true)
@@ -862,7 +862,7 @@ final class PersistenceTests: XCTestCase {
         let clean = v1BillRecord(id: UUID(), dueDate: start, amount: 1_000, paid: 0, title: "房租")
         let separate = v1BillRecord(id: UUID(), dueDate: other, amount: 1_000, paid: 0, title: "独立账期")
         let legacy = v1PlanDocument(planID: plan.id, startDate: start, interval: 1, bills: [clean, separate])
-        let expected = BillBackupService.RestoreSummary(added: 1, existing: 1, outdatedFuture: 1)
+        let expected = BillBackupService.RestoreSummary(added: 1, outdatedFuture: 1, differentSettings: 1)
         XCTAssertEqual(try BillBackupService.preflight(legacy, modelContext: context), expected)
         XCTAssertEqual(try BillBackupService.restoreWithSummary(legacy, modelContext: context), expected)
         try BillPlanCoordinator(modelContext: context).reconcile()
@@ -1854,7 +1854,7 @@ final class PersistenceTests: XCTestCase {
         let text = BackupSettingsView.nothingToRestore(newer, summary: summary)
         XCTAssertTrue(text.contains("备份时间：12月22日 00:30"), text)
         XCTAssertTrue(text.contains("有 4 期与本机不同，保留本机记录"), text)
-        XCTAssertTrue(text.contains("请先清空全部数据再恢复"), text)
+        XCTAssertFalse(text.contains("清空"), text)
         XCTAssertFalse(text.contains("没有可恢复的新记录"), text)
         let kept = try newPhone.mainContext.fetch(FetchDescriptor<Bill>())
         XCTAssertTrue(kept.allSatisfy { $0.paidAmount == 0 && !$0.isSkipped && $0.completedAt == nil }, "不覆盖本机记录")
@@ -1862,6 +1862,73 @@ final class PersistenceTests: XCTestCase {
         let repeated = try BillBackupService.preflight(older, modelContext: newPhone.mainContext)
         XCTAssertEqual(repeated, .init(existing: 5))
         XCTAssertTrue(BackupSettingsView.nothingToRestore(older, summary: repeated).contains("没有可恢复的新记录"))
+    }
+
+    @MainActor
+    func testRestoreChecksDatesReminderSettingsAndPaymentsWithoutOverwriting() throws {
+        let container = try ModelContainer(
+            for: CreditCard.self, Bill.self, BillPlan.self, PaymentRecord.self,
+            configurations: ModelConfiguration(isStoredInMemoryOnly: true)
+        )
+        let context = container.mainContext
+        let calendar = Calendar.current
+        let today = calendar.startOfDay(for: Date())
+        let earlier = try XCTUnwrap(calendar.date(byAdding: .day, value: -7, to: today))
+        let plan = BillPlan(
+            title: "房贷", kind: .life, category: .mortgage, amountMode: .fixed,
+            fixedAmount: 100, startDate: today, recurrenceUnit: .month, recurrenceInterval: 1,
+            reminderOffsets: [3, 0], occurrenceLimit: 2
+        )
+        context.insert(plan)
+        try BillPlanCoordinator(modelContext: context).installNewPlan(plan, asOf: today)
+        let bill = try XCTUnwrap(plan.bills.first { $0.occurrenceIndex == 0 })
+        let payments = PaymentRecordCoordinator(modelContext: context)
+        try payments.add(to: bill, amount: 30, paidAt: today)
+        try payments.add(to: bill, amount: 20, paidAt: today)
+        let original = try BillBackupService.decode(BillBackupService.exportData(modelContext: context, now: today))
+        let index = try XCTUnwrap(original.plans[0].bills.firstIndex { $0.id == bill.id })
+
+        func check(_ backup: BillBackupDocumentModel, _ expected: BillBackupService.RestoreSummary) throws {
+            XCTAssertEqual(try BillBackupService.preflight(backup, modelContext: context), expected)
+            XCTAssertFalse(context.hasChanges)
+            XCTAssertEqual(try BillBackupService.restoreWithSummary(backup, modelContext: context), expected)
+            XCTAssertFalse(context.hasChanges)
+        }
+
+        var edited = original
+        edited.plans[0].bills[index].dueDate = earlier
+        try check(edited, .init(existing: 2, different: 1))
+        XCTAssertEqual(bill.dueDate, today)
+
+        edited = original
+        edited.plans[0].reminderMinute = 30
+        let settings = BillBackupService.RestoreSummary(existing: 2, differentSettings: 1)
+        try check(edited, settings)
+        let message = BackupSettingsView.nothingToRestore(edited, summary: settings)
+        XCTAssertTrue(message.contains("1 笔账单的设置"), message)
+        XCTAssertFalse(message.contains("没有可恢复的新记录"), message)
+        XCTAssertFalse(message.contains("清空"), message)
+        XCTAssertEqual(plan.reminderMinute, 0)
+        edited.plans[0].reminderMinute = 0
+        edited.plans[0].reminderOffsetsRaw = "1,0"
+        try check(edited, settings)
+        XCTAssertEqual(plan.reminderOffsets, [3, 0])
+
+        edited = original
+        var ledger = try XCTUnwrap(edited.plans[0].bills[index].payments)
+        ledger.reverse()
+        edited.plans[0].bills[index].payments = ledger
+        try check(edited, .init(existing: 3))
+        ledger[0].paidAt = earlier
+        edited.plans[0].bills[index].payments = ledger
+        try check(edited, .init(existing: 2, different: 1))
+        ledger[0].paidAt = today
+        ledger[0].amount += 5
+        ledger[1].amount -= 5
+        edited.plans[0].bills[index].payments = ledger
+        try check(edited, .init(existing: 2, different: 1))
+        XCTAssertEqual(bill.payments.map(\.amount).sorted(), [20, 30])
+        XCTAssertTrue(bill.payments.allSatisfy { $0.paidAt == today })
     }
 
     func testLongNoteMessageKeepsBeijingDateAbroad() throws {

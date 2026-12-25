@@ -45,9 +45,9 @@ final class DeviceSystemIntegrationUITests: XCTestCase {
         if navigation.buttons["BackButton"].exists {
             navigation.buttons["BackButton"].tap()
         }
-        let localTitle = NSPredicate(format: "label MATCHES %@", "我的\\s*iPhone")
+        let localTitle = NSPredicate(format: "label MATCHES %@", #"(我的\s*iPhone|On\s+My\s+iPhone)"#)
         // 已在真机 AX 验证的系统“位置”列表标识，不能用同名文件夹或导航标题代替。
-        let localLocations = picker.cells.matching(identifier: "DOC.sidebar.item.我的iPhone")
+        let localLocations = picker.localIPhoneLocations
         let localLocation = localLocations.firstMatch
         guard localLocation.waitForExistence(timeout: 5),
               localLocations.count == 1, localLocation.isHittable else {
@@ -70,7 +70,7 @@ final class DeviceSystemIntegrationUITests: XCTestCase {
         nameField.typeText(filename)
         XCTAssertEqual(nameField.value as? String, filename, "保存前必须读回唯一文件名。")
 
-        let save = navigation.buttons["保存"]
+        let save = navigation.documentPickerButton("保存", "Save")
         guard save.waitForExistence(timeout: 5) else {
             XCTFail("未找到系统“保存”按钮；停止保存。")
             return

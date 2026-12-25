@@ -298,6 +298,50 @@ final class BillTextParserTests: XCTestCase {
         }
     }
 
+    func testPaymentInstructionsCheckDatesBeforeFillingAnExistingBill() {
+        for text in ["下期请您于12月25日还款", "下一期请于12月25日前还款", "无须于11月25日还款",
+                     "下期，请您于12月25日还款", "下期\n请您于12月25日还款"] {
+            let parsed = parse("本期应还3280.50元。" + text)
+            XCTAssertNil(parsed.dueDate)
+            XCTAssertTrue(parsed.hasDateConflict)
+        }
+        for phrase in ["请您于", "请最迟于", "须于", "请务必于", "请您在"] {
+            let text = "本期应还3280.50元，\(phrase)11月20日还款"
+            let parsed = parse(text)
+            XCTAssertEqual(parsed.dueDate, date(2026, 11, 20), phrase)
+            var value = "3200", minimum = ""
+            XCTAssertNotNil(parsed.fillAmountFields(for: date(2026, 11, 25), category: .creditCard,
+                                                     amount: &value, minimum: &minimum, calendar: calendar))
+            XCTAssertEqual(value, "3200")
+            let conflict = parse(text + "，下一期还款日11月25日")
+            XCTAssertTrue(conflict.hasDateConflict)
+            XCTAssertNil(conflict.dueDate)
+            let fields = CardPrefill.forNewPlan(from: conflict, currentTitle: "", currentAmount: "",
+                                                usesStatementOffset: false, firstDueDate: nil,
+                                                today: date(2026, 11, 11), calendar: calendar).fields
+            XCTAssertNil(fields.amountText)
+            XCTAssertNil(fields.dueDay)
+        }
+    }
+
+    func testCurrencyColumnRequiresOneUnambiguousRenminbiRow() {
+        let header = "币种\t本期应还\t最低还款\n"
+        let foreign = "美元\t100.00\t10.00"
+        let local = "人民币\t3280.50\t328.05"
+        XCTAssertEqual(parse("币种（Currency）\t本期应还\t最低还款\n" + foreign + "\n" + local).statementAmount, amount("3280.50"))
+        for rows in [[foreign, local], [local, foreign]] {
+            let parsed = parse(header + rows.joined(separator: "\n") + "\n最后还款日\t11月25日")
+            XCTAssertEqual(parsed.statementAmount, amount("3280.50"))
+            XCTAssertEqual(parsed.minimumPayment, amount("328.05"))
+            XCTAssertEqual(parsed.dueDate, date(2026, 11, 25))
+        }
+        for rows in [[foreign], [local, local], ["未知\t200\t20"]] {
+            let parsed = parse(header + rows.joined(separator: "\n"))
+            XCTAssertNil(parsed.statementAmount)
+            XCTAssertNil(parsed.minimumPayment)
+        }
+    }
+
     func testCompletedRepaymentAndCardExpiryAreNotTheDueDate() {
         for text in [
             "您尾号1234的信用卡于11月8日还款2,000.00元，剩余应还1,280.50元", "11月08日还款人民币2,000.00元已入账",

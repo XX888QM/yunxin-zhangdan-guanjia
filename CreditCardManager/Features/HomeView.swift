@@ -216,6 +216,9 @@ struct HomeView: View {
                     summary(dashboard, isCurrent: loadedReminderKey == reminderKey).homeRow()
                 }
                 tipBanner.homeRow()
+                if let failure = autoBackup.lastFailureMessage {
+                    autoBackupFailureBanner(failure).homeRow()
+                }
                 if !notificationScheduler.missingDueDays.isEmpty,
                    notificationStatus != .denied, notificationStatus != .notDetermined {
                     let deadlines = notificationScheduler.missingDueDays.values.sorted()
@@ -655,17 +658,7 @@ struct HomeView: View {
                 .accessibilityIdentifier("home.notification.enable")
             }
             .accessibilityIdentifier("home.notification.notDetermined")
-        } else if let failure = autoBackup.lastFailureMessage {
-            tip("自动备份失败", detail: failure, background: AppStatusColor.soon.opacity(0.14)) {
-                NavigationLink("前往处理") {
-                    BackupSettingsView(session: session, notificationScheduler: notificationScheduler)
-                }
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(AppStyle.accent)
-                .accessibilityIdentifier("home.autoBackupFailure.open")
-            }
-            .accessibilityIdentifier("home.autoBackupFailure")
-        } else if showsBackupReminder {
+        } else if autoBackup.lastFailureMessage == nil, showsBackupReminder {
             let days = BackupReminderPolicy.daysSinceBackup(session.lastSuccessfulBackupAt, now: Date())
             tip(
                 days.map { "已 \($0) 天未备份。更换设备前，请先导出备份。" } ?? "尚未备份。更换设备前，请先导出备份。",
@@ -686,6 +679,18 @@ struct HomeView: View {
             }
             .accessibilityIdentifier("home.backupReminder")
         }
+    }
+
+    private func autoBackupFailureBanner(_ message: String) -> some View {
+        tip("自动备份失败", detail: message, background: AppStatusColor.soon.opacity(0.14)) {
+            NavigationLink("前往处理") {
+                BackupSettingsView(session: session, notificationScheduler: notificationScheduler)
+            }
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(AppStyle.accent)
+            .accessibilityIdentifier("home.autoBackupFailure.open")
+        }
+        .accessibilityIdentifier("home.autoBackupFailure")
     }
 
     private func tip<Actions: View>(

@@ -1,6 +1,30 @@
 import SwiftData
 import SwiftUI
 
+struct BillDraftVersion: Equatable {
+    static let staleMessage = "本期账单已变更。请关闭此页面，核对最新记录后再操作。"
+
+    let id: UUID
+    let dueDate: Date
+    let updatedAt: Date
+    let amountPending: Bool
+
+    init(_ bill: Bill) {
+        id = bill.id
+        dueDate = bill.dueDate
+        updatedAt = bill.updatedAt
+        amountPending = bill.amountPending
+    }
+
+    func isCurrent(_ bill: Bill) -> Bool {
+        bill.modelContext != nil && !bill.isDeleted && self == Self(bill)
+    }
+
+    func canFill(_ bill: Bill, amountSaved: Bool) -> Bool {
+        isCurrent(bill) && bill.isOpen && !bill.isReminderItem && amountPending == !amountSaved
+    }
+}
+
 // MARK: - 金额待填：只问一个数
 
 struct PendingAmountFillSheet: View {
@@ -20,6 +44,7 @@ struct PendingAmountFillSheet: View {
     @State private var isSaving = false
     /// 金额已保存时隐藏组合操作，该操作只适用于尚未填写金额的账期。
     @State private var amountSaved = false
+    @State private var draftVersion: BillDraftVersion?
     @FocusState private var amountFocused: Bool
 
     /// 只对金额稳定的分类提供沿用上期金额的选项，避免误记全额还款。
@@ -90,7 +115,10 @@ struct PendingAmountFillSheet: View {
                 if !scrollsActions { bottomButtons }
             }
         }
-        .onAppear { amountFocused = true }
+        .onAppear {
+            if draftVersion == nil { draftVersion = BillDraftVersion(bill) }
+            amountFocused = true
+        }
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
     }
@@ -124,6 +152,10 @@ struct PendingAmountFillSheet: View {
     }
 
     private func validAmount() -> Decimal? {
+        guard draftVersion?.canFill(bill, amountSaved: amountSaved) == true else {
+            errorMessage = BillDraftVersion.staleMessage
+            return nil
+        }
         guard let amount = Self.parsedAmount(amountText), amount > 0,
               BillInputRules.isAllowedNewAmount(amount) else {
             errorMessage = "请输入大于 0 的金额，最多保留两位小数"
@@ -162,6 +194,7 @@ struct PendingAmountFillSheet: View {
                 bill.isEdited = true
                 bill.updatedAt = Date()
             }
+            draftVersion = BillDraftVersion(bill)
             amountSaved = true
             isSaving = true
             Task {

@@ -4,6 +4,41 @@ import XCTest
 
 final class SchemaMigrationTests: XCTestCase {
     @MainActor
+    func testLegacyMidnightKeepsItsDayOnAnotherDeviceAndAfterRestore() throws {
+        var beijing = Calendar(identifier: .gregorian)
+        beijing.timeZone = BeijingTime.zone
+        for identifier in ["Asia/Tokyo", "Australia/Sydney", "Pacific/Auckland", "Pacific/Kiritimati", "Asia/Shanghai"] {
+            var original = beijing
+            original.timeZone = try XCTUnwrap(TimeZone(identifier: identifier))
+            let container = try ModelContainer(
+                for: CreditCard.self, Bill.self, BillPlan.self, PaymentRecord.self,
+                configurations: ModelConfiguration(isStoredInMemoryOnly: true)
+            )
+            let context = container.mainContext
+            let day = DateComponents(year: 2026, month: 12, day: 25)
+            let start = try XCTUnwrap(original.date(from: day))
+            let expected = try XCTUnwrap(beijing.date(from: day))
+            let year = try (0..<12).map { try XCTUnwrap(beijing.date(byAdding: .month, value: $0, to: expected)) }
+            let now = try XCTUnwrap(beijing.date(from: DateComponents(year: 2026, month: 12, day: 12)))
+            let plan = BillPlan(title: "房租", kind: .life, category: .rent, amountMode: .fixed, fixedAmount: 100,
+                                startDate: start, recurrenceUnit: .month, recurrenceInterval: 1)
+            context.insert(plan)
+            try BillPlanCoordinator(modelContext: context, calendar: original).installNewPlan(plan, asOf: now)
+            let data = try BillBackupService.exportData(modelContext: context, now: now)
+            for destination in [BeijingTime.zone, try XCTUnwrap(TimeZone(identifier: "Australia/Brisbane"))] {
+                let restored = try BillBackupService.decode(data, systemTimeZone: destination)
+                XCTAssertEqual(restored.plans.first?.startDate, expected, identifier)
+                XCTAssertEqual(restored.plans.first?.bills.map(\.dueDate).sorted(), year, identifier)
+            }
+            let coordinator = BillPlanCoordinator(modelContext: context, calendar: beijing, now: { now }, systemTimeZone: BeijingTime.zone)
+            try coordinator.reconcile()
+            try coordinator.reconcile()
+            XCTAssertEqual(plan.startDate, expected, identifier)
+            XCTAssertEqual(plan.bills.map(\.dueDate).sorted(), year, identifier)
+        }
+    }
+
+    @MainActor
     func testDiskStoreMigratesV1ToV3WithoutLosingDataOrRelationships() throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)

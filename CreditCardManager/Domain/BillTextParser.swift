@@ -179,6 +179,8 @@ enum BillTextParser {
     ]
     private static let dueSuffix = regex("(?<!\\d)(?:" + fullDatePattern + "|" + monthDayPattern + "|" + shortDatePattern
         + ") ?(?:之前|前)? ?(?:完成)?(?:到期(?!还款日)|还款|还清)(?!日)")
+    private static let paymentInstruction = regex(#"(?:请(?:您)?(?:务必|最迟|及时)?|须|应当?|务必|最迟)[于在][ \t:]*$"#)
+    private static let excludedInstruction = regex(#"(?:下(?:一)?期|下个?月|次月|无需|无须|不需|不须|不用|不必|已取消)[ \t,:\n]*[^,。;!?\n]*$"#)
     private static let marketingPrefix = regex(#"(?:活动|优惠|积分|券|红包|权益|奖励)[^,。;!?\n]*$|(?:卡片?|额度|免息期)(?:将?于)? ?$"#)
     private static let cardLabelled = regex(#"(?:卡号后四位|卡号末四位|末四位|末4位|后四位|后4位|尾号|尾数)(?:为|是|:| )*(\d{4})(?!\d)"#)
     private static let cardMasked = regex(#"[*xX•·]{2,} ?(\d{4})(?!\d)"#)
@@ -387,6 +389,25 @@ enum BillTextParser {
         guard lines.indices.contains(row), !isBlank(lines[row]), !hasLabel(row),
               top == index || !(isValue(row) && isValue(row + 1)),
               valueCount(row) <= columns || !isValue(row) && !lines[row].contains("\t") else { return nil }
+        let headers = cells(index)
+        if let currency = headers.firstIndex(where: {
+            let name = $0.trimmingCharacters(in: .whitespaces).uppercased()
+            return ["币种", "币别", "货币", "CURRENCY"].contains { name.hasPrefix($0) }
+        }) {
+            var renminbi: String?
+            for i in row..<lines.count {
+                let values = cells(i)
+                guard values.count == headers.count, !hasLabel(i) else { break }
+                let unit = values[currency].trimmingCharacters(in: .whitespaces).uppercased()
+                guard ["人民币", "CNY", "RMB", "¥"].contains(unit) else { continue }
+                guard renminbi == nil else { return nil }
+                renminbi = lines[i]
+            }
+            return renminbi
+        }
+        if headers.count > 1, cells(row).contains(where: {
+            foreignPrefix.firstMatch(in: $0, range: NSRange($0.startIndex..., in: $0)) != nil
+        }) { return nil }
         return lines[row]
     }
 
@@ -446,9 +467,14 @@ enum BillTextParser {
         for match in dueSuffix.matches(in: text, range: NSRange(text.startIndex..., in: text)) {
             guard let range = Range(match.range, in: text) else { continue }
             let prefix = text[..<range.lowerBound]
+            if excludedInstruction.firstMatch(in: text, range: NSRange(prefix.startIndex..<prefix.endIndex, in: text)) != nil {
+                collector.dateFields.insert(.dueDate)
+                continue
+            }
             if text[range].hasSuffix("到期") {
                 guard marketingPrefix.firstMatch(in: text, range: NSRange(prefix.startIndex..<prefix.endIndex, in: text)) == nil else { continue }
-            } else if !text[range].contains("前"), !["请于", "应于", "请在", "应在"].contains(where: { prefix.hasSuffix($0) || prefix.hasSuffix($0 + " ") }) {
+            } else if !text[range].contains("前"),
+                      paymentInstruction.firstMatch(in: text, range: NSRange(prefix.startIndex..<prefix.endIndex, in: text)) == nil {
                 continue
             }
             collector.dateFields.insert(.dueDate)

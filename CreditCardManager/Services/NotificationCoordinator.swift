@@ -261,7 +261,19 @@ struct BillPlanCoordinator {
         let allPlans = try modelContext.fetch(FetchDescriptor<BillPlan>())
         let plans = allPlans.filter(\.isActive)
         let existing = try modelContext.fetch(FetchDescriptor<Bill>())
-        try alignDays(plans: allPlans, bills: existing)
+        var undo = alignDays(plans: allPlans, bills: existing)
+        do {
+            let generated = try generateMissingOccurrences(plans: plans, existing: existing, undo: &undo)
+            guard generated || !undo.isEmpty else { return }
+            if let save { try save() } else { try modelContext.save() }
+        } catch {
+            modelContext.rollback()
+            for restore in undo.reversed() { restore() }
+            throw error
+        }
+    }
+
+    private func generateMissingOccurrences(plans: [BillPlan], existing: [Bill], undo: inout [() -> Void]) throws -> Bool {
         // 一次按 planID 分组，避免每个计划各自 filter 全部账单（O(P×B)）——账期历史增长后前台会卡。
         var billsByPlan: [UUID: [Bill]] = [:]
         for bill in existing {
@@ -321,48 +333,48 @@ struct BillPlanCoordinator {
             projectionsByPlan[plan.id] = projection
         }
 
-        do {
-            var changed = false
-            for plan in plans {
-                changed = try ensureOccurrences(
-                    for: plan,
-                    existing: billsByPlan[plan.id] ?? [],
-                    today: today,
-                    projection: projectionsByPlan[plan.id]
-                ) || changed
+        var changed = false
+        for plan in plans {
+            if let projection = projectionsByPlan[plan.id], projection.missingCount > 0 {
+                let snapshot = PlanFieldSnapshot(plan)
+                undo.append { snapshot.restore(to: plan) }
             }
-            guard changed else { return }
-            if let save { try save() } else { try modelContext.save() }
-        } catch {
-            modelContext.rollback()
-            throw error
+            changed = try ensureOccurrences(
+                for: plan,
+                existing: billsByPlan[plan.id] ?? [],
+                today: today,
+                projection: projectionsByPlan[plan.id]
+            ) || changed
         }
+        return changed
     }
 
-    private func alignDays(plans: [BillPlan], bills: [Bill]) throws {
-        let date = now()
-        guard calendar.timeZone == BeijingTime.zone,
-              systemTimeZone.secondsFromGMT(for: date) != BeijingTime.zone.secondsFromGMT(for: date) else { return }
-        var changed = false
-        func align(_ date: Date, _ store: (Date) -> Void) {
-            let day = BeijingTime.day(date, from: systemTimeZone)
+    private func alignDays(plans: [BillPlan], bills: [Bill]) -> [() -> Void] {
+        guard calendar.timeZone == BeijingTime.zone else { return [] }
+        var restoreDays: [() -> Void] = []
+        func align(_ date: Date, from source: TimeZone, _ store: @escaping (Date) -> Void) {
+            let day = BeijingTime.day(date, from: source)
             guard day != date else { return }
+            restoreDays.append { store(date) }
             store(day)
-            changed = true
         }
         for plan in plans {
-            align(plan.startDate) { plan.startDate = $0 }
-            align(plan.scheduleEffectiveDate) { plan.scheduleEffectiveDate = $0 }
+            let first = plan.bills.min { $0.billingMonth < $1.billingMonth }
+            let source = BeijingTime.sourceZone(for: first?.billingMonth, fallback: systemTimeZone)
+            align(plan.startDate, from: source) { plan.startDate = $0 }
+            align(plan.scheduleEffectiveDate, from: source) { plan.scheduleEffectiveDate = $0 }
         }
         for bill in bills {
-            align(bill.billingMonth) { bill.billingMonth = $0 }
-            align(bill.dueDate) { bill.dueDate = $0 }
-            align(bill.scheduledDueDate) { bill.scheduledDueDate = $0 }
+            let source = BeijingTime.sourceZone(for: bill.billingMonth, fallback: systemTimeZone)
+            guard source != BeijingTime.zone else { continue }
+            align(bill.billingMonth, from: source) { bill.billingMonth = $0 }
+            align(bill.dueDate, from: source) { bill.dueDate = $0 }
+            align(bill.scheduledDueDate, from: source) { bill.scheduledDueDate = $0 }
             for payment in bill.payments {
-                if let paidAt = payment.paidAt { align(paidAt) { payment.paidAt = $0 } }
+                if let paidAt = payment.paidAt { align(paidAt, from: source) { payment.paidAt = $0 } }
             }
         }
-        if changed { try modelContext.save() }
+        return restoreDays
     }
 
     /// 编辑计划后在**单次 save 边界**内替换未来账期：套用字段改动、删纯净未来账期、更新 schedule
@@ -841,15 +853,20 @@ struct BillPlanCoordinator {
         }
     }
 
+    private func occupiesDate(_ bill: Bill, _ day: Date) -> Bool {
+        calendar.isDate(bill.scheduledDueDate, inSameDayAs: day)
+            || calendar.isDate(bill.dueDate, inSameDayAs: day)
+    }
+
     private func syncProcessedBills(
         _ bills: [Bill], with plan: BillPlan, previous: PlanFieldSnapshot, from effectiveDate: Date
     ) throws {
         let today = calendar.startOfDay(for: effectiveDate)
         let processed = bills.filter { !Self.isCleanFutureOccurrence($0, today: today, calendar: calendar) }
-        let open = (plan.isActive ? processed : bills).filter(\.isOpen)
+        let open = plan.recurrenceUnit == .none ? bills.filter(\.isOpen) : []
         let oneTime = plan.recurrenceUnit != .none ? nil
-            : processed.map(\.occurrenceIndex) == [0] ? processed.first
-            : previous.recurrenceUnitRaw == RecurrenceUnit.none.rawValue && open.count == 1 ? open.first : nil
+            : previous.recurrenceUnitRaw == RecurrenceUnit.none.rawValue && open.count == 1 ? open.first
+            : processed.map(\.occurrenceIndex) == [0] ? processed.first : nil
         let pending = plan.amountMode == .perOccurrence && plan.category != .reminder
         let wasPending = previous.amountModeRaw == AmountMode.perOccurrence.rawValue
             && previous.categoryRaw != BillCategory.reminder.rawValue
@@ -859,6 +876,9 @@ struct BillPlanCoordinator {
                 bill.categoryRaw = plan.categoryRaw
                 if !bill.isEdited || plan.note != previous.note { bill.note = plan.note }
                 if !bill.isEdited || !calendar.isDate(plan.startDate, inSameDayAs: previous.startDate) {
+                    guard !processed.contains(where: { $0 !== bill && occupiesDate($0, plan.startDate) }) else {
+                        throw ScheduleIntegrityError.conflictingSchedule
+                    }
                     bill.scheduledDueDate = plan.startDate
                     bill.dueDate = plan.startDate
                     bill.billingMonth = calendar.date(
@@ -959,6 +979,7 @@ struct BillPlanCoordinator {
             let offset = bill.occurrenceIndex - schedule.base
             let isOneTimeDay = projection == nil && rule.unit == .none
                 && calendar.isDate(bill.scheduledDueDate, inSameDayAs: rule.startDate)
+                && !retained.contains(where: { occupiesDate($0, rule.startDate) })
             if !schedule.kept.contains(bill.occurrenceIndex), !isOneTimeDay {
                 guard let projection, offset >= 0, offset < projection.sourceIndexes.count,
                       try dueDate(at: bill.occurrenceIndex) == calendar.startOfDay(for: bill.scheduledDueDate) else {
@@ -982,10 +1003,8 @@ struct BillPlanCoordinator {
         }
         if let projection {
             _ = try ensureOccurrences(for: plan, existing: retained, today: today, projection: projection)
-        } else if rule.unit == .none, calendar.startOfDay(for: rule.startDate) >= today, !retained.contains(where: {
-            calendar.isDate($0.scheduledDueDate, inSameDayAs: rule.startDate)
-                || calendar.isDate($0.dueDate, inSameDayAs: rule.startDate)
-        }) {
+        } else if rule.unit == .none, calendar.startOfDay(for: rule.startDate) >= today,
+                  !retained.contains(where: { occupiesDate($0, rule.startDate) }) {
             plan.scheduleBaseIndex = (retained.map(\.occurrenceIndex).max() ?? -1) + 1
             modelContext.insert(Bill.makeOccurrence(
                 plan: plan,

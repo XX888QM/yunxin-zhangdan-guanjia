@@ -696,6 +696,7 @@ struct BillAmountEditSheet: View {
     let bill: Bill
     let notificationScheduler: NotificationScheduler
 
+    @State private var draftVersion: BillDraftVersion
     @State private var amountText: String
     @State private var dueDate: Date
     @State private var note: String
@@ -706,6 +707,7 @@ struct BillAmountEditSheet: View {
     init(bill: Bill, notificationScheduler: NotificationScheduler) {
         self.bill = bill
         self.notificationScheduler = notificationScheduler
+        _draftVersion = State(initialValue: BillDraftVersion(bill))
         _amountText = State(initialValue: bill.amountPending ? "" : String(describing: bill.amount))
         _dueDate = State(initialValue: bill.dueDate)
         _note = State(initialValue: bill.note ?? "")
@@ -810,6 +812,10 @@ struct BillAmountEditSheet: View {
     private func save() {
         guard !isSaving else { return }
         errorMessage = nil
+        guard draftVersion.isCurrent(bill) else {
+            errorMessage = BillDraftVersion.staleMessage
+            return
+        }
         guard let edited = BillInputRules.editedAmount(amountText, for: bill) else {
             errorMessage = "请输入大于 0 的账单金额，最多保留两位小数"
             return
@@ -844,6 +850,7 @@ struct BillAmountEditSheet: View {
                 bill.note = note
                 bill.updatedAt = Date()
             }
+            draftVersion = BillDraftVersion(bill)
             isSaving = true
             Task {
                 defer { isSaving = false }
