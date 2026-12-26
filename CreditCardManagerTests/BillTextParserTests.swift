@@ -324,6 +324,73 @@ final class BillTextParserTests: XCTestCase {
         }
     }
 
+    func testOtherPeriodAndConditionalDatesCannotReplaceCurrentBill() {
+        let today = date(2026, 11, 15)
+        for instruction in [
+            "下期账单，请您于12月25日还款。",
+            "\n【下期账单】\n请您于12月25日还款。",
+            "下一期还款安排，须于12月25日还款",
+            "下一期还款日12月25日",
+            "下期账单\n还款日\t最低还款\n12月25日\t100.00",
+            "若申请延期成功，请您于12月25日还款。",
+            "若延期获批，还款日为12月25日",
+            "若延期成功，本期应还金额不变，请您于12月25日还款。",
+            "若延期成功，本期应还3280.50元，本期应还款日为12月25日。",
+            "如果分期获批，本期应还3280.50元，本期应还款日12月25日。",
+            "若分期办理成功，请您于12月25日还款",
+            "若分期审核通过，请您于12月25日还款",
+            "如果分期获批，本期应还3280.50元，请您于12月25日还款",
+            "下期账单，本期应还金额不变，请您于12月25日还款",
+            "如分期获批，请您于12月25日还款。",
+            "请您于12月25日还款（下期账单）",
+            "最后还款日12月25日【下一期】",
+            "分期首笔应还款日12月25日",
+            "分期首期，请最迟于12月25日还款",
+            "分期成功后，首期还款日12月25日",
+            "分期申请成功后，请于12月25日还款",
+            "若办理账单分期，还款日12月25日",
+            "如办理分期，请于12月25日前还款"
+        ] {
+            let parsed = parse("本期应还3280.50元。" + instruction, now: today)
+            XCTAssertTrue(parsed.hasDateConflict, instruction)
+            XCTAssertNil(parsed.dueDate, instruction)
+            let prefill = CardPrefill.forNewPlan(
+                from: parsed, currentTitle: "", currentAmount: "", usesStatementOffset: false,
+                firstDueDate: nil, today: today, calendar: calendar
+            )
+            XCTAssertNotNil(prefill.note, instruction)
+            XCTAssertNil(prefill.fields.dueDay, instruction)
+            XCTAssertNil(prefill.fields.exactStartDate, instruction)
+            XCTAssertNil(prefill.fields.amountText, instruction)
+            var value = "3200", minimum = "95"
+            XCTAssertNotNil(parsed.fillAmountFields(
+                for: date(2026, 12, 25), category: .creditCard, amount: &value, minimum: &minimum, calendar: calendar
+            ), instruction)
+            XCTAssertEqual(value, "3200", instruction)
+            XCTAssertEqual(minimum, "95", instruction)
+        }
+        for text in [
+            "本期应还3280.50元，本期应还款日为11月25日。",
+            "分期申请已受理。本期应还3280.50元，请您于11月25日还款。",
+            "如您已还清则无需理会，本期应还3280.50元，最后还款日11月25日",
+            "您已办理账单分期，本期应还3280.50元，本期最后还款日11月25日",
+            "本期应还3280.50元。您未申请延期，本期最后还款日11月25日",
+            "本期应还3280.50元，您尚未办理账单分期，本期最后还款日11月25日",
+            "若已还清无需理会，应还3280.50元，最后还款日11月25日"
+        ] {
+            let current = parse(text, now: today)
+            XCTAssertFalse(current.hasDateConflict, text)
+            XCTAssertEqual(current.dueDate, date(2026, 11, 25), text)
+            XCTAssertEqual(current.statementAmount, amount("3280.50"), text)
+            let fields = CardPrefill.forNewPlan(
+                from: current, currentTitle: "", currentAmount: "", usesStatementOffset: false,
+                firstDueDate: nil, today: today, calendar: calendar
+            ).fields
+            XCTAssertEqual(fields.exactStartDate, date(2026, 11, 25), text)
+            XCTAssertEqual(fields.amountText, "3280.5", text)
+        }
+    }
+
     func testCurrencyColumnRequiresOneUnambiguousRenminbiRow() {
         let header = "币种\t本期应还\t最低还款\n"
         let foreign = "美元\t100.00\t10.00"

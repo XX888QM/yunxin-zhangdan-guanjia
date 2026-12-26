@@ -16,7 +16,8 @@ Yunxin Bill Manager is an offline iOS app for recording bills and getting local 
 - Repeating bills can have a total number of periods, for instalments and loans. No new periods are created after the last one.
 - Changing the due date keeps this month's unpaid period and never produces two periods in one month. Edits only replace future periods you have not touched; history, overdue, partly paid, settled, edited and skipped periods stay as they are.
 - A single period's bill and payment records can be edited directly. Stopping a bill removes untouched future periods and keeps the rest. A stopped bill can be resumed from the current day. Deletion always asks for confirmation.
-- Reminders cover the due day first, then overdue notices and one early notice, then the due day of each bill's next period, then repeats. If later due-day reminders do not fit, the app asks you a day ahead to open it once. Early notice can be 1–10 days. Overdue notices can be daily, every two days, three times a day or off.
+- Upcoming due dates take priority, alongside early and overdue reminders for the current period. When space is limited, the app reduces repeat notices to cover more due dates across bills. If some due dates still have no reminder, the app tries to prompt you to open it a day ahead. Early notice can be 1–10 days. Overdue notices can be daily, every two days, three times a day or off.
+- If you apply a new reminder time that has already passed today, pending reminders for bills due today keep their original time. Check **To-do** for the scheduled time.
 - With a statement day set, the app reminds you to enter the amount on that day and 1 and 3 days later. Saving the amount and recording full payment happen in a single save.
 - From a notification you can snooze for an hour or until tomorrow, record full payment, enter an amount or mark an item as done. Actions that change records require the device to be unlocked, and outdated actions cannot overwrite newer records.
 - Home Screen and Lock Screen widgets show overdue bills and bills due within 7 days. They only read a redacted snapshot, never the main database.
@@ -26,6 +27,12 @@ Yunxin Bill Manager is an offline iOS app for recording bills and getting local 
 - Optional app lock with Face ID, Touch ID or the device passcode, a privacy cover in the app switcher, an in-app privacy policy and one-tap deletion of all local data.
 
 ## What's new
+
+**1.0.15**
+
+- Applying a reminder time that has already passed today keeps today's pending due-day reminders. More upcoming due dates across bills take priority over repeat notices.
+- Partial payments update the outstanding amount. Settling a bill cancels due-day, overdue and snoozed reminders for that period.
+- The app checks for date conflicts when you change how a bill repeats. It flags next-period or conditional extension dates in text messages and screenshots, and asks you to check ambiguous dates when restoring older backups.
 
 **1.0.14**
 

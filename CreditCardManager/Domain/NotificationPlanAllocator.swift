@@ -11,7 +11,7 @@ struct ReminderPlan: Sendable, Equatable {
     let billID: UUID
     let kind: ReminderKind
     var identifier: String
-    let fireDate: Date
+    var fireDate: Date
     let title: String
     let body: String
     /// 该通知送达时应显示的桌面角标；由 reconcile 按全部账期统一计算。
@@ -43,7 +43,9 @@ enum NotificationPlanAllocator {
         limit: Int = defaultLimit,
         nearTermCutoff: Date?,
         deferredBillIDs: Set<UUID> = [],
-        nextBillIDs: Set<UUID> = []
+        nextBillIDs: Set<UUID> = [],
+        futureDueRanks: [UUID: Int] = [:],
+        nextPeriodCutoff: Date? = nil
     ) -> [ReminderPlan] {
         guard let nearTermCutoff else { return select(plans: plans, limit: limit) }
         guard limit > 0, !plans.isEmpty else { return [] }
@@ -72,8 +74,37 @@ enum NotificationPlanAllocator {
         let nearest = current.filter { !nearIDs.contains($0.key) }.values.compactMap { group in
             group.filter { $0.fireDate < nearTermCutoff }.min(by: earlier)
         }.sorted(by: earlier).prefix(limit - guaranteed.count - advance.count)
-        let reserved = guaranteed + advance + nearest
-        let reservedIDs = Set(reserved.map(\.identifier))
+        var reserved = guaranteed + advance + nearest
+        var reservedIDs = Set(reserved.map(\.identifier))
+        func reserve(_ ordered: [ReminderPlan]) {
+            for plan in ordered {
+                guard reserved.count < limit else { return }
+                append(plan, to: &reserved, ids: &reservedIDs)
+            }
+        }
+        reserve(plans.filter { $0.isDueDay && nextBillIDs.contains($0.billID) }.sorted(by: earlier))
+        if reserved.count < limit, !futureDueRanks.isEmpty {
+            var essential: [ReminderPlan] = []
+            for (id, group) in current where !deferredBillIDs.contains(id) {
+                if let due = group.first(where: \.isDueDay) {
+                    guard due.fireDate < (nextPeriodCutoff ?? .distantFuture) else { continue }
+                    for kind in [ReminderKind.fillAmount, .overdue] {
+                        if let first = group.filter({ $0.kind == kind }).min(by: earlier) {
+                            essential.append(first)
+                        }
+                    }
+                } else {
+                    essential += group.filter { $0.kind == .overdue && $0.fireDate < nearTermCutoff }
+                }
+            }
+            reserve(essential.sorted(by: earlier))
+            reserve(plans.filter { $0.isDueDay && futureDueRanks[$0.billID] != nil }.sorted {
+                let lhs = futureDueRanks[$0.billID] ?? Int.max
+                let rhs = futureDueRanks[$1.billID] ?? Int.max
+                return lhs == rhs ? earlier($0, $1) : lhs < rhs
+            })
+        }
+        guard reserved.count < limit else { return reserved }
         let remaining = plans.filter { !reservedIDs.contains($0.identifier) }
         let nearTerm = select(
             plans: remaining.filter { $0.fireDate < nearTermCutoff },
@@ -88,13 +119,7 @@ enum NotificationPlanAllocator {
             plans: laterPlans.filter { deferredBillIDs.contains($0.billID) },
             limit: limit - reserved.count - nearTerm.count - laterCurrent.count
         )
-        let nextDue = plans.filter {
-            nextBillIDs.contains($0.billID) && $0.isDueDay && !reservedIDs.contains($0.identifier)
-        }.sorted(by: earlier).prefix(limit - reserved.count)
-        let nextIDs = Set(nextDue.map(\.identifier))
-        let others = (nearTerm + laterCurrent + laterDeferred).filter { !nextIDs.contains($0.identifier) }
-        return reserved + nextDue
-            + (others.filter(\.isDueDay) + others.filter { !$0.isDueDay }).prefix(limit - reserved.count - nextDue.count)
+        return reserved + nearTerm + laterCurrent + laterDeferred
     }
 
     static func select(plans: [ReminderPlan], limit: Int = defaultLimit) -> [ReminderPlan] {

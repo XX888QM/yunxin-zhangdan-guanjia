@@ -89,6 +89,7 @@ enum RecurrenceCalculator {
         calendar: Calendar
     ) -> Int? {
         guard rule.interval > 0 else { return nil }
+        let lowerBound = calendar.startOfDay(for: lowerBound)
         if lowerBound <= rule.startDate { return 0 }
         if rule.unit == .none { return nil }
 

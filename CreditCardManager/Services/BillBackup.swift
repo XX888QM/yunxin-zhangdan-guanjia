@@ -75,6 +75,11 @@ struct BillBackupDocumentModel: Codable {
     var exportedAt: Date
     var plans: [PlanBackupRecord]
     var looseBills: [BillBackupRecord]
+    var uncertainDateBillIDs: Set<UUID> = []
+
+    private enum CodingKeys: CodingKey {
+        case version, exportedAt, plans, looseBills
+    }
 }
 
 // MARK: - 导出/导入
@@ -235,16 +240,29 @@ enum BillBackupService {
     }
 
     private static func alignDays(in document: inout BillBackupDocumentModel, from system: TimeZone) {
-        func aligned(_ bills: [BillBackupRecord]) -> [BillBackupRecord] {
+        var uncertain: Set<UUID> = []
+        func aligned(_ bills: [BillBackupRecord], loose: Bool = false) -> [BillBackupRecord] {
             bills.map { bill in
                 var bill = bill
                 let source = BeijingTime.sourceZone(for: bill.billingMonth, fallback: system)
+                let manual = loose || (bill.scheduledDueDate.map { bill.dueDate != $0 } ?? bill.isEdited)
+                let id = bill.id
                 bill.billingMonth = BeijingTime.day(bill.billingMonth, from: source)
-                bill.dueDate = BeijingTime.day(bill.dueDate, from: source)
-                bill.scheduledDueDate = bill.scheduledDueDate.map { BeijingTime.day($0, from: source) }
+                bill.dueDate = BeijingTime.day(
+                    bill.dueDate, from: source, manualIn: manual ? system : nil,
+                    midnightOnly: manual && !loose && bill.scheduledDueDate != nil && bill.isEdited
+                ) { uncertain.insert(id) }
+                bill.scheduledDueDate = bill.scheduledDueDate.map {
+                    BeijingTime.day($0, from: source, manualIn: loose ? system : nil)
+                }
                 bill.payments = bill.payments?.map { payment in
                     var payment = payment
-                    payment.paidAt = payment.paidAt.map { BeijingTime.day($0, from: source) }
+                    payment.paidAt = payment.paidAt.map {
+                        BeijingTime.day($0, from: source, manualIn: system,
+                                        midnightOnly: payment.sourceRaw == PaymentRecordSource.manual.rawValue) {
+                            uncertain.insert(id)
+                        }
+                    }
                     return payment
                 }
                 return bill
@@ -259,7 +277,8 @@ enum BillBackupService {
             }
             document.plans[index].bills = aligned(document.plans[index].bills)
         }
-        document.looseBills = aligned(document.looseBills)
+        document.looseBills = aligned(document.looseBills, loose: true)
+        document.uncertainDateBillIDs = uncertain
     }
 
     /// 合并导入：按 id 补齐缺失的计划与账单（不覆盖已有），返回新增条数。
@@ -280,6 +299,7 @@ enum BillBackupService {
         var outdatedFuture = 0
         var different = 0
         var differentSettings = 0
+        var hasUncertainDates = false
     }
 
     private struct RestorePreparation {
@@ -338,7 +358,11 @@ enum BillBackupService {
         let today = calendar.startOfDay(for: now)
         var summary = RestoreSummary()
         var billIDsToRestore = Set<UUID>()
-        func consider(_ bill: BillBackupRecord, plan: BillPlan?) {
+        func ambiguous(_ date: Date) -> Bool {
+            date.timeIntervalSinceReferenceDate > 0 && calendar.component(.hour, from: date) >= 18
+                && date.timeIntervalSince1970.truncatingRemainder(dividingBy: 900) == 0
+        }
+        func consider(_ bill: BillBackupRecord, plan: BillPlan?, loose: Bool = false) {
             if let local = existingBillByID[bill.id] {
                 if isDifferent(bill, from: local, calendar: calendar) { summary.different += 1 } else { summary.existing += 1 }
             } else if bill.occurrenceKey.map(existingOccurrenceKeys.contains) == true {
@@ -348,6 +372,11 @@ enum BillBackupService {
             } else {
                 billIDsToRestore.insert(bill.id)
                 summary.added += 1
+                if !summary.hasUncertainDates {
+                    summary.hasUncertainDates = document.uncertainDateBillIDs.contains(bill.id)
+                        || ((loose || bill.dueDate != bill.scheduledDueDate) && ambiguous(bill.dueDate))
+                        || bill.payments?.contains { $0.paidAt.map(ambiguous) == true } == true
+                }
             }
         }
         for record in document.plans {
@@ -363,7 +392,7 @@ enum BillBackupService {
             }
             for bill in record.bills { consider(bill, plan: existing) }
         }
-        for bill in document.looseBills { consider(bill, plan: nil) }
+        for bill in document.looseBills { consider(bill, plan: nil, loose: true) }
         return RestorePreparation(
             planByID: planByID, existingIndexFloorByPlan: existingIndexFloorByPlan,
             billIDsToRestore: billIDsToRestore, summary: summary

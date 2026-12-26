@@ -4,6 +4,105 @@ import XCTest
 
 final class SchemaMigrationTests: XCTestCase {
     @MainActor
+    func testSkippedInstallmentsKeepEveryDateAfterRestoringAcrossDaylightSavingTime() throws {
+        func store() throws -> ModelContainer {
+            try ModelContainer(for: CreditCard.self, Bill.self, BillPlan.self, PaymentRecord.self,
+                               configurations: ModelConfiguration(isStoredInMemoryOnly: true))
+        }
+        var beijing = Calendar(identifier: .gregorian)
+        beijing.timeZone = BeijingTime.zone
+        let first = try XCTUnwrap(beijing.date(from: DateComponents(year: 2026, month: 12, day: 25)))
+        let after = try XCTUnwrap(beijing.date(from: DateComponents(year: 2028, month: 1, day: 1)))
+        let expected = try (0..<19).map { try XCTUnwrap(beijing.date(byAdding: .month, value: $0, to: first)) }
+        for city in ["America/Los_Angeles", "Europe/London", "America/New_York", "Asia/Shanghai"] {
+            var old = beijing
+            old.timeZone = try XCTUnwrap(TimeZone(identifier: city))
+            let start = try XCTUnwrap(old.date(from: DateComponents(year: 2026, month: 7, day: 25)))
+            let now = try XCTUnwrap(old.date(from: DateComponents(year: 2026, month: 12, day: 25, hour: 12)))
+            let source = try store(), target = try store()
+            let plan = BillPlan(title: "月供", kind: .life, category: .mortgage, amountMode: .fixed,
+                                fixedAmount: 100, startDate: start, recurrenceUnit: .month, recurrenceInterval: 1,
+                                occurrenceLimit: 24)
+            source.mainContext.insert(plan)
+            try BillPlanCoordinator(modelContext: source.mainContext, calendar: old, now: { now })
+                .installNewPlan(plan, asOf: now, skipPastPeriods: true)
+            let data = try BillBackupService.exportData(modelContext: source.mainContext, now: now)
+            let backup = try BillBackupService.decode(data, systemTimeZone: beijing.timeZone)
+            try BillBackupService.restore(backup, modelContext: target.mainContext)
+            for db in [source, target] {
+                let coordinator = BillPlanCoordinator(modelContext: db.mainContext, calendar: beijing,
+                                                      now: { after }, systemTimeZone: beijing.timeZone)
+                try coordinator.reconcile()
+                try coordinator.reconcile()
+                let bills = try db.mainContext.fetch(FetchDescriptor<Bill>()).sorted { $0.occurrenceIndex < $1.occurrenceIndex }
+                XCTAssertEqual(bills.map(\.occurrenceIndex), Array(5..<24), city)
+                XCTAssertEqual(bills.map { beijing.startOfDay(for: $0.dueDate) }, expected, city)
+                XCTAssertEqual(bills.map { beijing.startOfDay(for: $0.scheduledDueDate) }, expected, city)
+            }
+        }
+    }
+
+    @MainActor
+    func testManualDatesWithDifferentOriginAreNotShiftedAsDaylightSavingTime() throws {
+        var beijing = Calendar(identifier: .gregorian)
+        beijing.timeZone = BeijingTime.zone
+        func day(_ n: Int, _ calendar: Calendar) throws -> Date {
+            try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 12, day: n)))
+        }
+        for (origin, edit, destination, uncertain) in [
+            ("Pacific/Auckland", "Pacific/Honolulu", "Asia/Shanghai", true),
+            ("Pacific/Auckland", "Pacific/Honolulu", "Pacific/Honolulu", false),
+            ("Pacific/Auckland", "Pacific/Auckland", "Pacific/Pago_Pago", true),
+            ("Pacific/Kiritimati", "Pacific/Kiritimati", "Pacific/Honolulu", true),
+            ("Pacific/Pago_Pago", "Pacific/Pago_Pago", "Pacific/Auckland", true),
+            ("Pacific/Honolulu", "Pacific/Honolulu", "Pacific/Kiritimati", true),
+            ("Pacific/Auckland", "Pacific/Auckland", "Asia/Shanghai", false),
+            ("Asia/Tokyo", "Australia/Sydney", "Australia/Sydney", false),
+            ("Asia/Shanghai", "Asia/Tokyo", "Asia/Shanghai", false),
+            ("Asia/Shanghai", "Asia/Shanghai", "Asia/Tokyo", false)
+        ] {
+            var old = beijing, local = beijing
+            old.timeZone = try XCTUnwrap(TimeZone(identifier: origin))
+            local.timeZone = try XCTUnwrap(TimeZone(identifier: edit))
+            let system = try XCTUnwrap(TimeZone(identifier: destination))
+            let db = try ModelContainer(for: CreditCard.self, Bill.self, BillPlan.self, PaymentRecord.self,
+                                        configurations: ModelConfiguration(isStoredInMemoryOnly: true))
+            let ctx = db.mainContext
+            let now = try day(15, beijing)
+            let plan = BillPlan(title: "月供", kind: .life, category: .mortgage, amountMode: .fixed, fixedAmount: 100,
+                                startDate: try day(25, old), recurrenceUnit: .month, recurrenceInterval: 1)
+            ctx.insert(plan)
+            try BillPlanCoordinator(modelContext: ctx, calendar: old, now: { now }).installNewPlan(plan, asOf: now)
+            let bill = try XCTUnwrap(plan.bills.first { $0.occurrenceIndex == 0 })
+            bill.dueDate = try day(27, local)
+            bill.isEdited = true
+            let payment = try PaymentRecordCoordinator(modelContext: ctx, calendar: local, now: { now })
+                .add(to: bill, amount: 10, paidAt: day(12, local))
+            let data = try BillBackupService.exportData(modelContext: ctx, now: now)
+            let backup = try BillBackupService.decode(data, systemTimeZone: system)
+            let target = try ModelContainer(for: CreditCard.self, Bill.self, BillPlan.self, PaymentRecord.self,
+                                            configurations: ModelConfiguration(isStoredInMemoryOnly: true))
+            let preview = try BillBackupService.preflight(backup, modelContext: target.mainContext)
+            XCTAssertEqual(preview.hasUncertainDates, uncertain, destination)
+            XCTAssertEqual(try BillBackupService.restoreWithSummary(backup, modelContext: target.mainContext), preview)
+            XCTAssertFalse(try BillBackupService.preflight(backup, modelContext: target.mainContext).hasUncertainDates)
+            let json = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(backup)) as? [String: Any])
+            XCTAssertEqual(Set(json.keys), ["version", "exportedAt", "plans", "looseBills"])
+            let record = try XCTUnwrap(backup.plans.first?.bills.first { $0.id == bill.id })
+            XCTAssertEqual(beijing.startOfDay(for: record.dueDate), try day(27, beijing))
+            XCTAssertEqual(beijing.startOfDay(for: try XCTUnwrap(record.payments?.first?.paidAt)), try day(12, beijing))
+            let coordinator = BillPlanCoordinator(modelContext: ctx, calendar: beijing, now: { now }, systemTimeZone: system)
+            try coordinator.reconcile()
+            XCTAssertEqual(bill.dueDate, record.dueDate)
+            XCTAssertEqual(payment.paidAt, record.payments?.first?.paidAt)
+            try coordinator.reconcile()
+            XCTAssertEqual(bill.dueDate, record.dueDate)
+            XCTAssertEqual(payment.paidAt, record.payments?.first?.paidAt)
+            XCTAssertEqual(bill.scheduledDueDate, try day(25, beijing))
+        }
+    }
+
+    @MainActor
     func testLegacyMidnightKeepsItsDayOnAnotherDeviceAndAfterRestore() throws {
         var beijing = Calendar(identifier: .gregorian)
         beijing.timeZone = BeijingTime.zone

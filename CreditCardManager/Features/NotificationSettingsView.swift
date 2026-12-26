@@ -35,7 +35,8 @@ struct ReminderSettingsView: View {
     @AppStorage(NotificationPreferences.privacyModeKey) private var privacyModeRaw =
         NotificationPrivacyMode.hideAmount.rawValue
 
-    @State private var notificationStatus: UNAuthorizationStatus = .notDetermined
+    @State private var notificationStatus: UNAuthorizationStatus?
+    @State private var authorizationRevision = 0
     @State private var badgeSetting: UNNotificationSetting = .notSupported
     @State private var alertSetting: UNNotificationSetting = .notSupported
     @State private var upcoming: [UpcomingBillReminder]?
@@ -44,6 +45,7 @@ struct ReminderSettingsView: View {
     @State private var updateGeneration = 0
     @State private var defaultsEdited = false
     @State private var showsApplyConfirmation = false
+    @State private var pendingSync: (count: Int, defaults: String)?
     @State private var message: String?
 
     private var overdueFrequency: Binding<OverdueReminderFrequency> {
@@ -92,7 +94,8 @@ struct ReminderSettingsView: View {
     }
 
     private var upcomingRows: [(reminder: UpcomingBillReminder, bill: Bill)] {
-        Self.visibleRows(upcoming ?? [], bills: bills, authorization: notificationStatus)
+        guard let notificationStatus else { return [] }
+        return Self.visibleRows(upcoming ?? [], bills: bills, authorization: notificationStatus)
     }
 
     static func visibleRows(
@@ -158,22 +161,20 @@ struct ReminderSettingsView: View {
         .appListStyle()
         .navigationTitle("通知")
         .navigationBarTitleDisplayMode(.inline)
-        .task {
-            await refreshNotificationStatus()
-            schedulePreferenceReconcile()
-        }
         .onChange(of: notificationScheduler.queueRevision) {
             guard scenePhase == .active else { return }
             latestReport = notificationScheduler.lastReconcileReport
             if !isUpdating { Task { await refreshUpcoming() } }
         }
-        .onChange(of: scenePhase) { _, phase in
+        .task(id: scenePhase == .active ? authorizationRevision : nil) {
             // 从系统设置回来时更新权限，并重新对账（串行，结束后刷新结果和待发列表），不留打开前的失败结果。
-            guard phase == .active else { return }
-            Task {
-                await refreshNotificationStatus()
-                schedulePreferenceReconcile()
-            }
+            notificationStatus = nil
+            upcoming = nil
+            latestReport = nil
+            guard scenePhase == .active else { return }
+            await refreshNotificationStatus()
+            guard !Task.isCancelled else { return }
+            schedulePreferenceReconcile()
         }
         .onChange(of: offset) { defaultsEdited = true }
         .onChange(of: hour) { defaultsEdited = true }
@@ -185,7 +186,7 @@ struct ReminderSettingsView: View {
             Button("同步") { applyDefaultsToExistingPlans() }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("将 \(plansToUpdateCount) 笔账单的首次提醒改为\(defaultsText)，保留更晚的提醒日期，并统一提醒时间。金额和到期日不变，已停止的账单不受影响。")
+            Text("将 \(plansToUpdateCount) 笔账单的首次提醒改为\(defaultsText)，保留之后的提醒日期。金额和到期日不变，已停止的账单不受影响。\n\n若今天的新提醒时间已过，今日尚未发送的到期提醒将保留原定时间。")
         }
         .alert(
             "同步提醒",
@@ -235,7 +236,7 @@ struct ReminderSettingsView: View {
                 EmptyView()
             }
 
-            if notificationStatus.isAuthorized, alertSetting == .disabled {
+            if notificationStatus?.isAuthorized == true, alertSetting == .disabled {
                 Button {
                     openNotificationSettings()
                 } label: {
@@ -249,7 +250,7 @@ struct ReminderSettingsView: View {
                 .accessibilityIdentifier("settings.notification.alertOff")
             }
 
-            if notificationStatus.isAuthorized, badgeSetting != .enabled {
+            if notificationStatus?.isAuthorized == true, badgeSetting != .enabled {
                 Button {
                     openNotificationSettings()
                 } label: {
@@ -271,15 +272,16 @@ struct ReminderSettingsView: View {
 
     private var statusHeadline: String {
         switch notificationStatus {
+        case nil: "正在核对通知权限"
         case .provisional, .ephemeral: "通知已获临时授权"
-        default: "通知\(notificationStatus.title)"
+        case let status?: "通知\(status.title)"
         }
     }
 
     private var statusSymbol: String {
         switch notificationStatus {
         case .denied: "bell-off"
-        case .notDetermined: "bell"
+        case nil, .notDetermined: "bell"
         default: alertSetting == .disabled ? "triangle-alert" : "bell-ring"
         }
     }
@@ -295,12 +297,14 @@ struct ReminderSettingsView: View {
 
     private var statusDetail: String {
         switch notificationStatus {
+        case nil:
+            return "正在读取系统通知设置…"
         case .denied:
             return "系统已停用提醒，账单记录不受影响。"
         case .notDetermined:
             return "允许通知后，可安排到期前和到期当天的提醒。"
         default:
-            guard upcoming != nil else { return "正在读取已安排的提醒…" }
+            guard !isUpdating, upcoming != nil else { return "正在核对提醒安排…" }
             guard let next = upcomingRows.first else {
                 return bills.contains(where: \.isOpen)
                     ? "专注模式和通知摘要可能影响提醒的显示时间。"
@@ -316,10 +320,20 @@ struct ReminderSettingsView: View {
     private var attentionSection: some View {
         let missing = missingDueBills
         // 只因没授权而失败的旧结果：现在已经授权了，等重新对账的新结果。
-        let report = latestReport.flatMap { $0.requiresAttention && !$0.failedOnlyForAuthorization ? $0 : nil }
-        let showsReport = notificationStatus.isAuthorized && (report != nil || !missing.isEmpty)
-        if notificationScheduler.lostSnooze || showsReport {
+        let report = latestReport.flatMap { (!$0.isSuccessful || $0.isAtCapacity) && !$0.failedOnlyForAuthorization ? $0 : nil }
+        let showsReport = notificationStatus?.isAuthorized == true && (report != nil || !missing.isEmpty)
+        if notificationScheduler.lostSnooze || notificationScheduler.hasUnverifiedDelivery || showsReport {
             Section {
+                if notificationScheduler.hasUnverifiedDelivery {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(Self.deliveryNotice)
+                            .foregroundStyle(AppStatusColor.overdue)
+                        Button("关闭提示") { notificationScheduler.acknowledgeUnverifiedDelivery() }
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel("关闭未确认送达提示")
+                    }
+                    .accessibilityIdentifier("notification.settings.unverifiedDelivery")
+                }
                 if notificationScheduler.lostSnooze {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("部分延后提醒无法按新设置隐藏信息，已取消。请核对「待办」中的账单。")
@@ -456,7 +470,9 @@ struct ReminderSettingsView: View {
             if !BeijingTime.isLocal {
                 Text("提醒按北京时间发出。").font(.subheadline).foregroundStyle(AppStyle.secondary)
             }
-            if defaultsEdited, plansToUpdateCount > 0 {
+            if let pendingSync {
+                ProgressView("正在核对 \(pendingSync.count) 笔账单的提醒安排…")
+            } else if defaultsEdited, plansToUpdateCount > 0 {
                 Button {
                     showsApplyConfirmation = true
                 } label: {
@@ -551,9 +567,14 @@ struct ReminderSettingsView: View {
     }
 
     private func refreshNotificationStatus() async {
-        notificationStatus = await notificationScheduler.authorizationStatus()
-        badgeSetting = await notificationScheduler.badgeSetting()
-        alertSetting = await notificationScheduler.alertSetting()
+        let status = await notificationScheduler.authorizationStatus()
+        guard !Task.isCancelled else { return }
+        let badge = status.isAuthorized ? await notificationScheduler.badgeSetting() : .notSupported
+        let alert = status.isAuthorized ? await notificationScheduler.alertSetting() : .notSupported
+        guard !Task.isCancelled else { return }
+        notificationStatus = status
+        badgeSetting = badge
+        alertSetting = alert
     }
 
     private func refreshUpcoming() async {
@@ -561,15 +582,16 @@ struct ReminderSettingsView: View {
     }
 
     private func enableNotifications() {
+        notificationStatus = nil
         Task {
             _ = try? await notificationScheduler.requestPermission()
-            await refreshNotificationStatus()
             // 授权后立刻排提醒；UI 测试替身不会触发场景切换，不能只靠回前台兜底。
-            schedulePreferenceReconcile()
+            authorizationRevision += 1
         }
     }
 
     private func applyDefaultsToExistingPlans() {
+        guard pendingSync == nil else { return }
         do {
             let count = try PlanReminderBulkUpdate.apply(
                 offset: offset,
@@ -579,11 +601,21 @@ struct ReminderSettingsView: View {
                 modelContext: modelContext
             )
             defaultsEdited = false
-            message = "已将 \(count) 笔账单的提醒同步为\(defaultsText)。"
+            pendingSync = (count, defaultsText)
             schedulePreferenceReconcile()
         } catch {
             message = "同步失败，账单提醒保持不变，请稍后重试。"
         }
+    }
+
+    private static let deliveryNotice = "部分提醒已到预定时间，但无法确认是否送达。请核对「待办」中的账单。"
+
+    static func syncResultText(count: Int, defaults: String, report: NotificationReconcileReport) -> String {
+        if report.failedOnlyForAuthorization { return "提醒设置已保存。通知未开启，暂时无法发送提醒。" }
+        if !report.isSuccessful { return "提醒设置已保存，但部分提醒未能更新。请重新安排提醒。" }
+        if report.isAtCapacity { return "提醒设置已保存。部分账单缺少到期提醒，请查看「需要处理」。" }
+        if report.unverifiedDeliveryCount > 0 { return "提醒设置已保存。\(deliveryNotice)" }
+        return "已将 \(count) 笔账单的提醒同步为\(defaults)。"
     }
 
     private func schedulePreferenceReconcile() {
@@ -600,7 +632,12 @@ struct ReminderSettingsView: View {
             ).reconcile()
             guard generation == updateGeneration else { return }
             latestReport = report
+            if notificationStatus != nil, let applied = pendingSync {
+                pendingSync = nil
+                message = Self.syncResultText(count: applied.count, defaults: applied.defaults, report: report)
+            }
             await refreshUpcoming()
+            guard generation == updateGeneration else { return }
             isUpdating = false
         }
     }

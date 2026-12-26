@@ -137,6 +137,62 @@ final class BillRulesTests: XCTestCase {
         XCTAssertEqual(calendar.component(.day, from: statement), 10)
     }
 
+    func testFutureDueDaysShareSlotsAcrossFrequenciesBeforeRepeatReminders() {
+        let weekly = (0..<5).map { _ in UUID() }
+        let monthly = (0..<4).map { _ in UUID() }
+        func day(_ value: Int) -> Date { Date(timeIntervalSinceReferenceDate: TimeInterval(value * 86_400)) }
+        func reminder(_ bill: UUID, _ value: Int, _ kind: ReminderKind = .preDue, _ suffix: String = "day.0") -> ReminderPlan {
+            ReminderPlan(billID: bill, kind: kind, identifier: "\(bill).\(suffix)", fireDate: day(value), title: "", body: "")
+        }
+        let currentReminders = [
+            reminder(monthly[0], 5, .fillAmount, "fill.0"), reminder(monthly[0], 6, .fillAmount, "fill.1"),
+            reminder(monthly[0], 17, .preDue, "day.3"), reminder(monthly[0], 21, .overdue, "od1.1"),
+            reminder(monthly[0], 22, .overdue, "od1.2")
+        ]
+        var plans = weekly.indices.map { reminder(weekly[$0], 2 + 7 * $0) }
+        plans += monthly.indices.map { reminder(monthly[$0], 20 + 30 * $0) }
+        plans += currentReminders
+        func select(_ candidates: [ReminderPlan], limit: Int) -> [ReminderPlan] {
+            NotificationPlanAllocator.select(
+                plans: candidates, limit: limit, nearTermCutoff: day(8),
+                deferredBillIDs: Set(weekly.dropFirst() + monthly.dropFirst()),
+                nextBillIDs: [weekly[1], monthly[1]],
+                futureDueRanks: [weekly[2]: 2, weekly[3]: 3, weekly[4]: 4, monthly[2]: 2, monthly[3]: 3],
+                nextPeriodCutoff: day(93)
+            )
+        }
+        let selected = select(plans, limit: 9)
+        XCTAssertEqual(Set(selected.filter(\.isDueDay).map(\.billID)), Set(weekly.prefix(3) + monthly.prefix(3)))
+        XCTAssertEqual(selected.filter { !$0.isDueDay }.map(\.identifier).sorted(),
+                       [currentReminders[0], currentReminders[2], currentReminders[3]].map(\.identifier).sorted())
+        for limit in 0...plans.count {
+            let picked = select(plans, limit: limit)
+            XCTAssertEqual(picked.count, limit)
+            XCTAssertEqual(Set(picked.map(\.identifier)).count, limit)
+            XCTAssertEqual(picked, select(plans.reversed(), limit: limit))
+        }
+    }
+
+    func testFarAnnualOverdueDoesNotDisplaceMonthlyDueDays() {
+        let monthly = (0..<4).map { _ in UUID() }
+        let annual = UUID()
+        func day(_ index: Int) -> Date { Date(timeIntervalSinceReferenceDate: TimeInterval(index * 86_400)) }
+        func reminder(_ id: UUID, _ index: Int, _ suffix: String = "day.0", _ kind: ReminderKind = .preDue) -> ReminderPlan {
+            ReminderPlan(billID: id, kind: kind, identifier: "\(id).\(suffix)", fireDate: day(index), title: "", body: "")
+        }
+        var plans = monthly.indices.map { reminder(monthly[$0], 20 + 30 * $0) }
+        plans += [
+            reminder(monthly[0], 5, "fill.0", .fillAmount), reminder(monthly[0], 17, "day.3"),
+            reminder(monthly[0], 21, "od1.1", .overdue), reminder(annual, 250),
+            reminder(annual, 247, "day.3"), reminder(annual, 251, "od1.1", .overdue)
+        ]
+        let selected = NotificationPlanAllocator.select(
+            plans: plans, limit: 9, nearTermCutoff: day(8), deferredBillIDs: Set(monthly.dropFirst()),
+            nextBillIDs: [monthly[1]], futureDueRanks: [monthly[2]: 2, monthly[3]: 3], nextPeriodCutoff: day(93)
+        )
+        XCTAssertEqual(Set(selected.map(\.identifier)), Set(plans.dropLast().map(\.identifier)))
+    }
+
     func testNextSevenDaysOutstandingIncludesTodayAndExcludesPending() {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = TimeZone(secondsFromGMT: 0)!

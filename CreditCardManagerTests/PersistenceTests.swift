@@ -760,6 +760,33 @@ final class PersistenceTests: XCTestCase {
     }
 
     @MainActor
+    func testV1UneditedPeriodUsesTheOriginalCalendarAcrossDaylightSavingTime() throws {
+        var sydney = gregorianUTC(), beijing = gregorianUTC()
+        sydney.timeZone = try XCTUnwrap(TimeZone(identifier: "Australia/Sydney"))
+        beijing.timeZone = BeijingTime.zone
+        let original = ymd(sydney, 2026, 10, 25)
+        var record = v1BillRecord(id: UUID(), dueDate: original, amount: 1000, paid: 0, title: "十月房租")
+        record.billingMonth = ymd(sydney, 2026, 10, 1)
+        let document = v1PlanDocument(planID: UUID(), startDate: original, interval: 1, bills: [record])
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let backup = try BillBackupService.decode(encoder.encode(document), systemTimeZone: beijing.timeZone)
+        XCTAssertEqual(backup.plans[0].bills[0].dueDate, ymd(beijing, 2026, 10, 25))
+        let db = try ModelContainer(for: CreditCard.self, Bill.self, BillPlan.self, PaymentRecord.self,
+                                    configurations: ModelConfiguration(isStoredInMemoryOnly: true))
+        let context = db.mainContext
+        let today = ymd(beijing, 2026, 10, 25)
+        let coordinator = BillPlanCoordinator(modelContext: context, calendar: beijing, now: { today },
+                                              systemTimeZone: beijing.timeZone)
+        for added in [2, 0] {
+            XCTAssertEqual(try BillBackupService.restore(backup, modelContext: context), added)
+            try coordinator.reconcile()
+            let dates = try context.fetch(FetchDescriptor<Bill>()).map(\.dueDate).sorted()
+            XCTAssertEqual(dates, try (0...12).map { try XCTUnwrap(beijing.date(byAdding: .month, value: $0, to: today)) })
+        }
+    }
+
+    @MainActor
     func testV1BackupRestoreIsIdempotent() throws {
         let cal = gregorianUTC()
         let container = try ModelContainer(

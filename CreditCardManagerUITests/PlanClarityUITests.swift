@@ -600,7 +600,10 @@ extension XCTestCase {
         picker.tap()
         XCTAssertTrue(app.buttons["1 号"].firstMatch.waitForExistence(timeout: 3), "应打开 1–31 号列表")
         let option = app.buttons["\(day) 号"].firstMatch
-        for _ in 0..<6 where !(option.exists && option.isHittable) { app.swipeUp() }
+        for _ in 0..<6 {
+            if option.exists && option.isHittable { break }
+            app.swipeUp()
+        }
         XCTAssertTrue(option.isHittable, "列表里应有 \(day) 号")
         option.tap()
         XCTAssertTrue(picker.waitForExistence(timeout: 3))
@@ -639,8 +642,14 @@ extension XCTestCase {
         }
         // 键盘弹出时列表还会跟着滚，先收起再判断。
         dismissKeyboardIfNeeded(in: app)
-        for _ in 0..<6 where !reachable() { app.swipeUp() }
-        for _ in 0..<8 where !reachable() { app.swipeDown() }
+        for _ in 0..<6 {
+            if reachable() { break }
+            app.swipeUp()
+        }
+        for _ in 0..<8 {
+            if reachable() { break }
+            app.swipeDown()
+        }
         XCTAssertTrue(reachable(), "表单里找不到 \(element.identifier)")
     }
 

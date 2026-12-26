@@ -728,11 +728,20 @@ struct OccurrenceReminderStatus {
     ) {
         let pending = upcoming.filter { $0.billID == snapshot.billID && $0.fireDate > now }
         next = pending.first
+        let expected = Self.dueTime(snapshot, calendar: calendar)
+        if let expected, expected <= now,
+           let retained = pending.first(where: {
+               $0.kind == .dueToday && calendar.isDate($0.fireDate, inSameDayAs: expected)
+           }) {
+            due = .scheduled(retained.fireDate)
+            overdueRemindersOff = false
+            return
+        }
         overdueRemindersOff = overdueFrequency.expectsNoReminder(
             dueDate: snapshot.dueDate, reminderHour: snapshot.reminderHour,
             reminderMinute: snapshot.reminderMinute, now: now, calendar: calendar
         )
-        guard let expected = Self.dueTime(snapshot, calendar: calendar) else {
+        guard let expected else {
             due = .missing
             return
         }

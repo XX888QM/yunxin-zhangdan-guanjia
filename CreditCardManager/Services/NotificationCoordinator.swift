@@ -352,8 +352,9 @@ struct BillPlanCoordinator {
     private func alignDays(plans: [BillPlan], bills: [Bill]) -> [() -> Void] {
         guard calendar.timeZone == BeijingTime.zone else { return [] }
         var restoreDays: [() -> Void] = []
-        func align(_ date: Date, from source: TimeZone, _ store: @escaping (Date) -> Void) {
-            let day = BeijingTime.day(date, from: source)
+        func align(_ date: Date, from source: TimeZone, manual: Bool = false, midnightOnly: Bool = false,
+                   _ store: @escaping (Date) -> Void) {
+            let day = BeijingTime.day(date, from: source, manualIn: manual ? systemTimeZone : nil, midnightOnly: midnightOnly)
             guard day != date else { return }
             restoreDays.append { store(date) }
             store(day)
@@ -366,12 +367,15 @@ struct BillPlanCoordinator {
         }
         for bill in bills {
             let source = BeijingTime.sourceZone(for: bill.billingMonth, fallback: systemTimeZone)
-            guard source != BeijingTime.zone else { continue }
+            let manualDate = bill.plan == nil || bill.dueDate != bill.scheduledDueDate
             align(bill.billingMonth, from: source) { bill.billingMonth = $0 }
-            align(bill.dueDate, from: source) { bill.dueDate = $0 }
-            align(bill.scheduledDueDate, from: source) { bill.scheduledDueDate = $0 }
+            align(bill.dueDate, from: source, manual: manualDate,
+                  midnightOnly: manualDate && bill.plan != nil && bill.isEdited) { bill.dueDate = $0 }
+            align(bill.scheduledDueDate, from: source, manual: bill.plan == nil) { bill.scheduledDueDate = $0 }
             for payment in bill.payments {
-                if let paidAt = payment.paidAt { align(paidAt, from: source) { payment.paidAt = $0 } }
+                if let paidAt = payment.paidAt {
+                    align(paidAt, from: source, manual: true, midnightOnly: payment.source == .manual) { payment.paidAt = $0 }
+                }
             }
         }
         return restoreDays
@@ -861,6 +865,14 @@ struct BillPlanCoordinator {
     private func syncProcessedBills(
         _ bills: [Bill], with plan: BillPlan, previous: PlanFieldSnapshot, from effectiveDate: Date
     ) throws {
+        if plan.recurrenceUnit == .none {
+            let matches = bills.filter { occupiesDate($0, plan.startDate) }
+            if matches.count > 1 || matches.contains(where: {
+                !$0.isOpen && !calendar.isDate($0.scheduledDueDate, inSameDayAs: plan.startDate)
+            }) {
+                throw ScheduleIntegrityError.conflictingSchedule
+            }
+        }
         let today = calendar.startOfDay(for: effectiveDate)
         let processed = bills.filter { !Self.isCleanFutureOccurrence($0, today: today, calendar: calendar) }
         let open = plan.recurrenceUnit == .none ? bills.filter(\.isOpen) : []

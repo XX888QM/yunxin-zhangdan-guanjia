@@ -159,7 +159,7 @@ struct NotificationReconcileReport: Sendable, Equatable {
         "近 \(Self.nearTermDays) 天内有 \(nearTermUncoveredBillCount) 笔账单暂未安排提醒或缺少到期当天提醒。请在「我的」→「通知」中查看。"
     }
     /// 已成功调用通知中心但仍有候选未进入待发队列，需向用户说明而非按完整成功处理。
-    var requiresAttention: Bool { !isSuccessful || isAtCapacity }
+    var requiresAttention: Bool { !isSuccessful || isAtCapacity || unverifiedDeliveryCount > 0 }
 }
 
 /// 「通知」页「待发送的提醒」的一行：哪笔账单、什么时候、哪种提醒。
@@ -371,6 +371,13 @@ final class NotificationScheduler: ObservableObject {
     private let capacityWarningPolicy: (Set<UUID>) -> Bool
     private var operationTail: Task<Void, Never>?
     private var clearGeneration = 0
+    private var operationGeneration = 0
+    private var pendingCancellations: [UUID: UUID] = [:]
+    private var lastDueRequests: [UUID: Date] = [:]
+    private static let unverifiedKey = "reminder.unverifiedDelivery"
+    @Published private(set) var hasUnverifiedDelivery: Bool {
+        didSet { warningDefaults?.set(hasUnverifiedDelivery, forKey: Self.unverifiedKey) }
+    }
     private static let lostSnoozeKey = "reminder.lostSnooze"
     private let warningDefaults: UserDefaults?
     @Published private(set) var lostSnooze: Bool {
@@ -379,6 +386,10 @@ final class NotificationScheduler: ObservableObject {
 
     func acknowledgeLostSnooze() {
         lostSnooze = false
+    }
+
+    func acknowledgeUnverifiedDelivery() {
+        hasUnverifiedDelivery = false
     }
 
     /// 不依赖下一次数据库读取。即使重排失败，收紧隐私后也不能留着旧正文。
@@ -436,6 +447,7 @@ final class NotificationScheduler: ObservableObject {
         self.preferencesProvider = preferencesProvider
         self.warningDefaults = warningDefaults
         self.lostSnooze = warningDefaults?.bool(forKey: Self.lostSnoozeKey) ?? false
+        self.hasUnverifiedDelivery = warningDefaults?.bool(forKey: Self.unverifiedKey) ?? false
         self.capacityWarningPolicy = capacityWarningPolicy
         Self.presentationDelegate.responseHandler = { [weak self] response in
             await self?.handle(response)
@@ -600,7 +612,8 @@ final class NotificationScheduler: ObservableObject {
         preferences: NotificationPreferences? = nil,
         includeOverdue: Bool = true,
         deferredKeeping existing: Set<String>? = nil,
-        asOf planningDate: Date? = nil
+        asOf planningDate: Date? = nil,
+        dueDayOverride: Date? = nil
     ) -> [ReminderPlan] {
         let prefs = preferences ?? preferencesProvider()
         guard snapshot.isReminderItem || snapshot.amountPending || snapshot.remainingAmount > 0 else { return [] }
@@ -620,7 +633,8 @@ final class NotificationScheduler: ObservableObject {
 
         // 无论用户选提前几天，应还日当天都固定提醒一次。
         for offset in Set(snapshot.reminderOffsets + [0]).sorted(by: >) {
-            guard let fireDate = calendar.date(byAdding: .day, value: -offset, to: dueAtTime),
+            let base = offset == 0 ? dueDayOverride ?? dueAtTime : dueAtTime
+            guard let fireDate = calendar.date(byAdding: .day, value: -offset, to: base),
                   fireDate > currentDate else { continue }
             let content = NotificationContentFormatter.content(
                 billName: snapshot.cardName,
@@ -928,11 +942,22 @@ final class NotificationScheduler: ObservableObject {
         _ snapshots: [BillReminderSnapshot],
         cleanupOnlyBillIDs: Set<UUID> = []
     ) async -> NotificationReconcileReport {
-        await enqueueMutation { [self] in
-            var report = await performReconcile(snapshots, cleanupOnlyBillIDs: cleanupOnlyBillIDs)
+        let requestedAt = now()
+        let cleanup = cleanupOnlyBillIDs.subtracting(snapshots.map(\.billID))
+        let token = beginCancellation(cleanup)
+        return await enqueueMutation { [self] in
+            defer { finishCancellation(cleanup, token: token) }
+            let snapshots = snapshots.filter { pendingCancellations[$0.billID] == nil }
+            var report = await performReconcile(snapshots, cleanupOnlyBillIDs: cleanup, requestedAt: requestedAt)
             let current = now()
             let cutoff = nearTermCutoff(at: current)
             let pending = await center.pendingRequests()
+            lastDueRequests = lastDueRequests.filter { calendar.isDate($0.value, inSameDayAs: current) && $0.value <= current }
+            for request in pending where request.identifier.hasSuffix(".day.0") {
+                if let id = Self.billID(fromIdentifier: request.identifier), let time = fireDate(of: request.trigger) {
+                    lastDueRequests[id] = time
+                }
+            }
             // 写入失败可能已回滚到旧时刻，不能拿原目标表充当实际待发结果。
             if !report.isSuccessful, !report.failedOnlyForAuthorization {
                 let actual = Dictionary(pending.compactMap { request -> (String, Date)? in
@@ -956,6 +981,7 @@ final class NotificationScheduler: ObservableObject {
             if let failure = await updateReopenReminder(before: Array(report.missingDueDays.values), pending: pending) {
                 report.failures.append(failure)
             }
+            if report.unverifiedDeliveryCount > 0 { hasUnverifiedDelivery = true }
             lastReconcileReport = report
             queueRevision &+= 1
             return report
@@ -965,6 +991,45 @@ final class NotificationScheduler: ObservableObject {
     private func nearTermCutoff(at date: Date) -> Date {
         calendar.date(byAdding: .day, value: NotificationReconcileReport.nearTermDays + 1,
                       to: calendar.startOfDay(for: date)) ?? date
+    }
+
+    private func dueDayOverrides(
+        _ snapshots: [BillReminderSnapshot], pending: [UNNotificationRequest],
+        requestedAt: Date, planningDate: Date
+    ) async -> (dates: [UUID: Date], unverified: Int) {
+        let pendingDays = Dictionary(pending.compactMap { request -> (UUID, Date)? in
+            guard request.identifier.hasSuffix(".day.0"), let id = Self.billID(fromIdentifier: request.identifier),
+                  let date = fireDate(of: request.trigger) else { return nil }
+            return (id, date)
+        }, uniquingKeysWith: max)
+        var overrides: [UUID: Date] = [:]
+        var elapsed: [UUID: Date] = [:]
+        for bill in snapshots {
+            guard let due = calendar.date(bySettingHour: bill.reminderHour, minute: bill.reminderMinute,
+                                          second: 0, of: bill.dueDate), due <= planningDate else { continue }
+            if let prior = pendingDays[bill.billID], prior > planningDate.addingTimeInterval(-3),
+               calendar.isDate(prior, inSameDayAs: due) {
+                overrides[bill.billID] = prior
+            } else if due > requestedAt, pendingDays[bill.billID] != due {
+                elapsed[bill.billID] = due
+            }
+        }
+        guard !elapsed.isEmpty else { return (overrides, 0) }
+        let delivered = Set(await center.deliveredIdentifiers())
+        let retry = Date(timeIntervalSinceReferenceDate: now().timeIntervalSinceReferenceDate.rounded(.up) + 1)
+        var unverified = 0
+        for (id, due) in elapsed {
+            guard pendingCancellations[id] == nil,
+                  !delivered.contains(Self.identifier(for: id, suffix: "day.0")) else { continue }
+            if let prior = lastDueRequests[id], calendar.isDate(prior, inSameDayAs: due), prior <= planningDate {
+                unverified += 1
+            } else if calendar.isDate(retry, inSameDayAs: due) {
+                overrides[id] = retry
+            } else {
+                unverified += 1
+            }
+        }
+        return (overrides, unverified)
     }
 
     private func updateReopenReminder(
@@ -989,7 +1054,8 @@ final class NotificationScheduler: ObservableObject {
         content.body = "打开后，后续账单的到期提醒会自动安排好。"
         content.sound = .default
         do {
-            try await center.add(UNNotificationRequest(identifier: id, content: content, trigger: trigger(at: reminderDate)))
+            let request = UNNotificationRequest(identifier: id, content: content, trigger: trigger(at: reminderDate))
+            guard try await addIfActive(request, for: nil) else { return nil }
             let confirmed = await center.pendingRequests().contains {
                 $0.identifier == id && fireDate(of: $0.trigger) == reminderDate
             }
@@ -1027,7 +1093,7 @@ final class NotificationScheduler: ObservableObject {
             )
             guard signature(of: updated) != signature(of: request) else { continue }
             do {
-                try await center.add(updated)
+                guard try await addIfActive(updated, for: bill.billID) else { continue }
                 updates[request.identifier] = (bill.billID, updated)
             } catch {
                 failures.append(NotificationReconcileFailure(
@@ -1038,7 +1104,7 @@ final class NotificationScheduler: ObservableObject {
         if !updates.isEmpty {
             let actual = await center.pendingRequests()
             for (id, (billID, expected)) in updates {
-                guard let date = fireDate(of: expected.trigger), date > now(),
+                guard pendingCancellations[billID] == nil, let date = fireDate(of: expected.trigger), date > now(),
                       !actual.contains(where: {
                           $0.identifier == id && fireDate(of: $0.trigger) == date && signature(of: $0) == signature(of: expected)
                       }) else { continue }
@@ -1052,7 +1118,8 @@ final class NotificationScheduler: ObservableObject {
 
     private func performReconcile(
         _ snapshots: [BillReminderSnapshot],
-        cleanupOnlyBillIDs: Set<UUID>
+        cleanupOnlyBillIDs: Set<UUID>,
+        requestedAt: Date
     ) async -> NotificationReconcileReport {
         let snapshotBillIDs = Set(snapshots.map(\.billID))
         // snapshots 优先：同一 billID 不得在本轮被 cleanup 删掉新安排
@@ -1061,13 +1128,7 @@ final class NotificationScheduler: ObservableObject {
         let paidSnoozes = Set(effectiveCleanup.map(Self.snoozeIdentifier(for:)))
         if !paidSnoozes.isEmpty { center.removePending(ids: Array(paidSnoozes)) }
         // 已入库的还清或跳过不会随通知回滚，任何退出路径都要清掉旧提醒。
-        defer {
-            for id in effectiveCleanup {
-                let ids = Self.allPossibleIdentifiers(for: id)
-                center.removePending(ids: ids)
-                center.removeDelivered(ids: ids)
-            }
-        }
+        defer { removeNotifications(for: effectiveCleanup) }
 
         let preferences = preferencesProvider()
         // 权限关闭时不改动仍需提醒的账单，保留用户重新开启通知后的可恢复请求；
@@ -1136,6 +1197,7 @@ final class NotificationScheduler: ObservableObject {
         pending.removeAll { $0.identifier == Self.reopenReminderIdentifier }
         let existing = pending.filter { $0.identifier.hasPrefix(Self.identifierPrefix) }
         let planningDate = now()
+        let overrides = await dueDayOverrides(snapshots, pending: existing, requestedAt: requestedAt, planningDate: planningDate)
         let firing = Dictionary(existing.compactMap { request -> (String, Date)? in
             guard let date = fireDate(of: request.trigger), abs(date.timeIntervalSince(planningDate)) < 3,
                   Self.privacySanitized(request, privacy: preferences.privacyMode) === request else { return nil }
@@ -1175,7 +1237,8 @@ final class NotificationScheduler: ObservableObject {
                 .flatMap { fireDate(of: $0.trigger) } ?? .distantPast
             var options = plans(for: snapshot, preferences: preferences,
                                 deferredKeeping: deferredBillIDs.contains(snapshot.billID) ? existingIDs : nil,
-                                asOf: justDue[snapshot.billID]?.addingTimeInterval(-0.001) ?? planningDate)
+                                asOf: justDue[snapshot.billID]?.addingTimeInterval(-0.001) ?? planningDate,
+                                dueDayOverride: overrides.dates[snapshot.billID])
             if !firing.isEmpty {
                 let prefix = Self.identifier(for: snapshot.billID, suffix: preferences.overdueFrequency.identifierToken + ".")
                 for (id, date) in firing where id.hasPrefix(prefix) {
@@ -1199,13 +1262,18 @@ final class NotificationScheduler: ObservableObject {
         }
         let dueDayBillIDs = Set(candidates.filter(\.isDueDay).map(\.billID))
         let nextPeriodCutoff = calendar.date(byAdding: .day, value: 93, to: currentDay) ?? currentDay
-        let nextBillIDs = Set(Dictionary(grouping: snapshots.filter {
+        var nextBillIDs = Set<UUID>()
+        var futureDueRanks: [UUID: Int] = [:]
+        for bills in Dictionary(grouping: snapshots.filter {
             $0.planID != nil && dueDayBillIDs.contains($0.billID)
-        }, by: \.planID).values.compactMap { bills in
-            bills.sorted {
+        }, by: \.planID).values where bills.count > 1 {
+            let ordered = bills.sorted {
                 ($0.dueDate, $0.billID.uuidString) < ($1.dueDate, $1.billID.uuidString)
-            }.dropFirst().first.flatMap { $0.dueDate < nextPeriodCutoff ? $0.billID : nil }
-        })
+            }
+            guard ordered[1].dueDate < nextPeriodCutoff else { continue }
+            nextBillIDs.insert(ordered[1].billID)
+            for (rank, bill) in ordered.enumerated().dropFirst(2) { futureDueRanks[bill.billID] = rank }
+        }
         let dueDates = snapshots.map(\.dueDate)
         // ponytail: 角标只在通知送达或打开 App 时更新；60 条配额外的提醒、以及按天/周计划尚未生成的
         // 后续账期，要等下一次送达/打开 App 才计入。月度计划基本不受影响。
@@ -1221,7 +1289,9 @@ final class NotificationScheduler: ObservableObject {
                 limit: max(0, NotificationPlanAllocator.defaultLimit - reservedPlanCount - nonBillPendingCount + mergedSlots),
                 nearTermCutoff: nearTermLimit,
                 deferredBillIDs: deferredBillIDs,
-                nextBillIDs: nextBillIDs
+                nextBillIDs: nextBillIDs,
+                futureDueRanks: futureDueRanks,
+                nextPeriodCutoff: nextPeriodCutoff
             )
             replacedSnoozes = Set(selectedFreshPlans.compactMap { matchingSnoozes[$0.identifier] })
             if replacedSnoozes.count >= mergedSlots { break }
@@ -1268,7 +1338,11 @@ final class NotificationScheduler: ObservableObject {
         var toUpsert: [ReminderPlan] = []
         for plan in selectedPlans {
             if let existingRequest = existingByID[plan.identifier],
-               signature(of: existingRequest) == signature(of: plan) || firing[plan.identifier] == plan.fireDate {
+               signature(of: existingRequest) == signature(of: plan)
+                || (firing[plan.identifier] == plan.fireDate &&
+                    (plan.fireDate <= planningDate || (!plan.isDueDay && existingRequest.content.title == plan.title &&
+                        existingRequest.content.body == plan.body &&
+                        existingRequest.content.categoryIdentifier == Self.categoryIdentifier(for: plan)))) {
                 report.unchangedCount += 1
             } else {
                 toUpsert.append(plan)
@@ -1330,6 +1404,7 @@ final class NotificationScheduler: ObservableObject {
                 let restoredPending = await center.pendingRequests()
                 let restoredIDs = Set(restoredPending.map(\.identifier))
                 for original in confirmedRemoved where !restoredIDs.contains(original.identifier) {
+                    if cancellationPending(for: original.identifier) { continue }
                     report.failures.append(NotificationReconcileFailure(
                         billID: Self.billID(fromIdentifier: original.identifier),
                         identifier: original.identifier,
@@ -1350,9 +1425,14 @@ final class NotificationScheduler: ObservableObject {
 
         // 按账单分组处理；失败账单完整回滚到修改前 pending
         let upsertByBill = Dictionary(grouping: toUpsert, by: \.billID)
-        let billOrder = upsertByBill.keys.sorted { $0.uuidString < $1.uuidString }
+        let urgent = Set(toUpsert.filter { $0.isDueDay && $0.fireDate.timeIntervalSince(planningDate) < 60 }.map(\.billID))
+        let billOrder = upsertByBill.keys.sorted {
+            if urgent.contains($0) != urgent.contains($1) { return urgent.contains($0) }
+            return $0.uuidString < $1.uuidString
+        }
         var failedBillIDs = failedPlanningBillIDs
         var committedUpsertIDs = Set<String>()
+        var adjustedTimes: [String: Date] = [:]
         var hasUpsertFailure = false
 
         for billID in billOrder {
@@ -1366,10 +1446,21 @@ final class NotificationScheduler: ObservableObject {
             var failedIdentifier: String?
             var failedMessage: String?
 
-            for plan in plansForBill {
+            for var plan in plansForBill {
+                guard pendingCancellations[billID] == nil else { break }
                 let isUpdate = originalIDs.contains(plan.identifier) || existingByID[plan.identifier] != nil
                 do {
-                    try await center.add(request(for: plan, privacy: preferences.privacyMode))
+                    if plan.isDueDay, plan.fireDate <= now() {
+                        if let old = existingByID[plan.identifier], fireDate(of: old.trigger) == plan.fireDate { continue }
+                        let delivered = await center.deliveredIdentifiers()
+                        guard !delivered.contains(plan.identifier) else { continue }
+                        let retry = Date(timeIntervalSinceReferenceDate: now().timeIntervalSinceReferenceDate.rounded(.up) + 1)
+                        guard calendar.isDate(retry, inSameDayAs: plan.fireDate) else { continue }
+                        plan.fireDate = retry
+                        adjustedTimes[plan.identifier] = retry
+                    }
+                    guard try await addIfActive(request(for: plan, privacy: preferences.privacyMode), for: billID) else { break }
+                    if plan.isDueDay { lastDueRequests[billID] = plan.fireDate }
                     if isUpdate {
                         billUpdated += 1
                         overwritten.insert(plan.identifier)
@@ -1421,16 +1512,19 @@ final class NotificationScheduler: ObservableObject {
         let pendingAfterUpsert = await center.pendingRequests()
         let confirmed = Dictionary(pendingAfterUpsert.map { ($0.identifier, $0) }, uniquingKeysWith: { _, last in last })
         let checkedAt = now()
-        let unconfirmed = selectedPlans.filter { plan in
-            guard !failedBillIDs.contains(plan.billID) else { return false }
-            guard let request = confirmed[plan.identifier] else { return true }
-            return committedUpsertIDs.contains(plan.identifier) && !confirms(request, for: plan)
+        let unconfirmed = selectedPlans.compactMap { original -> ReminderPlan? in
+            var plan = original
+            if let actual = adjustedTimes[plan.identifier] { plan.fireDate = actual }
+            guard !failedBillIDs.contains(plan.billID), pendingCancellations[plan.billID] == nil else { return nil }
+            guard let request = confirmed[plan.identifier] else { return plan }
+            if plan.isDueDay && plan.fireDate <= checkedAt { return plan }
+            return committedUpsertIDs.contains(plan.identifier) && !confirms(request, for: plan) ? plan : nil
         }
         // 待发请求可能在两次读取之间正常到点。不要因此撤回其它账单的新提醒。
         let elapsed = unconfirmed.filter { $0.fireDate <= checkedAt }
         let delivered = elapsed.isEmpty ? Set<String>() : Set(await center.deliveredIdentifiers())
         let unconfirmedFuture = unconfirmed.filter { $0.fireDate > checkedAt }
-        report.unverifiedDeliveryCount = elapsed.count { !delivered.contains($0.identifier) }
+        report.unverifiedDeliveryCount = overrides.unverified + elapsed.count { !delivered.contains($0.identifier) }
         for plan in unconfirmedFuture {
             report.failures.append(NotificationReconcileFailure(
                 billID: plan.billID,
@@ -1471,6 +1565,7 @@ final class NotificationScheduler: ObservableObject {
             let restoredIDs = Set(restoredPending.map(\.identifier))
             let expectedOriginalIDs = Set(capacityEvictions.map(\.identifier)).union(overwrittenIDs)
             for id in expectedOriginalIDs where !restoredIDs.contains(id) {
+                if cancellationPending(for: id) { continue }
                 report.failures.append(NotificationReconcileFailure(
                     billID: Self.billID(fromIdentifier: id),
                     identifier: id,
@@ -1524,9 +1619,11 @@ final class NotificationScheduler: ObservableObject {
 
     /// 恢复失败时，只有原请求不符合当前隐私设置才需撤下。
     private func restore(_ request: UNNotificationRequest, privacy: NotificationPrivacyMode) async throws {
+        let billID = Self.billID(fromIdentifier: request.identifier)
+            ?? (request.content.userInfo[Self.billIDUserInfoKey] as? String).flatMap(UUID.init(uuidString:))
         let sanitized = Self.privacySanitized(request, privacy: privacy)
         do {
-            try await center.add(sanitized)
+            _ = try await addIfActive(sanitized, for: billID)
         } catch {
             // 升级时旧请求没有隐私标记，当前 ID 可能已经换成了新版本的合规内容。
             if sanitized !== request,
@@ -1575,7 +1672,9 @@ final class NotificationScheduler: ObservableObject {
             let replacement = Self.privacySanitized(request, privacy: privacy)
             guard replacement !== request else { continue }
             do {
-                try await center.add(replacement)
+                let id = (request.content.userInfo[Self.billIDUserInfoKey] as? String).flatMap(UUID.init(uuidString:))
+                    ?? Self.billID(fromIdentifier: request.identifier)
+                guard try await addIfActive(replacement, for: id) else { continue }
                 rewritten[request.identifier] = replacement
             } catch {
                 center.removePending(ids: [request.identifier])
@@ -1588,6 +1687,7 @@ final class NotificationScheduler: ObservableObject {
         if !rewritten.isEmpty {
             let current = await center.pendingRequests()
             for safe in rewritten.values {
+                if cancellationPending(for: safe.identifier) { continue }
                 if let request = current.first(where: { $0.identifier == safe.identifier }) {
                     guard request.content.title != safe.content.title || request.content.body != safe.content.body else { continue }
                     center.removePending(ids: [request.identifier])
@@ -1607,14 +1707,68 @@ final class NotificationScheduler: ObservableObject {
         return failures
     }
 
-    @discardableResult
-    func cancel(billIDs: [UUID]) -> Task<Void, Never> {
-        let ids = billIDs.flatMap { Self.allPossibleIdentifiers(for: $0) }
-        center.removePending(ids: ids)
-        center.removeDelivered(ids: ids)
-        return enqueueMutation { [self] in
+    private func cancellationPending(for identifier: String) -> Bool {
+        let billID = identifier.hasPrefix(Self.snoozeIdentifierPrefix)
+            ? UUID(uuidString: String(identifier.dropFirst(Self.snoozeIdentifierPrefix.count)))
+            : Self.billID(fromIdentifier: identifier)
+        return cancellationPending(for: billID)
+    }
+
+    private func cancellationPending(for billID: UUID?) -> Bool {
+        return operationGeneration != clearGeneration || billID.map { pendingCancellations[$0] != nil } == true
+    }
+
+    private func addIfActive(_ request: UNNotificationRequest, for billID: UUID?) async throws -> Bool {
+        guard !cancellationPending(for: billID) else { return false }
+        do {
+            try await center.add(request)
+        } catch {
+            if cancellationPending(for: billID) { return false }
+            throw error
+        }
+        guard !cancellationPending(for: billID) else {
+            center.removePending(ids: [request.identifier])
+            center.removeDelivered(ids: [request.identifier])
+            return false
+        }
+        return true
+    }
+
+    private func removeNotifications(for billIDs: Set<UUID>) {
+        var remaining = billIDs[...]
+        while !remaining.isEmpty {
+            let batch = remaining.prefix(32)
+            let ids = batch.flatMap { Self.allPossibleIdentifiers(for: $0) }
             center.removePending(ids: ids)
             center.removeDelivered(ids: ids)
+            remaining = remaining[batch.endIndex...]
+        }
+    }
+
+    private func beginCancellation(_ billIDs: Set<UUID>) -> UUID {
+        let token = UUID()
+        for id in billIDs {
+            pendingCancellations[id] = token
+            lastDueRequests[id] = nil
+        }
+        removeNotifications(for: billIDs)
+        return token
+    }
+
+    private func finishCancellation(_ billIDs: Set<UUID>, token: UUID) {
+        for id in billIDs where pendingCancellations[id] == token {
+            pendingCancellations[id] = nil
+            lastDueRequests[id] = nil
+        }
+    }
+
+    @discardableResult
+    func cancel(billIDs: [UUID]) -> Task<Void, Never> {
+        let bills = Set(billIDs)
+        let token = beginCancellation(bills)
+        return enqueueMutation { [self] in
+            removeNotifications(for: bills)
+            finishCancellation(bills, token: token)
             queueRevision &+= 1
         }
     }
@@ -1627,6 +1781,8 @@ final class NotificationScheduler: ObservableObject {
         return enqueueMutation { [self] in
             if !missingDueDays.isEmpty { missingDueDays = [:] }
             if lostSnooze { lostSnooze = false }
+            if hasUnverifiedDelivery { hasUnverifiedDelivery = false }
+            lastDueRequests.removeAll()
             lastReconcileReport = nil
             center.removeAllPending()
             center.removeAllDelivered()
@@ -1639,8 +1795,10 @@ final class NotificationScheduler: ObservableObject {
         _ mutation: @escaping @MainActor @Sendable () async -> Output
     ) -> Task<Output, Never> {
         let predecessor = operationTail
+        let generation = clearGeneration
         let operation = Task { @MainActor in
             _ = await predecessor?.value
+            self.operationGeneration = generation
             return await mutation()
         }
         operationTail = Task { @MainActor in
@@ -1848,7 +2006,7 @@ final class NotificationScheduler: ObservableObject {
         )
         _ = await enqueueMutation { [self] in
             guard generation == clearGeneration else { return }
-            try? await center.add(request)
+            _ = try? await addIfActive(request, for: nil)
         }.value
     }
 
@@ -1896,7 +2054,7 @@ final class NotificationScheduler: ObservableObject {
                 return true
             }
             do {
-                try await center.add(request)
+                guard try await addIfActive(request, for: billID) else { return false }
                 queueRevision &+= 1
                 let pending = await center.pendingRequests()
                 let confirmed = pending.contains {

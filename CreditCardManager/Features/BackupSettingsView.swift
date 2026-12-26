@@ -256,6 +256,9 @@ struct BackupSettingsView: View {
 
     private static func skipDetails(_ summary: BillBackupService.RestoreSummary) -> String {
         var text = ""
+        if summary.hasUncertainDates {
+            text += "部分旧记录无法确定原时区，请核对还款日和还款记录。"
+        }
         if summary.existing > 0 { text += "跳过本机已有的 \(summary.existing) 条记录。" }
         if summary.differentSettings > 0 {
             text += "有 \(summary.differentSettings) 笔账单的设置与备份不同，保留本机设置。请核对还款安排和提醒时间。"

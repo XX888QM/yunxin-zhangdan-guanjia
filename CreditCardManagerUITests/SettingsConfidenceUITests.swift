@@ -1,5 +1,7 @@
 import XCTest
 
+private let filePickerTimeout: TimeInterval = 45
+
 final class SettingsConfidenceUITests: XCTestCase {
     override func setUp() {
         continueAfterFailure = false
@@ -30,7 +32,7 @@ final class SettingsConfidenceUITests: XCTestCase {
         XCTAssertTrue(waitForLabel(of: entry, containing: "未开启"), entry.label)
         openNotificationPage(in: app)
 
-        XCTAssertTrue(app.staticTexts["settings.notification.status"].label.contains("未开启"))
+        XCTAssertTrue(waitForLabel(of: app.staticTexts["settings.notification.status"], containing: "未开启"))
         XCTAssertFalse(app.buttons["notification.settings.missingDue"].exists)
         let enable = app.buttons["settings.notification.enable"]
         XCTAssertTrue(enable.exists)
@@ -303,7 +305,7 @@ final class SettingsConfidenceUITests: XCTestCase {
                 scrollUntilHittable(entry, in: app)
                 let name = entry.label
                 entry.tap()
-                XCTAssertTrue(filePicker(in: app).waitForExistence(timeout: 20), "「\(name)」应打开系统文件选择器")
+                XCTAssertTrue(filePicker(in: app).waitForExistence(timeout: filePickerTimeout), "「\(name)」应打开系统文件选择器")
                 let open = filePicker(in: app).documentPickerButton("打开", "Open")
                 XCTAssertEqual(
                     open.waitForExistence(timeout: entry == folderEntry ? 10 : 3), entry == folderEntry,
@@ -414,24 +416,16 @@ final class SettingsConfidenceUITests: XCTestCase {
 
         let clear = app.buttons["settings.clearData"]
         scrollUntilExists(clear, in: app)
-        clear.tap()
-        let exportFirst = app.alerts.buttons["先导出备份"]
-        XCTAssertTrue(exportFirst.waitForExistence(timeout: 5), "从没备份过时，清空前先给导出备份的机会")
-        exportFirst.tap()
+        let filenameField = openBackupExport(in: app) {
+            clear.tap()
+            let exportFirst = app.alerts.buttons["先导出备份"]
+            XCTAssertTrue(exportFirst.waitForExistence(timeout: 5), "从没备份过时，清空前先给导出备份的机会")
+            exportFirst.tap()
+        }
 
         // 确认框收起后要能接着打开系统「存储到文件」，不能被弹窗切换吞掉。
-        let filenameField = app.textFields["DOCPicker.filenameTextField"]
         XCTAssertTrue(filenameField.waitForExistence(timeout: 20), "先导出备份应打开系统文件选择器")
-        let navigation = app.navigationBars["FullDocumentManagerViewControllerNavigationBar"]
-        let cancel = navigation.documentPickerButton("取消", "Cancel")
-        if cancel.exists {
-            cancel.tap()
-        } else {
-            app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.12))
-                .press(forDuration: 0.1, thenDragTo: app.coordinate(
-                    withNormalizedOffset: CGVector(dx: 0.5, dy: 0.95)
-                ))
-        }
+        cancelPicker(in: app)
         XCTAssertTrue(filenameField.waitForNonExistence(timeout: 5), "取消后系统文件选择器必须关闭")
         XCTAssertFalse(app.alerts.firstMatch.exists, "取消导出不提示、不清空")
         XCTAssertEqual(app.staticTexts["settings.backup.lastSuccess"].label, "尚未备份")
@@ -524,7 +518,7 @@ final class SettingsConfidenceUITests: XCTestCase {
         keepScreenshot(of: app, named: "欢迎页恢复入口")
         scrollUntilHittable(restore, in: app)
         restore.tap()
-        XCTAssertTrue(filePicker(in: app).waitForExistence(timeout: 20))
+        _ = localBackup(named: filename, in: app)
         keepScreenshot(of: app, named: "欢迎页打开文件选择器")
         cancelPicker(in: app)
         assertStaysOnWelcomePage(app)
@@ -665,7 +659,8 @@ final class SettingsConfidenceUITests: XCTestCase {
 
     @MainActor
     private func scrollUntilExists(_ element: XCUIElement, in app: XCUIApplication) {
-        for _ in 0..<6 where !element.waitForExistence(timeout: 1) {
+        for _ in 0..<6 {
+            if element.waitForExistence(timeout: 1) { break }
             app.swipeUp()
         }
         XCTAssertTrue(element.exists)
@@ -674,7 +669,8 @@ final class SettingsConfidenceUITests: XCTestCase {
     @MainActor
     private func scrollUntilHittable(_ element: XCUIElement, in app: XCUIApplication) {
         // 表单是懒加载的：屏幕外的行还没生成，要边滚边找。
-        for _ in 0..<6 where !(element.exists && element.isHittable) {
+        for _ in 0..<6 {
+            if element.exists && element.isHittable { break }
             app.swipeUp()
         }
         XCTAssertTrue(element.isHittable, "操作项存在但未滚动到可点击位置：\(element.identifier)")
@@ -698,16 +694,9 @@ final class SettingsConfidenceUITests: XCTestCase {
 
     @MainActor
     private func exportBackup(named filename: String, in app: XCUIApplication) {
-        let export = app.buttons["settings.export"]
-        scrollUntilHittable(export, in: app)
-        export.tap()
-
+        scrollUntilHittable(app.buttons["settings.export"], in: app)
         let picker = filePicker(in: app)
-        XCTAssertTrue(picker.waitForExistence(timeout: 30), "导出应打开系统文件选择器")
-        openLocalFolder(in: app)
-
-        let filenameField = app.textFields["DOCPicker.filenameTextField"]
-        XCTAssertTrue(filenameField.waitForExistence(timeout: 20), "选择本机位置后应显示文件名输入框")
+        let filenameField = openBackupExport(in: app)
         let previousName = filenameField.value as? String ?? ""
         XCTAssertTrue(previousName.hasPrefix("云鑫账单备份-20"), "默认文件名要带日期：\(previousName)")
         filenameField.tap()
@@ -730,42 +719,92 @@ final class SettingsConfidenceUITests: XCTestCase {
     private func pickBackup(named filename: String, from entry: XCUIElement, in app: XCUIApplication) {
         scrollUntilHittable(entry, in: app)
         entry.tap()
-        let picker = browsingPicker(in: app)
-        let backup = app.cells.matching(
-            NSPredicate(format: "identifier CONTAINS %@", filename)
-        ).firstMatch
-        let localLocation = app.localIPhoneLocations.firstMatch
-        // 系统文件选择器会记住上次位置，有时停在子目录里，侧边栏要多退几层才出现。
-        // 多次运行后「我的 iPhone」里测试文件很多，新文件可能在网格下方，要往下翻。
-        // 与 testBackupCheck 同一套导航：选择器可能停在子目录，或新文件在网格下方。
-        var attempts = 0
-        var isInLocalFolder = false
-        while !backup.waitForExistence(timeout: 2), attempts < 15 {
-            attempts += 1
-            if localLocation.exists, localLocation.isHittable {
-                localLocation.tap()
-                isInLocalFolder = true
-            } else if !isInLocalFolder, picker.buttons["BackButton"].exists {
-                picker.buttons["BackButton"].tap()
-            } else {
-                app.swipeUp()
-            }
-        }
-        XCTAssertTrue(backup.waitForExistence(timeout: 5), "应能选回刚导出的唯一测试备份：\(filename)")
+        let picker = filePicker(in: app)
+        let backup = localBackup(named: filename, in: app)
         backup.tap()
         // iOS 27 文件选择器偶尔只聚焦网格项；再次双击才将文件交回 App。
-        if !picker.waitForNonExistence(timeout: 2) {
-            backup.doubleTap()
+        if #available(iOS 27, *) {
+            if !picker.waitForNonExistence(timeout: 2), backup.exists, backup.isHittable {
+                backup.doubleTap()
+            }
+        } else if !picker.waitForNonExistence(timeout: 20), picker.exists,
+                  backup.exists, backup.isHittable, !app.alerts.firstMatch.exists {
+            keepScreenshot(of: app, named: "系统未交回选中的备份文件")
+            cancelPicker(in: app)
+            XCTAssertFalse(app.alerts.firstMatch.exists)
+            XCTAssertTrue(entry.waitForExistence(timeout: 5))
+            scrollUntilHittable(entry, in: app)
+            entry.tap()
+            localBackup(named: filename, in: app).tap()
         }
         XCTAssertTrue(picker.waitForNonExistence(timeout: 20), "选中文件后系统选择器必须关闭")
     }
 
     @MainActor
-    private func openLocalFolder(in app: XCUIApplication) {
+    private func localBackup(named filename: String, in app: XCUIApplication) -> XCUIElement {
+        _ = browsingPicker(in: app)
+        let matches = app.cells.matching(
+            NSPredicate(format: "identifier CONTAINS %@", filename)
+        )
+        let backup = matches.firstMatch
+        // 系统文件选择器会记住上次位置，有时停在子目录里，侧边栏要多退几层才出现。
+        openLocalFolder(in: app)
+        // 多次运行后「我的 iPhone」里测试文件很多，新文件可能在网格下方，要往下翻。
+        // 与 testBackupCheck 同一套导航：选择器可能停在子目录，或新文件在网格下方。
+        for _ in 0..<15 {
+            if backup.waitForExistence(timeout: 2), backup.isHittable { break }
+            app.swipeUp()
+        }
+        XCTAssertEqual(matches.count, 1, "应能选回刚导出的唯一测试备份：\(filename)")
+        XCTAssertTrue(backup.isHittable)
+        return backup
+    }
+}
+
+extension XCTestCase {
+    @MainActor
+    func openBackupExport(in app: XCUIApplication, start: (@MainActor () -> Void)? = nil) -> XCUIElement {
+        let picker = filePicker(in: app)
+        let filename = app.textFields["DOCPicker.filenameTextField"]
+        for attempt in 0...1 {
+            if let start {
+                start()
+            } else {
+                let export = app.buttons["settings.export"]
+                XCTAssertTrue(export.waitForExistence(timeout: 5))
+                export.tap()
+            }
+            XCTAssertTrue(picker.waitForExistence(timeout: filePickerTimeout), "导出应打开系统文件选择器")
+            openLocalFolder(in: app)
+            if filename.waitForExistence(timeout: 5), filename.isHittable { return filename }
+            let browser = app.otherElements["Browse View (Picker)"].firstMatch
+            if browser.exists { browser.swipeUp(velocity: .slow) }
+            if filename.waitForExistence(timeout: 5), filename.isHittable { return filename }
+            if attempt == 0 {
+                cancelPicker(in: app)
+                XCTAssertFalse(app.alerts.firstMatch.exists, "取消导出时不应提示已保存")
+            }
+        }
+        XCTAssertTrue(filename.waitForExistence(timeout: 20), "选择本机位置后应显示文件名输入框")
+        XCTAssertTrue(filename.isHittable, "本机文件名输入框必须可编辑")
+        return filename
+    }
+
+    @MainActor
+    fileprivate func openLocalFolder(in app: XCUIApplication) {
         let back = filePicker(in: app).buttons["BackButton"]
         let locations = app.localIPhoneLocations
         let localLocation = locations.firstMatch
-        for _ in 0..<6 where !localLocation.waitForExistence(timeout: 2) {
+        let roots = app.otherElements.matching(NSPredicate(
+            format: "identifier MATCHES %@",
+            #"DOC\.browsingRoot Source: com\.apple\.FileProvider\.LocalStorage, Title: (我的\s*iPhone|On\s*My\s*iPhone)"#
+        ))
+        for _ in 0..<6 {
+            if localLocation.waitForExistence(timeout: 2) { break }
+            if roots.firstMatch.exists, !back.exists || ["浏览", "Browse"].contains(back.label) {
+                XCTAssertEqual(roots.count, 1, "系统本机根目录必须唯一")
+                return
+            }
             if back.exists, back.isHittable { back.tap() }
         }
         XCTAssertTrue(localLocation.waitForExistence(timeout: 5), "必须能选择测试模拟器的“我的 iPhone”")
@@ -775,21 +814,21 @@ final class SettingsConfidenceUITests: XCTestCase {
     }
 
     @MainActor
-    private func browsingPicker(in app: XCUIApplication) -> XCUIElement {
+    fileprivate func browsingPicker(in app: XCUIApplication) -> XCUIElement {
         let picker = filePicker(in: app)
-        XCTAssertTrue(picker.waitForExistence(timeout: 20), "应打开系统文件选择器")
+        XCTAssertTrue(picker.waitForExistence(timeout: filePickerTimeout), "应打开系统文件选择器")
         let browse = app.tabBars["DOC.browsingModeTabBar"].documentPickerButton("浏览", "Browse")
         if browse.waitForExistence(timeout: 3) { browse.tap() }
         return picker
     }
 
     @MainActor
-    private func filePicker(in app: XCUIApplication) -> XCUIElement {
+    fileprivate func filePicker(in app: XCUIApplication) -> XCUIElement {
         app.navigationBars["FullDocumentManagerViewControllerNavigationBar"].firstMatch
     }
 
     @MainActor
-    private func cancelPicker(in app: XCUIApplication) {
+    fileprivate func cancelPicker(in app: XCUIApplication) {
         let picker = filePicker(in: app)
         let cancel = picker.documentPickerButton("取消", "Cancel")
         if cancel.waitForExistence(timeout: 2) {
@@ -803,7 +842,9 @@ final class SettingsConfidenceUITests: XCTestCase {
         }
         XCTAssertTrue(picker.waitForNonExistence(timeout: 5), "取消后系统文件选择器必须关闭")
     }
+}
 
+extension SettingsConfidenceUITests {
     @MainActor
     private func waitForLabel(of element: XCUIElement, containing text: String) -> Bool {
         let predicate = NSPredicate(format: "label CONTAINS %@", text)

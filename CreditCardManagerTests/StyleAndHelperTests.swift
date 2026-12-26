@@ -172,6 +172,56 @@ final class StyleAndHelperTests: XCTestCase {
         XCTAssertEqual(line([overdue], at: due)?.text.contains("明日 12:00 逾期提醒"), true)
     }
 
+    @MainActor
+    func testTodayShowsTheRetainedDueReminderOnlyAfterTheNewTimeHasPassed() {
+        let noon = date(2026, 12, 26)
+        let morning = noon.addingTimeInterval(-3 * 3600)
+        let evening = noon.addingTimeInterval(7 * 3600)
+        let id = UUID()
+        let bill = BillReminderSnapshot(billID: id, cardName: "房租", dueDate: noon, remainingAmount: 100, reminderHour: 9)
+        let retained = UpcomingBillReminder(billID: id, fireDate: evening, kind: .dueToday)
+        let early = UpcomingBillReminder(billID: id, fireDate: noon.addingTimeInterval(3600), kind: .snoozed)
+        func status(at now: Date, queue: [UpcomingBillReminder]) -> OccurrenceReminderStatus {
+            OccurrenceReminderStatus(snapshot: bill, upcoming: queue, overdueFrequency: .off, now: now, calendar: calendar)
+        }
+        let current = status(at: noon, queue: [early, retained])
+        XCTAssertEqual(current.due, .scheduled(evening))
+        XCTAssertEqual(current.next, early)
+        XCTAssertFalse(current.overdueRemindersOff)
+        XCTAssertEqual(status(at: morning.addingTimeInterval(-1), queue: [retained]).due, .missing)
+        XCTAssertEqual(status(at: morning, queue: [retained]).due, .scheduled(evening))
+        XCTAssertEqual(status(at: evening, queue: [retained]).due, .passed)
+        let unrelated = [
+            early, UpcomingBillReminder(billID: id, fireDate: evening, kind: .preDue),
+            UpcomingBillReminder(billID: id, fireDate: evening, kind: .overdue),
+            UpcomingBillReminder(billID: id, fireDate: evening.addingTimeInterval(86400), kind: .dueToday),
+            UpcomingBillReminder(billID: UUID(), fireDate: evening, kind: .dueToday)
+        ]
+        XCTAssertEqual(status(at: noon, queue: unrelated).due, .passed)
+        let home = HomeReminderLine(snapshot: bill, authorization: .authorized, alerts: .enabled,
+                                    upcoming: [early, retained], frequency: .off, now: noon, calendar: calendar)
+        XCTAssertEqual(home?.text, "到期当天 19:00 已安排提醒")
+        XCTAssertEqual(home?.warning, false)
+    }
+
+    @MainActor
+    func testDefaultReminderSyncExplainsFailuresAndUnconfirmedDelivery() {
+        var report = NotificationReconcileReport()
+        func message() -> String {
+            ReminderSettingsView.syncResultText(count: 2, defaults: "提前1天 09:00", report: report)
+        }
+        XCTAssertTrue(message().contains("已将 2 笔账单的提醒同步为提前1天"))
+        report.unverifiedDeliveryCount = 1
+        XCTAssertTrue(message().contains("无法确认是否送达"))
+        XCTAssertTrue(message().contains("待办"))
+        report.nearTermUncoveredBillIDs = [UUID()]
+        XCTAssertTrue(message().contains("缺少到期提醒"))
+        report.failures = [.init(billID: nil, identifier: nil, stage: .add, message: "未写入")]
+        XCTAssertTrue(message().contains("重新安排提醒"))
+        report.failures = [.init(billID: nil, identifier: nil, stage: .authorization, message: "未授权")]
+        XCTAssertTrue(message().contains("通知未开启"))
+    }
+
     func testCurrencyUsesThousandsSeparatorAndCentsOnlyWhenNeeded() {
         XCTAssertEqual(AppFormat.currency(3280), "¥3,280")
         XCTAssertEqual(AppFormat.currency(Decimal(string: "3280.5")!), "¥3,280.50")

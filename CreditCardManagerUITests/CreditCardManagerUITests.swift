@@ -1012,11 +1012,7 @@ final class CreditCardManagerUITests: XCTestCase {
         let backup = app.buttons["settings.backup"]
         XCTAssertTrue(backup.waitForExistence(timeout: 5))
         backup.tap()
-        let export = app.buttons["settings.export"]
-        XCTAssertTrue(export.waitForExistence(timeout: 5))
-        export.tap()
-        let filename = app.textFields["DOCPicker.filenameTextField"]
-        XCTAssertTrue(filename.waitForExistence(timeout: 10))
+        let filename = openBackupExport(in: app)
         filename.tap()
 
         leaveAndReturn(to: app)

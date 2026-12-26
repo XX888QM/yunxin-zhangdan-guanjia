@@ -82,6 +82,7 @@ enum BillTextParser {
         let statementDate = date(.statementDate, anchor: months.first)
         let dueDate = date(.dueDate, anchor: statementDate ?? months.first)
         let hasDateConflict = months.count > 1 || monthHints.count != parsedMonths.count
+            || containsUnrelatedDate(in: normalized)
             || (statementDate == nil && collector.dateFields.contains(.statementDate))
             || (dueDate == nil && collector.dateFields.contains(.dueDate))
         return ParsedBillText(
@@ -115,7 +116,7 @@ enum BillTextParser {
         (.minimumPayment, ["最低还款额", "最低还款金额", "最低应还款额", "最低应还款", "最低应还", "最低还款"]),
         (.dueDate, [
             "到期还款日期", "到期还款日", "最后还款日期", "最后还款日", "最迟还款日", "还款截止日", "还款到期日",
-            "还款日期", "还款日", "到期日",
+            "还款日期", "还款日", "到期日", "本期应还款日", "当期应还款日", "本月应还款日", "应还款日",
         ]),
         (.statementDate, ["本期账单日", "账单日期", "账单日", "出账日期", "出账日"]),
         (.ignored, [
@@ -180,7 +181,18 @@ enum BillTextParser {
     private static let dueSuffix = regex("(?<!\\d)(?:" + fullDatePattern + "|" + monthDayPattern + "|" + shortDatePattern
         + ") ?(?:之前|前)? ?(?:完成)?(?:到期(?!还款日)|还款|还清)(?!日)")
     private static let paymentInstruction = regex(#"(?:请(?:您)?(?:务必|最迟|及时)?|须|应当?|务必|最迟)[于在][ \t:]*$"#)
-    private static let excludedInstruction = regex(#"(?:下(?:一)?期|下个?月|次月|无需|无须|不需|不须|不用|不必|已取消)[ \t,:\n]*[^,。;!?\n]*$"#)
+    private static let otherPeriod = #"下一?期|下(?:一个|个)?账期|下个?月|次月|首期|第(?:一|1)期|延期|延后|展期"#
+        + #"|(?:申请|办理|选择)(?:账单)?分期|分期(?=后|首笔|还款日|(?:申请)?(?:已)?(?:成功|通过|获批))"#
+    private static let dateContext = regex(
+        #"(?<boundary>[。;!?])|(?<condition>(?:若|如果|如)(?=[^,。;!?]*(?:分期|延期|延后|展期)))|"#
+        + #"(?<negative>(?:未|没有)(?:申请|办理|选择)(?:账单)?(?:分期|延期|延后|展期))|"#
+        + #"(?<current>(?:本期|当期|本月)(?!应还款日)(?:应还(?:款额|金额|总额|款)?|待还(?:金额)?|账单金额))|"#
+        + "(?<other>" + otherPeriod + #"|(?:无需|无须|不需|不须|不用|不必)(?!理会|回复|关注)|已取消)|"#
+        + labelTable.filter { $0.0.isDate }.flatMap(\.1).joined(separator: "|") + "|" + dueSuffix.pattern
+    )
+    private static let otherPeriodAnnotation = regex(
+        "(?:" + dueSuffix.pattern + "|" + anyDate.pattern + #")\s*[\[(【]\s*(?:"# + otherPeriod + ")"
+    )
     private static let marketingPrefix = regex(#"(?:活动|优惠|积分|券|红包|权益|奖励)[^,。;!?\n]*$|(?:卡片?|额度|免息期)(?:将?于)? ?$"#)
     private static let cardLabelled = regex(#"(?:卡号后四位|卡号末四位|末四位|末4位|后四位|后4位|尾号|尾数)(?:为|是|:| )*(\d{4})(?!\d)"#)
     private static let cardMasked = regex(#"[*xX•·]{2,} ?(\d{4})(?!\d)"#)
@@ -462,15 +474,35 @@ enum BillTextParser {
         return rest.allSatisfy { " \t:()[]【】".contains($0) }
     }
 
+    private static func containsUnrelatedDate(in text: String) -> Bool {
+        let range = NSRange(text.startIndex..., in: text)
+        enum Scope { case current, other, conditional }
+        var scope = Scope.current
+        for match in dateContext.matches(in: text, range: range) {
+            if match.range(withName: "boundary").location != NSNotFound {
+                scope = .current
+            } else if match.range(withName: "condition").location != NSNotFound {
+                scope = .conditional
+            } else if match.range(withName: "negative").location != NSNotFound {
+                continue
+            } else if let current = Range(match.range(withName: "current"), in: text) {
+                if scope == .other, case .value(.amount)? = leadingToken(String(text[current.upperBound...]), isDate: false) {
+                    scope = .current
+                }
+            } else if match.range(withName: "other").location != NSNotFound {
+                if scope != .conditional { scope = .other }
+            } else if scope != .current {
+                return true
+            }
+        }
+        return otherPeriodAnnotation.firstMatch(in: text, range: range) != nil
+    }
+
     /// 「11月25日前还款」「2026年11月25日到期」这类日期在前、动词在后的到期日，优先级低于显式标签。
     private static func collectDueDateSuffixes(in text: String, into collector: inout Collector) {
         for match in dueSuffix.matches(in: text, range: NSRange(text.startIndex..., in: text)) {
             guard let range = Range(match.range, in: text) else { continue }
             let prefix = text[..<range.lowerBound]
-            if excludedInstruction.firstMatch(in: text, range: NSRange(prefix.startIndex..<prefix.endIndex, in: text)) != nil {
-                collector.dateFields.insert(.dueDate)
-                continue
-            }
             if text[range].hasSuffix("到期") {
                 guard marketingPrefix.firstMatch(in: text, range: NSRange(prefix.startIndex..<prefix.endIndex, in: text)) == nil else { continue }
             } else if !text[range].contains("前"),

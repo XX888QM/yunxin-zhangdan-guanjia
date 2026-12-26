@@ -1935,6 +1935,91 @@ final class OccurrenceTests: XCTestCase {
     }
 
     @MainActor
+    func testOneTimeConflictWithMovedHistoryCannotRemoveAnUnpaidBill() throws {
+        let start = date(2026, 11, 25)
+        let today = date(2026, 12, 12)
+        let next = date(2026, 12, 25)
+        for (paid, skip, day) in [(100, false, 25), (30, false, 25), (0, true, 25), (0, false, 25), (100, false, 24)] {
+            let (container, plan) = try makePlan(start: start)
+            let context = container.mainContext
+            plan.fixedAmount = 100
+            let coordinator = BillPlanCoordinator(modelContext: context, calendar: calendar, now: { today })
+            try coordinator.reconcile()
+            let original = try bills(for: plan, in: context)
+            let ids = original.map(\.id)
+            let history = try XCTUnwrap(original.first)
+            if paid > 0 {
+                try PaymentRecordCoordinator(modelContext: context, calendar: calendar, now: { today })
+                    .add(to: history, amount: Decimal(paid), paidAt: start)
+            }
+            let moved = date(2026, 12, day)
+            try BillEditTransaction.perform(bill: history, modelContext: context) {
+                history.dueDate = moved
+                history.isEdited = true
+                history.isSkipped = skip
+            }
+            let payments = history.payments.map(\.id)
+            XCTAssertThrowsError(try coordinator.replaceFutureInstances(for: plan, from: today, applyFields: {
+                $0.recurrenceUnit = .none
+                $0.startDate = moved
+                $0.fixedAmount = 350
+            }, save: { XCTFail("日期冲突时不得保存") })) { error in
+                guard case ScheduleIntegrityError.conflictingSchedule = error else { return XCTFail("意外错误：\(error)") }
+            }
+            XCTAssertEqual(plan.recurrenceUnit, .month)
+            XCTAssertEqual(plan.startDate, start)
+            XCTAssertEqual(plan.fixedAmount, 100)
+            XCTAssertEqual(try bills(for: plan, in: context).map(\.id), ids)
+            try coordinator.reconcile()
+            try context.save()
+            let reopened = ModelContext(container)
+            let rows = try bills(for: plan, in: reopened)
+            XCTAssertEqual(rows.map(\.id), ids)
+            let saved = try XCTUnwrap(rows.first)
+            XCTAssertEqual(saved.scheduledDueDate, start)
+            XCTAssertEqual(saved.dueDate, moved)
+            XCTAssertEqual(saved.isSkipped, skip)
+            XCTAssertEqual(saved.paidAmount, Decimal(paid))
+            XCTAssertEqual(saved.payments.map(\.id), payments)
+            let unpaid = try XCTUnwrap(rows.dropFirst().first)
+            XCTAssertEqual(unpaid.dueDate, next)
+            XCTAssertEqual(unpaid.amount, 100)
+            XCTAssertTrue(unpaid.isOpen)
+        }
+    }
+
+    @MainActor
+    func testOneTimeKeepsTheUnpaidBillWhenMovedHistoryFallsOnAnotherDay() throws {
+        let start = date(2026, 11, 25)
+        let today = date(2026, 12, 12)
+        let chosen = date(2026, 12, 25)
+        let (container, plan) = try makePlan(start: start)
+        let context = container.mainContext
+        let coordinator = BillPlanCoordinator(modelContext: context, calendar: calendar, now: { today })
+        plan.fixedAmount = 100
+        try coordinator.reconcile()
+        let original = try bills(for: plan, in: context)
+        let history = try XCTUnwrap(original.first)
+        let ids = original.prefix(2).map(\.id)
+        try PaymentRecordCoordinator(modelContext: context, calendar: calendar, now: { today })
+            .add(to: history, amount: 100, paidAt: start)
+        history.dueDate = date(2026, 12, 24)
+        history.isEdited = true
+        try context.save()
+        let removed = try coordinator.replaceFutureInstances(for: plan, from: today) {
+            $0.recurrenceUnit = .none
+            $0.startDate = chosen
+            $0.fixedAmount = 350
+        }
+        try coordinator.reconcile()
+        let rows = try bills(for: plan, in: context)
+        XCTAssertTrue(removed.isDisjoint(with: ids))
+        XCTAssertEqual(rows.map(\.id), ids)
+        XCTAssertEqual(rows.map(\.amount), [100, 350])
+        XCTAssertEqual(rows.filter(\.isOpen).map(\.dueDate), [chosen])
+    }
+
+    @MainActor
     func testSwitchingToOneTimeKeepsHandledBillInsteadOfItsCleanDuplicate() throws {
         let today = date(2026, 12, 12)
         let chosen = date(2026, 12, 25)
