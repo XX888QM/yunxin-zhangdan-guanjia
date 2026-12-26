@@ -40,7 +40,7 @@ TOOLS="$ROOT/Scripts/pbxproj_tools.py"
 XCODEGEN="${XCODEGEN:-xcodegen}"
 DERIVED_DATA="${DERIVED_DATA:-.ci-derived-data}"
 EXPECT_XCODEGEN="2.45.4"
-EXPECT_XCODE="27.3"
+EXPECT_XCODE="${EXPECT_XCODE:-27.3}"
 SMOKE_UI_TESTS="${SMOKE_UI_TESTS:-\
 CreditCardManagerUITests/CreditCardManagerUITests/testDashboardShowsTotalsAndPendingAmountWithoutCategoryFilters \
 CreditCardManagerUITests/CreditCardManagerUITests/testDashboardShowsMultipleOccurrencesOfSamePlan}"
@@ -71,11 +71,11 @@ fi
 # 1. 版本硬断言
 step "1/9 版本断言"
 XG_VER="$("$XCODEGEN" --version 2>&1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)"
-[[ "$XG_VER" == "$EXPECT_XCODEGEN" ]] || fail "XcodeGen 版本必须 $EXPECT_XCODEGEN（当前 ${XG_VER:-未知}）"
+[[ "$XG_VER" == "$EXPECT_XCODEGEN" ]] || fail "XcodeGen 版本必须 ${EXPECT_XCODEGEN}（当前 ${XG_VER:-未知}）"
 ok "XcodeGen $XG_VER"
 if [[ "$MODE" != "static" ]]; then
   XC_VER="$(xcodebuild -version 2>/dev/null | awk 'NR==1{print $2}' || true)"
-  [[ "$XC_VER" == "$EXPECT_XCODE" ]] || fail "Xcode 版本必须 $EXPECT_XCODE（当前 ${XC_VER:-未安装}）"
+  [[ "$XC_VER" == "$EXPECT_XCODE" ]] || fail "Xcode 版本必须 ${EXPECT_XCODE}（当前 ${XC_VER:-未安装}）"
   ok "Xcode $XC_VER"
 fi
 
