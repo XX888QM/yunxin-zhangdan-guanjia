@@ -425,14 +425,15 @@ enum BillBackupService {
             if let index = bill.occurrenceIndex, let reserved = transitionDates[plan.id]?[index], reserved != scheduled {
                 return true
             }
-            if let index = bill.occurrenceIndex, index >= plan.scheduleBaseIndex,
+            let baseIndex = plan.scheduleBaseIndex
+            if let index = bill.occurrenceIndex, index >= baseIndex,
                index < (plan.occurrenceLimit ?? Int.max),
-               plan.recurrenceUnit != .none || index == plan.scheduleBaseIndex {
+               plan.recurrenceUnit != .none || index == baseIndex {
                 let rule = plan.recurrenceRule
                 guard let first = RecurrenceCalculator.firstOccurrenceIndex(
                     rule: rule, onOrAfter: max(rule.startDate, plan.scheduleEffectiveDate), calendar: calendar
                 ), let expected = RecurrenceCalculator.occurrence(
-                    rule: rule, index: first + (index - plan.scheduleBaseIndex), calendar: calendar
+                    rule: rule, index: first + (index - baseIndex), calendar: calendar
                 ), calendar.isDate(expected.scheduledDate, inSameDayAs: scheduled) else { return true }
             }
             return conflicts(on: day) || (day != scheduled && conflicts(on: scheduled))
