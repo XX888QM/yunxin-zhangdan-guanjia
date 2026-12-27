@@ -148,8 +148,17 @@ if best:
   DEST_SIM="platform=iOS Simulator,id=$SIM_ID"   # 用设备 id，避免同名歧义
   printf '使用模拟器：%s（%s）\n' "$SIM_LABEL" "$SIM_ID"
   rm -rf "$DERIVED_DATA"
+  RESULTS_DIR="$DERIVED_DATA/results"
+  mkdir -p "$RESULTS_DIR"
 
-  step "3/9 Debug Simulator build"
+  step "3/9 Release 无签名构建"
+  xcodebuild build -quiet -project "$PROJECT" -scheme "$SCHEME" -configuration Release \
+    -destination "generic/platform=iOS" -derivedDataPath "$DERIVED_DATA" \
+    -resultBundlePath "$RESULTS_DIR/release.xcresult" \
+    CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO
+  ok "Release 无签名构建成功"
+
+  step "4/9 Debug Simulator build"
   xcodebuild build -project "$PROJECT" -scheme "$SCHEME" \
     -destination "generic/platform=iOS Simulator" \
     -derivedDataPath "$DERIVED_DATA" | tail -2
@@ -157,8 +166,6 @@ if best:
 
   # 测试实时输出每个用例结果，单个用例超时即失败，结果包留给 CI 上传；
   # 否则卡住的用例只会表现为整个 job 超时取消，看不到是哪一项。
-  RESULTS_DIR="$DERIVED_DATA/results"
-  mkdir -p "$RESULTS_DIR"
   run_tests() {
     local name="$1"; shift
     xcodebuild test -project "$PROJECT" -scheme "$SCHEME" \
@@ -168,29 +175,23 @@ if best:
       "$@" | awk '/Test Case .* (passed|failed|skipped)|error:|Failing tests|TEST (SUCCEEDED|FAILED)|Executed [0-9]+ test/ { print; fflush() }'
   }
 
-  step "4/9 全部单元测试"
+  step "5/9 全部单元测试"
   run_tests unit -only-testing:CreditCardManagerTests
   ok "单元测试通过"
 
   if [[ "$MODE" == "smoke" ]]; then
-    step "5/9 UI Smoke 测试"
+    step "6/9 UI Smoke 测试"
     UI_ARGS=()
     for t in $SMOKE_UI_TESTS; do UI_ARGS+=("-only-testing:$t"); done
     run_tests ui-smoke "${UI_ARGS[@]}"
     ok "UI Smoke 测试通过"
   else
-    step "5/9 全部 UI 测试"
+    step "6/9 全部 UI 测试"
     run_tests ui \
       -retry-tests-on-failure -test-iterations 3 -test-repetition-relaunch-enabled YES \
       -only-testing:CreditCardManagerUITests
     ok "全部 UI 测试通过"
   fi
-
-  step "6/9 Release 无签名构建"
-  xcodebuild build -project "$PROJECT" -scheme "$SCHEME" -configuration Release \
-    -destination "generic/platform=iOS" -derivedDataPath "$DERIVED_DATA" \
-    CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO | tail -2
-  ok "Release 无签名构建成功"
 else
   step "3-6/9 跳过 xcodebuild 步骤（--static-only）"
 fi
