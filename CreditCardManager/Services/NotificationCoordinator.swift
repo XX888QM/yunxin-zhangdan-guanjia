@@ -273,7 +273,7 @@ struct BillPlanCoordinator {
         }
     }
 
-    private func generateMissingOccurrences(plans: [BillPlan], existing: [Bill], undo: inout [() -> Void]) throws -> Bool {
+    private func generateMissingOccurrences(plans: [BillPlan], existing: [Bill], undo: inout [@MainActor () -> Void]) throws -> Bool {
         // 一次按 planID 分组，避免每个计划各自 filter 全部账单（O(P×B)）——账期历史增长后前台会卡。
         var billsByPlan: [UUID: [Bill]] = [:]
         for bill in existing {
@@ -349,11 +349,12 @@ struct BillPlanCoordinator {
         return changed
     }
 
-    private func alignDays(plans: [BillPlan], bills: [Bill]) -> [() -> Void] {
+    private func alignDays(plans: [BillPlan], bills: [Bill]) -> [@MainActor () -> Void] {
         guard calendar.timeZone == BeijingTime.zone else { return [] }
-        var restoreDays: [() -> Void] = []
+        var restoreDays: [@MainActor () -> Void] = []
+        @MainActor
         func align(_ date: Date, from source: TimeZone, manual: Bool = false, midnightOnly: Bool = false,
-                   _ store: @escaping (Date) -> Void) {
+                   _ store: @escaping @MainActor (Date) -> Void) {
             let day = BeijingTime.day(date, from: source, manualIn: manual ? systemTimeZone : nil, midnightOnly: midnightOnly)
             guard day != date else { return }
             restoreDays.append { store(date) }
