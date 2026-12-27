@@ -17,8 +17,15 @@ jobs:
   # 托管 macOS 26 镜像包含 Xcode 26.6 和 iOS Simulator；完整任务始终运行，
   # 因此工作流成功代表构建、全部单元/UI 测试、Release 构建和静态检查都通过。
   full-tests:
-    name: 完整构建与测试（GitHub 托管 macOS 26）
+    name: ${{ matrix.name }}
     runs-on: macos-26
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: 构建、单元测试与静态检查, args: --no-ui }
+          - { name: 界面测试 1/2, args: --ui-only 1/2 }
+          - { name: 界面测试 2/2, args: --ui-only 2/2 }
     timeout-minutes: 90
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
@@ -45,13 +52,13 @@ jobs:
       - name: 完整 CI（Scripts/ci.sh）
         env:
           DIFF_BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
-        run: bash Scripts/ci.sh
+        run: bash Scripts/ci.sh ${{ matrix.args }}
 
       - name: 上传测试结果包（失败或超时时定位用）
         if: ${{ !success() }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: test-results
+          name: test-results-${{ strategy.job-index }}
           path: .ci-derived-data/results/
           if-no-files-found: ignore
           retention-days: 7

@@ -67,16 +67,18 @@ xcodebuild build \
 
 ### 统一 CI 脚本
 
-本地与 CI 用同一入口 `Scripts/ci.sh`，依次执行：把当前工作树中已跟踪及未忽略的未跟踪文件复制到临时目录（排除 `.git`、生成的 `.xcodeproj` 和 `.gitignore` 已排除的 DerivedData 等产物），全新 `xcodegen generate` 后对整个 `.xcodeproj` 目录递归比对（Products 组按 locale 规范化，其余字节严格，含文件增删）、Debug 模拟器构建、全部单元测试、全部 UI 测试、Release 无签名构建、`PrivacyInfo.xcprivacy` 语义校验、App Icon 检查、`git diff --check`。
+本地与 CI 用同一入口 `Scripts/ci.sh`，依次执行：把当前工作树中已跟踪及未忽略的未跟踪文件复制到临时目录（排除 `.git`、生成的 `.xcodeproj` 和 `.gitignore` 已排除的 DerivedData 等产物），全新 `xcodegen generate` 后对整个 `.xcodeproj` 目录递归比对（Products 组按 locale 规范化，其余字节严格，含文件增删）、Release 无签名构建、Debug 模拟器构建、全部单元测试、全部 UI 测试、`PrivacyInfo.xcprivacy` 语义校验、App Icon 检查、`git diff --check`。
 
 ```bash
 bash Scripts/ci.sh                # 完整流水线（默认跑全部 UI 测试，需完整 Xcode）
 bash Scripts/ci.sh --smoke        # 快速流水线（仅跑代表性 UI 测试，其余步骤不变）
 bash Scripts/ci.sh --static-only  # 只跑不依赖 xcodebuild 的静态检查
 bash Scripts/ci.sh --self-test    # 只跑脚本级自测（pbxproj 规范化与目录比对组件）
+bash Scripts/ci.sh --no-ui        # 除 UI 测试外的全部步骤
+bash Scripts/ci.sh --ui-only 1/2  # 只跑第 1 组界面测试，共 2 组
 ```
 
-模拟器选择：设 `SIM_UDID` 可显式指定某台模拟器；未设置时自动选中最新可用 iOS Runtime 上的 iPhone。用 `XCODEGEN` 指定 xcodegen 可执行文件、`DIFF_BASE` 指定 `git diff --check` 的基线 commit。GitHub Actions（`.github/workflows/ci.yml`）固定使用 GitHub 托管 `macos-26` 与 `/Applications/Xcode_26.6.app`，每次都跑完整脚本，不依赖自托管 runner 或仓库变量。该工作流已于 2026-10-22 手动停用（账户付款问题，恢复用 `gh workflow enable CI`），停用期间以本机 iOS 27 模拟器全量单元 + UI 测试和 YunXin 真机全量单元测试作为发版门槛；`--smoke`、`--static-only` 只用于本地快速反馈，不能代替完整结果。
+模拟器选择：设 `SIM_UDID` 可显式指定某台模拟器；未设置时自动选中最新可用 iOS Runtime 上的 iPhone。用 `XCODEGEN` 指定 xcodegen 可执行文件、`DIFF_BASE` 指定 `git diff --check` 的基线 commit。脚本默认要求 Xcode 27.3，可用 `EXPECT_XCODE` 改为其他版本。GitHub Actions（`.github/workflows/ci.yml`）在推送 `main` 和提交 PR 时自动运行，固定使用 GitHub 托管 `macos-26`、`/Applications/Xcode_26.6.app` 和镜像内最新可用的 iPhone 模拟器，分为一个构建和单元测试任务及两个界面测试任务，分别运行 `--no-ui`、`--ui-only 1/2` 和 `--ui-only 2/2`，不依赖自托管 runner 或仓库变量。它不覆盖 iOS 27 和真机，发版前仍须在本机 iOS 27 模拟器跑全量单元 + UI 测试，并在 YunXin 真机跑全量单元测试；`--smoke`、`--static-only` 只用于本地快速反馈，不能代替完整结果。
 
 日常调试推荐在 Xcode 中选择 `CreditCardManager` scheme 后运行。首次启动会请求通知权限；Face ID 仅在用户选择开启时触发身份验证。模拟器可测试界面和数据流程，Face ID、锁屏通知和后台交付应在真机复核。
 

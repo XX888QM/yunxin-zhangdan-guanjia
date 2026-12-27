@@ -50,12 +50,17 @@ ok()   { printf '\033[1;32m✓ %s\033[0m\n' "$1"; }
 fail() { printf '\033[1;31m✗ %s\033[0m\n' "$1" >&2; exit 1; }
 
 MODE="full"
+UI_SHARD=""
 case "${1:-}" in
   --smoke)       MODE="smoke" ;;
   --static-only) MODE="static" ;;
   --self-test)   MODE="selftest" ;;
+  --no-ui)       MODE="no-ui" ;;
+  --ui-only)     MODE="ui-only"; UI_SHARD="${2:-1/1}"
+                 [[ "$UI_SHARD" =~ ^([1-9][0-9]*)/([1-9][0-9]*)$ ]] && (( BASH_REMATCH[1] <= BASH_REMATCH[2] )) \
+                   || fail "UI 测试分组写法应为 1/4（当前 ${UI_SHARD}）" ;;
   "")            MODE="full" ;;
-  *)             fail "未知参数：${1}（支持 --smoke / --static-only / --self-test）" ;;
+  *)             fail "未知参数：${1}（支持 --smoke / --static-only / --self-test / --no-ui / --ui-only 1/4）" ;;
 esac
 
 # ---------------------------------------------------------------------------
@@ -151,18 +156,20 @@ if best:
   RESULTS_DIR="$DERIVED_DATA/results"
   mkdir -p "$RESULTS_DIR"
 
-  step "3/9 Release 无签名构建"
-  xcodebuild build -quiet -project "$PROJECT" -scheme "$SCHEME" -configuration Release \
-    -destination "generic/platform=iOS" -derivedDataPath "$DERIVED_DATA" \
-    -resultBundlePath "$RESULTS_DIR/release.xcresult" \
-    CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO
-  ok "Release 无签名构建成功"
+  if [[ "$MODE" != "ui-only" ]]; then
+    step "3/9 Release 无签名构建"
+    xcodebuild build -quiet -project "$PROJECT" -scheme "$SCHEME" -configuration Release \
+      -destination "generic/platform=iOS" -derivedDataPath "$DERIVED_DATA" \
+      -resultBundlePath "$RESULTS_DIR/release.xcresult" \
+      CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO
+    ok "Release 无签名构建成功"
 
-  step "4/9 Debug Simulator build"
-  xcodebuild build -project "$PROJECT" -scheme "$SCHEME" \
-    -destination "generic/platform=iOS Simulator" \
-    -derivedDataPath "$DERIVED_DATA" | tail -2
-  ok "Debug 构建成功"
+    step "4/9 Debug Simulator build"
+    xcodebuild build -project "$PROJECT" -scheme "$SCHEME" \
+      -destination "generic/platform=iOS Simulator" \
+      -derivedDataPath "$DERIVED_DATA" | tail -2
+    ok "Debug 构建成功"
+  fi
 
   # 测试实时输出每个用例结果，单个用例超时即失败，结果包留给 CI 上传；
   # 否则卡住的用例只会表现为整个 job 超时取消，看不到是哪一项。
@@ -175,9 +182,11 @@ if best:
       "$@" | awk '/Test Case .* (passed|failed|skipped)|error:|Failing tests|TEST (SUCCEEDED|FAILED)|Executed [0-9]+ test/ { print; fflush() }'
   }
 
-  step "5/9 全部单元测试"
-  run_tests unit -only-testing:CreditCardManagerTests
-  ok "单元测试通过"
+  if [[ "$MODE" != "ui-only" ]]; then
+    step "5/9 全部单元测试"
+    run_tests unit -only-testing:CreditCardManagerTests
+    ok "单元测试通过"
+  fi
 
   if [[ "$MODE" == "smoke" ]]; then
     step "6/9 UI Smoke 测试"
@@ -185,6 +194,32 @@ if best:
     for t in $SMOKE_UI_TESTS; do UI_ARGS+=("-only-testing:$t"); done
     run_tests ui-smoke "${UI_ARGS[@]}"
     ok "UI Smoke 测试通过"
+  elif [[ "$MODE" == "ui-only" ]]; then
+    step "6/9 UI 测试（第 $UI_SHARD 组）"
+    UI_FILES=()
+    UI_SOURCES="$(find CreditCardManagerUITests -type f -name '*.swift' | LC_ALL=C sort)" || fail "无法读取界面测试目录"
+    while IFS= read -r file; do UI_FILES+=("$file"); done <<< "$UI_SOURCES"
+    UI_LIST="$(awk -v shard="$UI_SHARD" '
+      BEGIN { split(shard, part, "/") }
+      FNR == 1 { name = "" }
+      match($0, /class [A-Za-z0-9_]+ *: *XCTestCase/) { name = substr($0, RSTART + 6, RLENGTH - 6); sub(/ *:.*/, "", name) }
+      /^extension[[:space:]]+/ { name = $2 }
+      /^[[:space:]]*([a-z]+[[:space:]]+)*func[[:space:]]+test/ {
+        if (!name || !match($0, /test[A-Za-z0-9_]+[[:space:]]*\(/)) exit 1
+        method = substr($0, RSTART, RLENGTH - 1)
+        sub(/[[:space:]]+$/, "", method)
+        if (count++ % part[2] == part[1] - 1) print name "/" method
+      }' "${UI_FILES[@]}")" || fail "无法生成界面测试清单"
+    [[ -n "$UI_LIST" ]] || fail "第 $UI_SHARD 组没有 UI 测试"
+    UI_ARGS=()
+    while IFS= read -r t; do UI_ARGS+=("-only-testing:CreditCardManagerUITests/$t"); done <<< "$UI_LIST"
+    printf '本组 %d 项\n' "${#UI_ARGS[@]}"
+    run_tests ui \
+      -retry-tests-on-failure -test-iterations 3 -test-repetition-relaunch-enabled YES \
+      "${UI_ARGS[@]}"
+    ok "UI 测试第 $UI_SHARD 组通过"
+  elif [[ "$MODE" == "no-ui" ]]; then
+    step "6/9 跳过 UI 测试（--no-ui）"
   else
     step "6/9 全部 UI 测试"
     run_tests ui \
@@ -261,6 +296,8 @@ ok "无空白/冲突标记问题"
 case "$MODE" in
   static) SUFFIX="（静态子集）" ;;
   smoke)  SUFFIX="（Smoke 快速模式）" ;;
+  no-ui)  SUFFIX="（不含 UI 测试）" ;;
+  ui-only) SUFFIX="（UI 测试第 $UI_SHARD 组）" ;;
   *)      SUFFIX="" ;;
 esac
 printf '\n\033[1;32m全部 CI 检查通过%s\033[0m\n' "$SUFFIX"
