@@ -1953,11 +1953,18 @@ final class OccurrenceTests: XCTestCase {
                     .add(to: history, amount: Decimal(paid), paidAt: start)
             }
             let moved = date(2026, 12, day)
-            try BillEditTransaction.perform(bill: history, modelContext: context) {
-                history.dueDate = moved
-                history.isEdited = true
-                history.isSkipped = skip
+            if day == 25 {
+                XCTAssertThrowsError(try BillEditTransaction.perform(bill: history, modelContext: context) {
+                    history.dueDate = moved
+                }) { error in
+                    guard case ScheduleIntegrityError.conflictingSchedule = error else { return XCTFail("错误类型不符") }
+                }
+                XCTAssertEqual(history.dueDate, start)
             }
+            history.dueDate = moved
+            history.isEdited = true
+            history.isSkipped = skip
+            try context.save()
             let payments = history.payments.map(\.id)
             XCTAssertThrowsError(try coordinator.replaceFutureInstances(for: plan, from: today, applyFields: {
                 $0.recurrenceUnit = .none
@@ -2816,5 +2823,388 @@ final class OccurrenceTests: XCTestCase {
             components.month ?? 0,
             components.day ?? 0
         )
+    }
+}
+
+extension OccurrenceTests {
+    @MainActor
+    func testStopAndResumeRestoresKeptPeriodEvenWhenItWasTheLastInstallment() throws {
+        let today = date(2026, 12, 12)
+        for limit in [2, 3] {
+            let (container, plan) = try makePlan(start: date(2026, 11, 25))
+            let context = container.mainContext
+            plan.occurrenceLimit = limit
+            let coordinator = BillPlanCoordinator(modelContext: context, calendar: calendar, now: { today })
+            try coordinator.installNewPlan(plan, asOf: today)
+            let history = try XCTUnwrap(try bills(for: plan, in: context).first)
+            try PaymentRecordCoordinator(modelContext: context, calendar: calendar, now: { today })
+                .add(to: history, amount: history.amount, paidAt: history.dueDate)
+            try coordinator.replaceFutureInstances(for: plan, from: today) { $0.startDate = self.date(2026, 11, 10) }
+            try coordinator.reconcile()
+            let original = try bills(for: plan, in: context)
+            let dates = original.map(\.dueDate)
+            let keys = original.map(\.occurrenceKey)
+            let futureIDs = Set(original.dropFirst().map(\.id))
+            XCTAssertEqual(dates, Array([date(2026, 11, 25), date(2026, 12, 25), date(2027, 1, 10)].prefix(limit)))
+            XCTAssertEqual(try coordinator.stopPlan(plan, asOf: today), futureIDs)
+            try coordinator.reconcile()
+            XCTAssertEqual(try bills(for: plan, in: context).map(\.id), [history.id])
+            let reopened = ModelContext(container)
+            let stopped = try XCTUnwrap(try reopened.fetch(FetchDescriptor<BillPlan>()).first)
+            let transitions = [StoppedTransition(index: 1, scheduledDate: date(2026, 12, 25))]
+            XCTAssertEqual(stopped.stoppedAt, today)
+            XCTAssertEqual(stopped.stoppedTransitions, transitions)
+            XCTAssertNotNil(BillPlanCoordinator.resumeSchedule(
+                for: stopped, rule: stopped.recurrenceRule, limit: limit, today: today, calendar: calendar
+            ))
+            let resume = BillPlanCoordinator(modelContext: reopened, calendar: calendar, now: { today })
+            XCTAssertThrowsError(try resume.resumePlan(stopped, asOf: today, save: { throw CocoaError(.fileWriteUnknown) }))
+            XCTAssertFalse(stopped.isActive)
+            XCTAssertEqual(stopped.stoppedAt, today)
+            XCTAssertEqual(stopped.stoppedTransitions, transitions)
+            try reopened.save()
+            XCTAssertEqual(try bills(for: stopped, in: reopened).map(\.id), [history.id])
+            try resume.resumePlan(stopped, asOf: today)
+            try resume.reconcile()
+            let saved = try bills(for: stopped, in: reopened)
+            XCTAssertEqual(saved.map(\.dueDate), dates)
+            XCTAssertEqual(saved.map(\.occurrenceKey), keys)
+            XCTAssertEqual(saved.first?.payments.count, 1)
+            XCTAssertEqual(saved.first?.paidAmount, history.amount)
+            XCTAssertEqual(stopped.displayedOccurrenceLimit, limit)
+            XCTAssertNil(stopped.stoppedAt)
+            XCTAssertNil(stopped.stoppedTransitions)
+        }
+    }
+
+    @MainActor
+    func testFailedStopPreservesPeriodsAndShorteningWhileStoppedRemovesOnlyExcludedTransition() throws {
+        let today = date(2026, 12, 12)
+        let (container, plan) = try makePlan(start: date(2026, 11, 25))
+        let context = container.mainContext
+        plan.occurrenceLimit = 3
+        let coordinator = BillPlanCoordinator(modelContext: context, calendar: calendar, now: { today })
+        try coordinator.installNewPlan(plan, asOf: today)
+        try coordinator.replaceFutureInstances(for: plan, from: today) { $0.startDate = self.date(2026, 11, 10) }
+        let ids = try bills(for: plan, in: context).map(\.id)
+        XCTAssertThrowsError(try coordinator.stopPlan(plan, asOf: today, save: { throw CocoaError(.fileWriteUnknown) }))
+        XCTAssertTrue(plan.isActive)
+        XCTAssertNil(plan.stoppedAt)
+        XCTAssertNil(plan.stoppedTransitions)
+        try context.save()
+        XCTAssertEqual(try bills(for: plan, in: context).map(\.id), ids)
+        _ = try coordinator.stopPlan(plan, asOf: today)
+        try coordinator.replaceFutureInstances(for: plan, from: today) { $0.occurrenceLimit = 2 }
+        XCTAssertEqual(plan.stoppedTransitions, [StoppedTransition(index: 1, scheduledDate: date(2026, 12, 25))])
+        try coordinator.replaceFutureInstances(for: plan, from: today) { $0.occurrenceLimit = 1 }
+        XCTAssertNil(plan.stoppedTransitions)
+        XCTAssertNil(BillPlanCoordinator.resumeSchedule(
+            for: plan, rule: plan.recurrenceRule, limit: plan.occurrenceLimit, today: today, calendar: calendar
+        ))
+        XCTAssertEqual(try bills(for: plan, in: context).map(\.id), Array(ids.prefix(1)))
+    }
+
+    @MainActor
+    func testResumingOnOrAfterTransitionDueDayDoesNotBackfillMissedPeriods() throws {
+        for resumeDay in [25, 26] {
+            var now = date(2026, 12, 12)
+            let (container, plan) = try makePlan(start: date(2026, 12, 25))
+            let context = container.mainContext
+            plan.occurrenceLimit = 2
+            let coordinator = BillPlanCoordinator(modelContext: context, calendar: calendar, now: { now })
+            try coordinator.installNewPlan(plan, asOf: now)
+            try coordinator.replaceFutureInstances(for: plan, from: now) { $0.startDate = self.date(2026, 12, 10) }
+            _ = try coordinator.stopPlan(plan, asOf: now)
+            now = date(2026, 12, resumeDay)
+            try coordinator.reconcile()
+            XCTAssertTrue(try bills(for: plan, in: context).isEmpty)
+            try coordinator.replaceFutureInstances(for: plan, from: now) { $0.title = "车贷" }
+            try coordinator.resumePlan(plan, asOf: now)
+            try coordinator.reconcile()
+            let rows = try bills(for: plan, in: context)
+            XCTAssertEqual(rows.map(\.occurrenceIndex), resumeDay == 25 ? [0, 1] : [1])
+            XCTAssertEqual(rows.map(\.dueDate), resumeDay == 25 ? [now, date(2027, 1, 10)] : [date(2027, 1, 10)])
+            XCTAssertTrue(rows.allSatisfy { $0.title == "车贷" })
+        }
+    }
+
+    @MainActor
+    func testRenamingAfterStatementChangeKeepsTheOriginalTransitionAndFollowingDates() throws {
+        let today = date(2026, 12, 12)
+        let (container, plan) = try makePlan(start: date(2026, 11, 25))
+        let context = container.mainContext
+        plan.kind = .creditCard
+        plan.category = .creditCard
+        plan.occurrenceLimit = 4
+        plan.dueDaysAfterStatement = 20
+        PlanStatementCard.apply(to: plan, statementDay: 5, context: context)
+        let coordinator = BillPlanCoordinator(modelContext: context, calendar: calendar, now: { today })
+        try coordinator.installNewPlan(plan, asOf: date(2026, 11, 1))
+        try coordinator.replaceFutureInstances(for: plan, from: today) {
+            $0.startDate = self.date(2027, 1, 9)
+            PlanStatementCard.apply(to: $0, statementDay: 20, context: context)
+        }
+        try coordinator.reconcile()
+        let original = try bills(for: plan, in: context)
+        let ids = original.map(\.id)
+        let dates = original.map(\.dueDate)
+        XCTAssertEqual(dates, [date(2026, 11, 25), date(2026, 12, 25), date(2027, 1, 9), date(2027, 2, 9)])
+        let removed = try coordinator.replaceFutureInstances(for: plan, from: today) { $0.title = "生活卡" }
+        XCTAssertTrue(removed.isEmpty)
+        try coordinator.reconcile()
+        let reopened = ModelContext(container)
+        let saved = try bills(for: plan, in: reopened)
+        XCTAssertEqual(saved.map(\.id), ids)
+        XCTAssertEqual(saved.map(\.dueDate), dates)
+        XCTAssertTrue(saved.allSatisfy { $0.title == "生活卡" })
+    }
+
+    @MainActor
+    func testStatementChangeRejectsNextRuleStartingBeforeOrOnKeptDueDay() throws {
+        let today = date(2026, 12, 1)
+        let first = date(2026, 12, 10)
+        for days in [2, 4] {
+            let (container, plan) = try makePlan(start: first)
+            let context = container.mainContext
+            plan.kind = .creditCard
+            plan.category = .creditCard
+            plan.occurrenceLimit = 3
+            plan.dueDaysAfterStatement = 20
+            PlanStatementCard.apply(to: plan, statementDay: 20, context: context)
+            let coordinator = BillPlanCoordinator(modelContext: context, calendar: calendar, now: { today })
+            try coordinator.installNewPlan(plan, asOf: today)
+            let original = try bills(for: plan, in: context)
+            let ids = original.map(\.id)
+            let dates = original.map(\.dueDate)
+            let next = try XCTUnwrap(DayOfMonth.firstDueDate(
+                statementDay: 6, daysAfter: days, today: today, calendar: calendar
+            ))
+            XCTAssertEqual(next, date(2026, 12, 6 + days))
+            XCTAssertThrowsError(try coordinator.replaceFutureInstances(for: plan, from: today) {
+                $0.startDate = next
+                $0.dueDaysAfterStatement = days
+                PlanStatementCard.apply(to: $0, statementDay: 6, context: context)
+            }) { error in
+                guard case ScheduleIntegrityError.conflictingSchedule = error else { return XCTFail("意外错误：\(error)") }
+            }
+            XCTAssertEqual(plan.startDate, first)
+            XCTAssertEqual(plan.dueDaysAfterStatement, 20)
+            XCTAssertEqual(plan.card?.statementDay, 20)
+            XCTAssertEqual(plan.scheduleBaseIndex, 0)
+            try context.save()
+            try coordinator.reconcile()
+            let reopened = ModelContext(container)
+            let rows = try bills(for: plan, in: reopened)
+            XCTAssertEqual(rows.map(\.id), ids)
+            XCTAssertEqual(rows.map(\.dueDate), dates)
+            XCTAssertEqual(rows.first?.plan?.card?.statementDay, 20)
+        }
+    }
+
+    @MainActor
+    func testRenamePreservesLegacyStatementTransitionEvenWhenNewSegmentStartsEarlier() throws {
+        for days in [2, 4] {
+            var now = date(2026, 12, 1)
+            let next = date(2026, 12, 6 + days)
+            let (container, plan) = try makePlan(start: next)
+            let context = container.mainContext
+            plan.kind = .creditCard
+            plan.category = .creditCard
+            plan.occurrenceLimit = 3
+            plan.dueDaysAfterStatement = days
+            plan.scheduleBaseIndex = 1
+            plan.scheduleEffectiveDate = next
+            PlanStatementCard.apply(to: plan, statementDay: 6, context: context)
+            let first = date(2026, 12, 10)
+            context.insert(Bill.makeOccurrence(
+                plan: plan, occurrence: .init(index: 0, scheduledDate: first), calendar: calendar, now: now
+            ))
+            try context.save()
+            let coordinator = BillPlanCoordinator(modelContext: context, calendar: calendar, now: { now })
+            try coordinator.reconcile()
+            let ids = try bills(for: plan, in: context).map(\.id)
+            for day in [1, 9] {
+                now = date(2026, 12, day)
+                let title = "信用卡 \(day)"
+                let removed = try coordinator.replaceFutureInstances(for: plan, from: now) { $0.title = title }
+                XCTAssertTrue(removed.isEmpty)
+                try coordinator.reconcile()
+                let reopened = ModelContext(container)
+                let rows = try bills(for: plan, in: reopened)
+                XCTAssertEqual(rows.map(\.id), ids)
+                XCTAssertEqual(rows.map(\.dueDate), [first, next, date(2027, 1, 6 + days)])
+                XCTAssertTrue(rows.allSatisfy { $0.title == title })
+            }
+        }
+    }
+
+    @MainActor
+    func testMovingTheWholePlanOntoAManuallyMovedDateRollsBackWithoutLosingPeriods() throws {
+        let today = date(2027, 1, 5)
+        let start = date(2027, 1, 10)
+        let (container, plan) = try makePlan(start: start)
+        let context = container.mainContext
+        plan.occurrenceLimit = 3
+        let coordinator = BillPlanCoordinator(modelContext: context, calendar: calendar, now: { today })
+        try coordinator.installNewPlan(plan, asOf: today)
+        let original = try bills(for: plan, in: context)
+        let ids = original.map(\.id)
+        let moved = try XCTUnwrap(original.first { $0.occurrenceIndex == 1 })
+        moved.dueDate = date(2027, 3, 20)
+        moved.isEdited = true
+        try context.save()
+        XCTAssertThrowsError(try coordinator.replaceFutureInstances(for: plan, from: today) {
+            $0.startDate = self.date(2027, 1, 20)
+        }) { error in
+            guard case ScheduleIntegrityError.conflictingSchedule = error else { return XCTFail("意外错误：\(error)") }
+        }
+        XCTAssertEqual(plan.startDate, start)
+        try coordinator.reconcile()
+        let reopened = ModelContext(container)
+        let saved = try bills(for: plan, in: reopened)
+        XCTAssertEqual(saved.map(\.id), ids)
+        XCTAssertEqual(saved.map(\.dueDate), [start, date(2027, 3, 20), date(2027, 3, 10)])
+        XCTAssertEqual(saved.map(\.scheduledDueDate), [start, date(2027, 2, 10), date(2027, 3, 10)])
+        XCTAssertEqual(saved.map(\.isEdited), [false, true, false])
+    }
+
+    @MainActor
+    func testManualDueDateChecksUnmaterializedMonthlyPeriodsAndStoppedReservations() throws {
+        let today = date(2027, 1, 5)
+        let start = date(2027, 1, 10)
+        let moved = date(2028, 1, 10)
+        for active in [true, false] {
+            let (container, plan) = try makePlan(start: start)
+            let context = container.mainContext
+            let coordinator = BillPlanCoordinator(modelContext: context, calendar: calendar, now: { today })
+            plan.occurrenceLimit = 13
+            try coordinator.installNewPlan(plan, asOf: today)
+            let first = try XCTUnwrap(try bills(for: plan, in: context).first)
+            XCTAssertEqual(plan.bills.count, 12)
+            first.isEdited = true
+            try context.save()
+            if !active { _ = try coordinator.stopPlan(plan, asOf: today) }
+            XCTAssertThrowsError(try BillEditTransaction.perform(bill: first, modelContext: context) { first.dueDate = moved })
+            XCTAssertEqual(first.dueDate, start)
+            plan.occurrenceLimit = 12
+            try context.save()
+            try BillEditTransaction.perform(bill: first, modelContext: context) { first.dueDate = moved }
+            XCTAssertEqual(first.dueDate, moved)
+        }
+    }
+
+    @MainActor
+    func testSameDayMergeWithDifferentIndicesRestoresPaymentOnlyOnce() throws {
+        let now = Date()
+        let start = Calendar.current.startOfDay(for: now.addingTimeInterval(5 * 86400))
+        let (one, plan) = try makePlan(start: start)
+        plan.fixedAmount = 100
+        plan.occurrenceLimit = 2
+        let a = BillPlanCoordinator(modelContext: one.mainContext)
+        try a.installNewPlan(plan, asOf: now)
+        let common = try BillBackupService.decode(BillBackupService.exportData(modelContext: one.mainContext, now: now))
+        let two = try ModelContainer(for: CreditCard.self, Bill.self, BillPlan.self, PaymentRecord.self, configurations: ModelConfiguration(isStoredInMemoryOnly: true))
+        try BillBackupService.restore(common, modelContext: two.mainContext)
+        let local = try XCTUnwrap(try two.mainContext.fetch(FetchDescriptor<BillPlan>()).first)
+        let b = BillPlanCoordinator(modelContext: two.mainContext)
+        try b.replaceFutureInstances(for: local, from: now) { $0.recurrenceInterval = 2 }
+        try b.reconcile()
+        try a.replaceFutureInstances(for: plan, from: now) { $0.occurrenceLimit = 3 }
+        let third = try bills(for: plan, in: one.mainContext)[2]
+        try PaymentRecordCoordinator(modelContext: one.mainContext).add(to: third, amount: 30, paidAt: now)
+        let export = try BillBackupService.decode(BillBackupService.exportData(modelContext: one.mainContext, now: now))
+        let summary = try BillBackupService.restoreWithSummary(export, modelContext: two.mainContext)
+        try b.reconcile()
+        XCTAssertEqual(summary.restoredPayments, 1)
+        let repeated = try BillBackupService.restoreWithSummary(export, modelContext: two.mainContext)
+        XCTAssertEqual(repeated.restoredPayments, 0)
+        let matches = try bills(for: local, in: two.mainContext).filter { Calendar.current.isDate($0.dueDate, inSameDayAs: third.dueDate) }
+        XCTAssertEqual(matches.count, 1)
+        let merged = try XCTUnwrap(matches.first)
+        XCTAssertEqual(merged.payments.map(\.id), third.payments.map(\.id))
+        XCTAssertEqual(merged.amount - merged.paidAmount, 70)
+    }
+
+    @MainActor
+    func testStoppedPlanCannotRegainRemovedPeriodsFromOlderBackupAfterMidnight() throws {
+        let now = Calendar.current.startOfDay(for: Date())
+        let yesterday = now.addingTimeInterval(-86400)
+        let (container, plan) = try makePlan(start: now)
+        let context = container.mainContext
+        let c = BillPlanCoordinator(modelContext: context, now: { yesterday })
+        plan.occurrenceLimit = 3
+        try c.installNewPlan(plan, asOf: yesterday)
+        let doc = try BillBackupService.decode(BillBackupService.exportData(modelContext: context, now: yesterday))
+        XCTAssertEqual(try c.stopPlan(plan, asOf: yesterday).count, 3)
+        let summary = try BillBackupService.restoreWithSummary(doc, modelContext: context)
+        try BillPlanCoordinator(modelContext: context).reconcile()
+        XCTAssertEqual(try bills(for: plan, in: context).count, 0, "\(summary)")
+    }
+}
+
+extension OccurrenceTests {
+    @MainActor
+    func testRestoringParentOfDetachedPaidBillDoesNotRegenerateDebt() throws {
+        let now = Date()
+        let due = Calendar.current.startOfDay(for: now)
+        let (one, plan) = try makePlan(start: due, recurrence: .none)
+        let context = one.mainContext
+        let c = BillPlanCoordinator(modelContext: context)
+        try c.installNewPlan(plan, asOf: now)
+        let bill = try XCTUnwrap(plan.bills.first)
+        try PaymentRecordCoordinator(modelContext: context).add(to: bill, amount: bill.amount, paidAt: now)
+        let doc = try BillBackupService.decode(BillBackupService.exportData(modelContext: context, now: now))
+        bill.plan = nil
+        context.delete(plan)
+        try context.save()
+        let loose = try BillBackupService.decode(BillBackupService.exportData(modelContext: context, now: now))
+        XCTAssertEqual(loose.looseBills.count, 1)
+        let two = try ModelContainer(for: CreditCard.self, Bill.self, BillPlan.self, PaymentRecord.self, configurations: ModelConfiguration(isStoredInMemoryOnly: true))
+        try BillBackupService.restore(loose, modelContext: two.mainContext)
+        let summary = try BillBackupService.restoreWithSummary(doc, modelContext: two.mainContext)
+        try BillPlanCoordinator(modelContext: two.mainContext).reconcile()
+        let actual = try two.mainContext.fetch(FetchDescriptor<Bill>())
+        XCTAssertEqual(actual.count, 1, "\(summary)")
+        XCTAssertEqual(actual.first?.paidAmount, 6500)
+        XCTAssertFalse(try XCTUnwrap(actual.first).isOpen)
+    }
+
+    @MainActor
+    func testRestorePreviewRecognizesChangedCompletionDate() throws {
+        let due = Calendar.current.startOfDay(for: Date())
+        let (container, plan) = try makePlan(start: due, recurrence: .none)
+        let context = container.mainContext
+        plan.category = .reminder
+        plan.fixedAmount = nil
+        plan.amountMode = .perOccurrence
+        try BillPlanCoordinator(modelContext: context).installNewPlan(plan, asOf: due)
+        let bill = try XCTUnwrap(plan.bills.first)
+        bill.completedAt = due.addingTimeInterval(-86400)
+        try context.save()
+        let doc = try BillBackupService.decode(BillBackupService.exportData(modelContext: context, now: Date()))
+        bill.completedAt = due
+        try context.save()
+        let result = try BillBackupService.preflight(doc, modelContext: context)
+        XCTAssertEqual(result.different, 1)
+    }
+}
+
+extension OccurrenceTests {
+    @MainActor
+    func testLargeBackupPreservesAllBillsUnderTheCorrectPlan() throws {
+        let due = Calendar.current.startOfDay(for: Date()).addingTimeInterval(86400)
+        let (one, first) = try makePlan(start: due)
+        let context = one.mainContext
+        let c = BillPlanCoordinator(modelContext: context)
+        for _ in 1..<100 {
+            context.insert(BillPlan(title: first.title, kind: .life, category: .rent, amountMode: .fixed, fixedAmount: 100, startDate: due, recurrenceUnit: .month, recurrenceInterval: 1))
+        }
+        try c.reconcile()
+        let document = try BillBackupService.decode(BillBackupService.exportData(modelContext: context, now: Date()))
+        XCTAssertEqual(document.plans.count, 100)
+        XCTAssertEqual(Set(document.plans.flatMap { $0.bills.map(\.id) }).count, 1200)
+        for plan in document.plans {
+            XCTAssertEqual(Set(plan.bills.compactMap(\.occurrenceKey)), Set((0..<12).map { Bill.occurrenceKey(planID: plan.id, index: $0) }))
+        }
     }
 }

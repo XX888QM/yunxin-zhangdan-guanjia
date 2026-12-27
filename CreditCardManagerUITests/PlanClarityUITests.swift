@@ -666,3 +666,121 @@ let beijingCalendar: Calendar = {
     calendar.timeZone = TimeZone(identifier: "Asia/Shanghai")!
     return calendar
 }()
+
+extension PlanClarityUITests {
+    @MainActor
+    func testResumingLoanAfterChangingDueDayKeepsFirstInstallmentAndTotal() throws {
+        let now = Date()
+        let today = beijingCalendar.component(.day, from: now)
+        let tomorrow = try XCTUnwrap(beijingCalendar.date(byAdding: .day, value: 1, to: now))
+        try XCTSkipUnless(today > 1 && beijingCalendar.isDate(now, equalTo: tomorrow, toGranularity: .month),
+                          "本月需要同时有已过去的还款日和即将到期的首期")
+        let newDay = min(today - 1, 10)
+        let app = launchApp()
+        app.buttons["bill.add"].tap()
+        app.buttons["bill.category.carLoan"].tap()
+        let amount = app.textFields["plan.form.amount"]
+        amount.tap()
+        amount.typeText("100")
+        chooseDueDay(today + 1, in: app)
+        setOccurrenceLimit("2", in: app)
+        savePlanForm(in: app)
+        openFirstPlan(in: app)
+        let action = app.buttons["plan.detail.repay"]
+        XCTAssertTrue(action.waitForExistence(timeout: 5))
+        let original = action.label
+        XCTAssertTrue(original.contains(monthDayLabel(for: tomorrow)), original)
+        tapPlanAction("plan.detail.edit", in: app)
+        let picker = app.datePickers["plan.form.startDate"].firstMatch
+        revealInForm(picker, in: app)
+        picker.tap()
+        let option = app.staticTexts[String(newDay)].firstMatch
+        XCTAssertTrue(option.waitForExistence(timeout: 5))
+        option.tap()
+        if option.exists {
+            app.coordinate(withNormalizedOffset: CGVector(dx: 0.02, dy: 0.9)).tap()
+        }
+        XCTAssertTrue(option.waitForNonExistence(timeout: 4))
+        savePlanForm(in: app)
+        XCTAssertTrue(app.buttons["plan.detail.edit"].waitForExistence(timeout: 6))
+        let summary = app.staticTexts["plan.detail.summary"]
+        XCTAssertTrue(summary.label.contains("每月\(newDay)日"), summary.label)
+        XCTAssertEqual(action.label, original)
+        let progress = app.staticTexts["plan.detail.installmentProgress"]
+        XCTAssertTrue(progress.label.contains("第 1/2 期"), progress.label)
+        tapPlanAction("plan.detail.stop", in: app)
+        let stop = app.alerts.buttons["确认停止"]
+        XCTAssertTrue(stop.waitForExistence(timeout: 5))
+        stop.tap()
+        XCTAssertTrue(app.staticTexts["plan.detail.stopped"].waitForExistence(timeout: 5))
+        tapPlanAction("plan.detail.resume", in: app)
+        let resume = app.alerts.buttons["恢复"]
+        XCTAssertTrue(resume.waitForExistence(timeout: 5))
+        resume.tap()
+        XCTAssertTrue(app.buttons["plan.detail.stop"].waitForExistence(timeout: 5))
+        XCTAssertTrue(action.waitForExistence(timeout: 5))
+        XCTAssertEqual(action.label, original, "当天停止再恢复后，应保留本月首期的日期和金额")
+        XCTAssertTrue(progress.label.contains("第 1/2 期"), progress.label)
+        assertPlanRetainsMultipleInstances(in: app)
+        XCTAssertEqual(app.buttons.matching(identifier: "plan.detail.instance").count, 2)
+    }
+
+    @MainActor
+    func testRenamingCardAfterStatementDayChangeKeepsUpcomingPayment() throws {
+        let now = Date()
+        let today = beijingCalendar.component(.day, from: now)
+        let lastDay = try XCTUnwrap(beijingCalendar.range(of: .day, in: .month, for: now)).count
+        let dueDay = min(lastDay, max(30, today + 1))
+        try XCTSkipUnless((19..<dueDay).contains(today), "新规则的上期应已过期，旧规则的本期仍须在本月到期")
+        let expectedDate = try XCTUnwrap(beijingCalendar.date(byAdding: .day, value: dueDay - today, to: now))
+        let daysAfterStatement = dueDay - 8
+        let app = launchApp()
+        app.buttons["bill.add"].tap()
+        app.buttons["bill.category.creditCard"].tap()
+        let title = app.textFields["plan.form.title"]
+        title.tap()
+        title.typeText("生活卡")
+        chooseDueDay(dueDay, in: app)
+        let statement = app.buttons["plan.form.statementDay"]
+        revealInForm(statement, in: app)
+        pickDay(8, from: statement, in: app)
+        openMoreSettings(in: app)
+        let offset = app.switches["plan.form.dueRule"]
+        revealInForm(offset, in: app)
+        offset.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5)).tap()
+        let days = app.textFields["plan.form.dueDaysAfterStatement"]
+        revealInForm(days, in: app)
+        days.tap()
+        days.typeText(String(daysAfterStatement))
+        savePlanForm(in: app)
+        openFirstPlan(in: app)
+        let action = app.buttons["plan.detail.repay"]
+        XCTAssertTrue(action.waitForExistence(timeout: 5))
+        let original = action.label
+        XCTAssertTrue(original.contains(monthDayLabel(for: expectedDate)), original)
+        tapPlanAction("plan.detail.edit", in: app)
+        revealInForm(statement, in: app)
+        pickDay(24, from: statement, in: app)
+        savePlanForm(in: app)
+        XCTAssertTrue(app.buttons["plan.detail.edit"].waitForExistence(timeout: 6))
+        let summary = app.staticTexts["plan.detail.summary"]
+        XCTAssertTrue(summary.label.contains("每月24日"), summary.label)
+        XCTAssertEqual(action.label, original)
+        let later = app.buttons["plan.detail.later"]
+        XCTAssertTrue(later.waitForExistence(timeout: 5))
+        let futureCount = later.label
+        tapPlanAction("plan.detail.edit", in: app)
+        revealInForm(title, in: app)
+        title.tap()
+        title.typeText("2")
+        dismissKeyboardIfNeeded(in: app)
+        let renamed = try XCTUnwrap(title.value as? String)
+        XCTAssertTrue(renamed.contains("2"), renamed)
+        savePlanForm(in: app)
+        XCTAssertTrue(app.navigationBars[renamed].waitForExistence(timeout: 6))
+        XCTAssertTrue(action.waitForExistence(timeout: 5))
+        XCTAssertEqual(action.label, original, "仅修改信用卡名称不应移除本月尚未到期的账单")
+        XCTAssertEqual(later.label, futureCount, "仅修改信用卡名称不应减少以后各期")
+        XCTAssertTrue(summary.label.contains("每月24日"), summary.label)
+    }
+}

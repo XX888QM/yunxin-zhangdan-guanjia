@@ -160,7 +160,7 @@ final class PrivacyShieldWindowTests: XCTestCase {
 @MainActor
 final class AppRootViewWindowTests: XCTestCase {
     private static let container = try! ModelContainer(
-        for: Schema(versionedSchema: AppSchemaV5.self),
+        for: Schema(versionedSchema: AppSchemaV6.self),
         configurations: [ModelConfiguration(isStoredInMemoryOnly: true)]
     )
 

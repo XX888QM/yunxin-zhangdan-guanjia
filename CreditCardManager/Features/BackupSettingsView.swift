@@ -211,14 +211,19 @@ struct BackupSettingsView: View {
 
     private func runAutoBackupNow() {
         let now = Date()
+        var notice = ""
         let outcome = autoBackup.runNow(
-            makeData: { try BillBackupService.exportData(modelContext: modelContext, now: now, allowEmpty: false) },
+            makeData: {
+                try BillBackupService.exportData(modelContext: modelContext, now: now, allowEmpty: false) {
+                    notice = BackupExport.legacyPaymentNotice
+                }
+            },
             now: now
         )
         switch outcome {
         case .succeeded:
             session.recordSuccessfulBackup(at: now)
-            message = "已备份至「\(autoBackup.folderDisplayName ?? "所选文件夹")」。"
+            message = "已备份至「\(autoBackup.folderDisplayName ?? "所选文件夹")」。" + notice
         case .failed(let text):
             message = text
         case .skipped:
@@ -235,14 +240,19 @@ struct BackupSettingsView: View {
     static func restorePreview(
         _ document: BillBackupDocumentModel, summary: BillBackupService.RestoreSummary
     ) -> String {
-        "\(backupTime(document))备份包含 \(contentsText(document))，预计新增 \(summary.added) 条记录。\(skipDetails(summary))\n\n恢复时不会更改本机已有的记录。\(legacyCardNotice(document))"
+        let notice = summary.restoredPayments > 0
+            ? "其中将为本机尚未还款的账单补入 \(summary.restoredPayments) 条还款记录，并更新已还金额。本机已有还款记录保持不变。"
+            : "恢复时不会更改本机已有的记录。"
+        return "\(backupTime(document))备份包含 \(contentsText(document))，预计新增 \(summary.added) 条记录。\(skipDetails(summary))\n\n\(notice)\(legacyCardNotice(document))"
     }
 
     static func nothingToRestore(
         _ document: BillBackupDocumentModel, summary: BillBackupService.RestoreSummary
     ) -> String {
-        backupTime(document)
-            + (summary.different > 0 || summary.differentSettings > 0 ? "未恢复任何记录。" : "备份中没有可恢复的新记录。")
+        let hasDifferences = summary.different > 0 || summary.differentSettings > 0
+            || summary.conflictingPlans > 0 || summary.conflictingOccurrences > 0
+        return backupTime(document)
+            + (hasDifferences ? "未恢复任何记录。" : "备份中没有可恢复的新记录。")
             + skipDetails(summary)
     }
 
@@ -256,6 +266,9 @@ struct BackupSettingsView: View {
 
     private static func skipDetails(_ summary: BillBackupService.RestoreSummary) -> String {
         var text = ""
+        if summary.hasLegacyPaymentDates {
+            text += BackupExport.legacyPaymentNotice
+        }
         if summary.hasUncertainDates {
             text += "部分旧记录无法确定原时区，请核对还款日和还款记录。"
         }
@@ -264,21 +277,28 @@ struct BackupSettingsView: View {
             text += "有 \(summary.differentSettings) 笔账单的设置与备份不同，保留本机设置。请核对还款安排和提醒时间。"
         }
         if summary.different > 0 {
-            text += "备份中有 \(summary.different) 期与本机不同，保留本机记录。请核对还款日、金额和还款记录。"
+            text += "备份中有 \(summary.different) 期与本机不同，保留本机记录。请核对还款日、金额、还款记录和办理日期。"
         }
         if summary.conflictingOccurrences > 0 {
             text += "另有 \(summary.conflictingOccurrences) 期与本机记录冲突，保留本机记录，不合并备份中的还款记录。"
         }
+        if summary.conflictingPlans > 0 {
+            text += "为避免重复记账，跳过与本机记录冲突的 \(summary.conflictingPlans) 笔账单及其各期还款记录。请核对备份中的其他各期。"
+        }
         if summary.outdatedFuture > 0 {
-            text += "因本机账单已停止或设置不同，跳过以后各期中未处理的 \(summary.outdatedFuture) 期。"
+            text += "因本机账单已停止或设置不同，跳过未处理的 \(summary.outdatedFuture) 期。"
         }
         return text
     }
 
     static func finishRestore(
-        _ summary: BillBackupService.RestoreSummary, coordinator: NotificationCoordinator
+        _ summary: BillBackupService.RestoreSummary, coordinator: NotificationCoordinator,
+        reconcileNotifications: @MainActor (NotificationCoordinator) async -> NotificationReconcileReport = { await $0.reconcile() }
     ) async -> String {
         var result = summary.added > 0 ? "已恢复 \(summary.added) 条记录。" : "没有新增记录。"
+        if summary.restoredPayments > 0 {
+            result += "已为本机账单补入 \(summary.restoredPayments) 条还款记录，并更新已还金额。"
+        }
         result += skipDetails(summary)
         do {
             try BillPlanCoordinator(modelContext: coordinator.modelContext).reconcile()
@@ -286,7 +306,15 @@ struct BackupSettingsView: View {
             // 恢复已经提交。补期失败也要按已入库的账期刷新小组件和提醒。
             result += "以后各期未能更新，请重新打开应用后重试。"
         }
-        let report = await coordinator.reconcile()
+        let report = await reconcileNotifications(coordinator)
+        if report.failures.contains(where: { $0.stage == .fetch }) {
+            let settledIDs = summary.settledPaymentTargets.filter {
+                $0.modelContext === coordinator.modelContext && !$0.isDeleted && !NotificationCoordinator.needsReminder($0)
+            }.map(\.id)
+            if !settledIDs.isEmpty {
+                await coordinator.scheduler.cancel(billIDs: settledIDs, includingReceipts: false).value
+            }
+        }
         if coordinator.scheduler.shouldPresentCapacityWarning(for: report) {
             result += report.capacityDescription
         } else if report.failures.contains(where: { $0.stage == .fetch }) {
@@ -337,8 +365,14 @@ struct BackupSettingsView: View {
 /// 「导出备份」的数据、文案；备份页和首页的一键备份共用。
 @MainActor
 enum BackupExport {
-    static func data(modelContext: ModelContext, now: Date = Date()) throws -> Data {
-        let data = try BillBackupService.exportData(modelContext: modelContext, now: now)
+    static let legacyPaymentNotice = "部分还款日期早于 1900 年，恢复后将显示为「历史累计还款」，保留金额、备注和撤销状态，不显示原日期。"
+
+    static func data(
+        modelContext: ModelContext, now: Date = Date(), onLegacyPaymentDates: (() -> Void)? = nil
+    ) throws -> Data {
+        let data = try BillBackupService.exportData(
+            modelContext: modelContext, now: now, onLegacyPaymentDates: onLegacyPaymentDates
+        )
 #if DEBUG
         guard ProcessInfo.processInfo.arguments.contains("-ui-testing"),
               ProcessInfo.processInfo.arguments.contains("-ui-seed-legacy-backup-conflict") else {
@@ -399,13 +433,17 @@ private struct BackupExporterModifier: ViewModifier {
     @ObservedObject var session: AppSession
     let onMessage: (String?) -> Void
     @State private var file: BillBackupFile?
+    @State private var hasLegacyPaymentDates = false
 
     func body(content: Content) -> some View {
         content
             .onChange(of: isPresented) { _, requested in
                 guard requested else { return }
                 do {
-                    file = BillBackupFile(data: try BackupExport.data(modelContext: modelContext))
+                    hasLegacyPaymentDates = false
+                    file = BillBackupFile(data: try BackupExport.data(modelContext: modelContext) {
+                        hasLegacyPaymentDates = true
+                    })
                 } catch {
                     isPresented = false
                     onMessage(BackupExport.failureMessage(error))
@@ -429,7 +467,8 @@ private struct BackupExporterModifier: ViewModifier {
                 case .success(let url):
                     // 只有系统确认写入成功才记录备份时间。
                     session.recordSuccessfulBackup(at: Date())
-                    onMessage(BackupExport.successMessage(savedTo: url))
+                    let notice = hasLegacyPaymentDates ? BackupExport.legacyPaymentNotice : ""
+                    onMessage(BackupExport.successMessage(savedTo: url) + notice)
                 case .failure(let error):
                     onMessage(fileOperationFailureMessage(error, fallback: "备份导出失败，请重试。"))
                 }
@@ -451,7 +490,7 @@ private struct BackupFilePickerModifier: ViewModifier {
     let onFolder: (Result<URL, Error>) -> Void
     let onRestored: (BillBackupService.RestoreSummary) -> Void
     let onMessage: (String?) -> Void
-    @State private var pendingRestore: (document: BillBackupDocumentModel, preview: String)?
+    @State private var pendingRestore: (document: BillBackupDocumentModel, preview: String, paymentTargets: [UUID: UUID])?
 
     func body(content: Content) -> some View {
         content
@@ -472,7 +511,7 @@ private struct BackupFilePickerModifier: ViewModifier {
                 ),
                 presenting: pendingRestore
             ) { pending in
-                Button("恢复") { performRestore(pending.document) }
+                Button("恢复") { performRestore(pending.document, paymentTargets: pending.paymentTargets) }
                 Button("取消", role: .cancel) {}
             } message: { pending in
                 Text(pending.preview)
@@ -495,7 +534,7 @@ private struct BackupFilePickerModifier: ViewModifier {
                 onMessage(BackupSettingsView.nothingToRestore(document, summary: summary))
                 return
             }
-            pendingRestore = (document, BackupSettingsView.restorePreview(document, summary: summary))
+            pendingRestore = (document, BackupSettingsView.restorePreview(document, summary: summary), summary.restoredPaymentTargets)
         } catch let error as BackupError {
             onMessage(error.errorDescription)
         } catch {
@@ -516,9 +555,11 @@ private struct BackupFilePickerModifier: ViewModifier {
         return nil
     }
 
-    private func performRestore(_ document: BillBackupDocumentModel) {
+    private func performRestore(_ document: BillBackupDocumentModel, paymentTargets: [UUID: UUID]) {
         do {
-            let summary = try BillBackupService.restoreWithSummary(document, modelContext: modelContext)
+            let summary = try BillBackupService.restoreWithSummary(
+                document, modelContext: modelContext, confirmedPaymentTargets: paymentTargets
+            )
             // 刚从备份文件恢复，用户手里已有备份；导入的账单保留原创建时间，不要立刻弹「还没有备份」。
             if summary.added > 0 {
                 session.snoozeBackupReminder(until: Calendar.current.date(

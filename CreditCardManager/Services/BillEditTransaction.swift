@@ -22,6 +22,17 @@ enum BillEditTransaction {
         let completedAt = bill.completedAt
         do {
             changes()
+            let calendar = Calendar.current
+            if let plan = bill.plan, !calendar.isDate(dueDate, inSameDayAs: bill.dueDate) {
+                let index = BillBackupService.currentPlanOccurrenceIndex(
+                    on: bill.dueDate, plan: plan, calendar: calendar, includingStopped: true
+                )
+                if plan.bills.contains(where: { $0.id != bill.id && calendar.isDate($0.dueDate, inSameDayAs: bill.dueDate) })
+                    || plan.stoppedTransitions?.contains(where: { calendar.isDate($0.scheduledDate, inSameDayAs: bill.dueDate) }) == true
+                    || (index != nil && !plan.bills.contains(where: { $0.occurrenceIndex == index })) {
+                    throw ScheduleIntegrityError.conflictingSchedule
+                }
+            }
             guard BillInputRules.isAllowedAmount(bill.amount) else {
                 throw ValidationError.invalidAmount
             }

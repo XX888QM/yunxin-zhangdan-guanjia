@@ -114,11 +114,19 @@ final class CreditCardManagerUITests: XCTestCase {
             app.swipeUp(velocity: .slow)
         }
         type("1234", into: lastFour)
-        save.tap()
+        wait(for: lastFour, value: "1234")
+        let keyboard = app.keyboards.firstMatch
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 3))
+        XCTAssertTrue(bottomBar.waitForNonExistence(timeout: 3))
+        let keyboardSave = app.buttons["onboarding.quick.save"]
+        XCTAssertTrue(keyboardSave.isHittable)
+        XCTAssertLessThanOrEqual(keyboardSave.frame.maxY, keyboard.frame.minY)
+        keyboardSave.tap()
+        XCTAssertTrue(keyboard.waitForNonExistence(timeout: 3))
         XCTAssertTrue(error.waitForExistence(timeout: 3), "打字时保存也应看到原因")
         XCTAssertEqual(error.label, "请选择还款日")
-        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 3))
         XCTAssertTrue(error.isHittable)
+        XCTAssertLessThanOrEqual(error.frame.maxY, save.frame.minY)
     }
 
     @MainActor
@@ -386,21 +394,37 @@ final class CreditCardManagerUITests: XCTestCase {
     }
 
     @MainActor
-    func testHomeSectionTitleScrollsAwayWithItsCards() {
+    func testHomeSectionTitleScrollsAwayWithItsCards() throws {
         let app = launchCompletedApp(arguments: [
-            "-ui-testing", "-ui-seed-dashboard", "-ui-seed-multiple-occurrences", "-ui-notifications-authorized"
+            "-ui-testing", "-ui-seed-dashboard", "-ui-seed-multiple-occurrences", "-ui-seed-sensitive-plan",
+            "-ui-notifications-authorized"
         ])
         let title = app.staticTexts["home.section.today"]
-        let card = app.buttons.matching(identifier: "home.bill.open")
-            .matching(NSPredicate(format: "label CONTAINS %@", "逾期3期")).firstMatch
         XCTAssertTrue(title.waitForExistence(timeout: 5))
-        XCTAssertTrue(card.waitForExistence(timeout: 5))
-        let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.02, dy: 0.7))
-        for _ in 0..<9 where title.exists && card.exists {
-            XCTAssertLessThanOrEqual(title.frame.maxY, card.frame.minY, "分组标题不能压在账单上")
-            start.press(forDuration: 0.05, thenDragTo: start.withOffset(CGVector(dx: 0, dy: -90)),
+        let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.1, dy: 0.7))
+        let end = start.withOffset(CGVector(dx: 0, dy: -app.frame.height * 0.1))
+        var checkedFrames = 0
+        for _ in 0..<12 {
+            var nodes = [try app.snapshot()]
+            var titleFrame: CGRect?
+            var cardFrame: CGRect?
+            while let node = nodes.popLast() {
+                if node.identifier == "home.section.today", node.elementType == .staticText {
+                    titleFrame = node.frame
+                } else if node.identifier == "home.bill.open", node.elementType == .button, node.label.contains("逾期3期") {
+                    cardFrame = node.frame
+                }
+                nodes.append(contentsOf: node.children)
+            }
+            if let titleFrame, let cardFrame {
+                XCTAssertLessThanOrEqual(titleFrame.maxY, cardFrame.minY, "分组标题不能压在账单上")
+                checkedFrames += 1
+            }
+            if checkedFrames > 0 && titleFrame == nil { break }
+            start.press(forDuration: 0.05, thenDragTo: end,
                         withVelocity: .slow, thenHoldForDuration: 0.3)
         }
+        XCTAssertGreaterThan(checkedFrames, 1, "滚动前后均应检查分组标题和首张账单的位置")
         XCTAssertFalse(title.exists && title.isHittable, "分组标题应随账单一起滚走")
     }
 

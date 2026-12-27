@@ -250,3 +250,133 @@ private final class WidgetDeletionNotificationCenter: NotificationCenterClient {
     func removeAllPending() {}
     func removeAllDelivered() {}
 }
+
+extension WidgetSnapshotStoreTests {
+    @MainActor
+    func testUpcomingOverflowEntersSevenDayWindowWithoutOpeningApp() {
+        let rows = (0..<33).map { _ in bill("房租", due: date(29), amount: 10) }
+        let snapshot = WidgetSnapshotStore.makeSnapshot(
+            bills: rows, preferences: .default, now: date(20), calendar: calendar
+        )
+        XCTAssertEqual(snapshot.bills.count, 32)
+        XCTAssertEqual(snapshot.omittedUpcomingByDay?.count, 1)
+        XCTAssertNil(snapshot.omittedUpcomingByDay?.first?.remainingAmount)
+        WidgetSnapshotStore.save(snapshot, to: defaults)
+        let archive = WidgetSnapshotStore.load(from: defaults)
+        XCTAssertEqual(archive, snapshot)
+        XCTAssertEqual(archive.display(at: date(21), calendar: calendar).totalCount, 0)
+        let result = archive.display(at: date(22), calendar: calendar)
+        XCTAssertFalse(result.isStale)
+        XCTAssertEqual(result.totalCount, 33)
+        XCTAssertEqual(result.sevenDayCount, 33)
+        XCTAssertNil(result.sevenDayTotal)
+    }
+
+    @MainActor
+    func testOmittedPastPendingBillCountsAsOpenWithoutOverdueOrIncompleteTotal() {
+        let rows = (0..<16).map { _ in bill("房租", due: date(19), amount: 10) }
+            + [bill("待填", due: date(18), amount: 0, pending: true)]
+        let snapshot = WidgetSnapshotStore.makeSnapshot(
+            bills: rows,
+            preferences: .init(overdueFrequency: .dailyOnce, privacyMode: .full),
+            now: date(20), calendar: calendar
+        )
+        XCTAssertEqual(snapshot.bills.count, 16)
+        let result = snapshot.display(at: date(20), calendar: calendar)
+        XCTAssertEqual(result.totalCount, 17)
+        XCTAssertEqual(result.overdueCount, 16)
+        XCTAssertEqual(result.sevenDayCount, 0)
+        XCTAssertNil(result.sevenDayTotal)
+    }
+
+    @MainActor
+    func testDailyOverflowIncludesRemainingAmountsUntilPendingBillEntersWindow() {
+        let rows = (0..<32).map { _ in bill("房租", due: date(20), amount: 10) }
+            + [
+                bill("部分还款", due: date(21), amount: 80, paid: 30),
+                bill("待填", due: date(28), amount: 0, pending: true)
+            ]
+        let snapshot = WidgetSnapshotStore.makeSnapshot(
+            bills: rows,
+            preferences: .init(overdueFrequency: .dailyOnce, privacyMode: .full),
+            now: date(20), calendar: calendar
+        )
+        XCTAssertEqual(snapshot.bills.count, 32)
+        XCTAssertEqual(snapshot.omittedUpcomingByDay?.count, 2)
+        let today = snapshot.display(at: date(20), calendar: calendar)
+        XCTAssertEqual(today.totalCount, 33)
+        XCTAssertEqual(today.sevenDayTotal, 370)
+        let later = snapshot.display(at: date(22), calendar: calendar)
+        XCTAssertEqual(later.totalCount, 34)
+        XCTAssertEqual(later.overdueCount, 33)
+        XCTAssertEqual(later.sevenDayCount, 1)
+        XCTAssertNil(later.sevenDayTotal)
+    }
+
+    @MainActor
+    func testStaleSnapshotWithOpenBillsHidesDetailsAndTotal() {
+        let snapshot = WidgetSnapshotStore.makeSnapshot(
+            bills: [bill("房租", due: date(20), amount: 123)],
+            preferences: .init(overdueFrequency: .dailyOnce, privacyMode: .full),
+            now: date(20), calendar: calendar
+        )
+        XCTAssertEqual(snapshot.display(at: date(22), calendar: calendar).sevenDayTotal, 123)
+        let stale = snapshot.display(at: date(23), calendar: calendar)
+        XCTAssertTrue(stale.isStale)
+        XCTAssertTrue(stale.bills.isEmpty)
+        XCTAssertNil(stale.sevenDayTotal)
+    }
+
+    func testLegacySnapshotRequestsRefreshOnlyWhenOmittedBillsEnterWindow() throws {
+        let snapshot = WidgetSnapshot(
+            bills: [WidgetBillSnapshot(
+                id: UUID(), name: "房租", dueDate: date(20), remainingAmount: 100, amountPending: false
+            )],
+            showsAmounts: true, generatedAt: date(20), omittedUpcomingFrom: date(28)
+        )
+        let archive = try JSONDecoder().decode(WidgetSnapshot.self, from: JSONEncoder().encode(snapshot))
+        XCTAssertEqual(archive.display(at: date(20), calendar: calendar).sevenDayTotal, 100)
+        let later = archive.display(at: date(21), calendar: calendar)
+        XCTAssertTrue(later.isStale)
+        XCTAssertNil(later.sevenDayTotal)
+    }
+
+    func testLegacySnapshotAtPastBillLimitRequiresRefreshBasedOnGenerationDay() throws {
+        let past = (0..<16).map { _ in
+            WidgetBillSnapshot(id: UUID(), name: "房租", dueDate: date(19), remainingAmount: 10, amountPending: false)
+        }
+        let legacy = WidgetSnapshot(
+            bills: past, showsAmounts: true, generatedAt: date(20),
+            omittedOverdueCount: 0, omittedOverdueAmount: 0
+        )
+        let archive = try JSONDecoder().decode(WidgetSnapshot.self, from: JSONEncoder().encode(legacy))
+        let stale = archive.display(at: date(20), calendar: calendar)
+        XCTAssertTrue(stale.isStale)
+        XCTAssertNil(stale.sevenDayTotal)
+        var complete = legacy
+        complete.omittedPastPendingCount = 0
+        XCTAssertEqual(complete.display(at: date(20), calendar: calendar).sevenDayTotal, 160)
+
+        var notFullWhenGenerated = legacy
+        notFullWhenGenerated.generatedAt = date(19).addingTimeInterval(3_600)
+        XCTAssertFalse(notFullWhenGenerated.display(at: date(20), calendar: calendar).isStale)
+    }
+
+    func testPastPendingBillHasPendingTitleWhenCrossingMidnight() {
+        let pending = WidgetBillSnapshot(
+            id: UUID(), name: "信用卡", dueDate: date(20), remainingAmount: nil, amountPending: true
+        )
+        let upcoming = WidgetBillSnapshot(
+            id: UUID(), name: "房租", dueDate: date(22), remainingAmount: 100, amountPending: false
+        )
+        let archive = WidgetSnapshot(bills: [pending, upcoming], showsAmounts: true, generatedAt: date(20))
+        XCTAssertFalse(pending.isPastPending(at: date(20), calendar: calendar))
+        XCTAssertEqual(archive.display(at: date(20), calendar: calendar).statusTitle, "未来 7 天")
+        let tomorrow = archive.display(at: date(21), calendar: calendar)
+        XCTAssertTrue(pending.isPastPending(at: date(21), calendar: calendar))
+        XCTAssertEqual(tomorrow.overdueCount, 0)
+        XCTAssertEqual(tomorrow.pastPendingCount, 1)
+        XCTAssertEqual(tomorrow.totalCount, 2)
+        XCTAssertEqual(tomorrow.statusTitle, "待填金额 1 笔")
+    }
+}

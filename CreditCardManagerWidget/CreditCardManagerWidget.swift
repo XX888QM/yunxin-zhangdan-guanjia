@@ -64,7 +64,21 @@ private struct WidgetView: View {
 
     var body: some View {
         Group {
-            if isLockScreen {
+            if isLockScreen && snapshot.isStale {
+                if family == .accessoryCircular {
+                    ZStack {
+                        AccessoryWidgetBackground()
+                        Text("待更新")
+                            .font(.caption2.bold())
+                            .minimumScaleFactor(0.7)
+                            .lineLimit(1)
+                    }
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("请打开应用更新账单")
+                } else {
+                    Text("请打开应用更新账单")
+                }
+            } else if isLockScreen {
                 LockScreenWidgetView(family: family, date: date, snapshot: snapshot)
             } else if snapshot.bills.isEmpty {
                 EmptyWidgetView(isStale: snapshot.isStale)
@@ -105,27 +119,25 @@ private struct LockScreenWidgetView: View {
                 Text("已逾期 \(snapshot.overdueCount) 笔，请尽快处理")
                     .privacySensitive()
             } else if let first {
-                Text("\(first.name ?? "账单") \(dueSentence(from: date, to: first.dueDate))")
+                Text("\(first.name ?? "账单") \(dueSentence(from: date, bill: first))")
                     .privacySensitive()
             } else {
-                Text(snapshot.isStale ? "请打开应用更新账单" : "未来 7 天暂无待办")
+                Text("未来 7 天暂无待办")
             }
         case .accessoryCircular:
             ZStack {
                 AccessoryWidgetBackground()
                 VStack(spacing: 0) {
-                    Text("\(snapshot.overdueCount > 0 ? snapshot.overdueCount : snapshot.totalCount)")
+                    Text("\(circularCount)")
                         .font(.title2.bold())
                         .widgetAccentable()
                         .privacySensitive()
-                    Text(snapshot.overdueCount > 0 ? "逾期" : (snapshot.hasOnlyReminderItems ? "待办" : "待还"))
+                    Text(circularLabel)
                         .font(.caption2)
                 }
             }
             .accessibilityElement(children: .combine)
-            .accessibilityLabel(snapshot.overdueCount > 0
-                ? "已逾期\(snapshot.overdueCount)笔"
-                : "未来七天共\(snapshot.totalCount)笔待处理")
+            .accessibilityLabel(snapshot.totalCount > 0 ? rectangularTitle : "未来 7 天暂无待办")
             .widgetURL(first.map(billURL))
         default:
             // 大字号下三行超出 76pt 高：放不下就合成两行（逾期天数在前，名字可被截断）。
@@ -147,10 +159,10 @@ private struct LockScreenWidgetView: View {
                 .widgetAccentable()
                 .privacySensitive()
             if let first {
-                Text("\(dueText(from: date, to: first.dueDate)) · \(first.name ?? "账单")")
+                Text("\(dueText(from: date, bill: first)) · \(first.name ?? "账单")")
                     .lineLimit(1)
                     .privacySensitive()
-                let amount = amountText(first)
+                let amount = amountText(first, at: date)
                 if showsAmount, !amount.isEmpty {
                     Text(amount)
                         .lineLimit(1)
@@ -158,15 +170,26 @@ private struct LockScreenWidgetView: View {
                         .privacySensitive()
                 }
             } else {
-                Text(snapshot.isStale ? "请打开应用更新账单" : "暂无待办")
+                Text("暂无待办")
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var rectangularTitle: String {
-        if snapshot.overdueCount > 0 { return "已逾期 \(snapshot.overdueCount) 笔" }
+        if snapshot.overdueCount > 0 || snapshot.pastPendingCount > 0 { return snapshot.statusTitle }
         return snapshot.totalCount > 0 ? "未来 7 天 \(snapshot.totalCount) 笔" : "未来 7 天"
+    }
+
+    private var circularCount: Int {
+        if snapshot.overdueCount > 0 { return snapshot.overdueCount }
+        return snapshot.pastPendingCount > 0 ? snapshot.pastPendingCount : snapshot.totalCount
+    }
+
+    private var circularLabel: String {
+        if snapshot.overdueCount > 0 { return "逾期" }
+        if snapshot.pastPendingCount > 0 { return "待填" }
+        return snapshot.hasOnlyReminderItems ? "待办" : "待还"
     }
 }
 
@@ -209,7 +232,7 @@ private struct WidgetHeader: View {
                     .frame(width: 26, height: 26)
                     .background(.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
             }
-            Text(overdue > 0 ? "已逾期 \(overdue) 笔" : "未来 7 天")
+            Text(snapshot.statusTitle)
                 .font(.caption.weight(.bold))
                 .foregroundStyle(overdue > 0 ? WidgetColor.overdue : .white)
                 .lineLimit(1)
@@ -228,9 +251,7 @@ private struct WidgetHeader: View {
         }
         .foregroundStyle(.white)
         .accessibilityElement(children: .combine)
-        .accessibilityLabel(overdue > 0
-            ? "已逾期\(overdue)笔，共\(snapshot.totalCount)笔待处理"
-            : "未来七天共\(snapshot.totalCount)笔待处理")
+        .accessibilityLabel("\(snapshot.statusTitle)，共\(snapshot.totalCount)笔待处理")
         .privacySensitive()
     }
 }
@@ -328,7 +349,7 @@ private struct BillRow: View {
                     .lineLimit(1)
                 Spacer(minLength: 2)
                 DueBadge(date: date, bill: bill)
-                Text(amountText(bill))
+                Text(amountText(bill, at: date))
                     .font(.caption2.weight(.bold))
                     .lineLimit(1)
                     .fixedSize()
@@ -349,8 +370,8 @@ private struct DueBadge: View {
     let bill: WidgetBillSnapshot
 
     var body: some View {
-        let color = dueColor(from: date, to: bill.dueDate)
-        Text(dueText(from: date, to: bill.dueDate))
+        let color = bill.isPastPending(at: date) ? WidgetColor.soon : dueColor(from: date, to: bill.dueDate)
+        Text(dueText(from: date, bill: bill))
             .font(.caption2.weight(.bold))
             .foregroundStyle(color)
             .lineLimit(1)
@@ -427,8 +448,8 @@ private func summaryFooter(_ snapshot: WidgetDisplaySnapshot, shownCount: Int) -
 }
 
 /// 列表行显示的金额：没填金额写「金额待填」，到期事项（剩余 0）不显示金额。
-private func amountText(_ bill: WidgetBillSnapshot) -> String {
-    if bill.amountPending { return "金额待填" }
+private func amountText(_ bill: WidgetBillSnapshot, at date: Date) -> String {
+    if bill.amountPending { return bill.isPastPending(at: date) ? "" : "待填金额" }
     guard let remaining = bill.remainingAmount, remaining > 0 else { return "" }
     return currency(remaining)
 }
@@ -449,8 +470,9 @@ private func dueDays(from date: Date, to dueDate: Date) -> Int {
     ).day ?? 0
 }
 
-private func dueText(from date: Date, to dueDate: Date) -> String {
-    let days = dueDays(from: date, to: dueDate)
+private func dueText(from date: Date, bill: WidgetBillSnapshot) -> String {
+    if bill.isPastPending(at: date) { return "待填金额" }
+    let days = dueDays(from: date, to: bill.dueDate)
     return switch days {
     case ..<0: "逾期\(-days)天"
     case 0: "今日"
@@ -460,9 +482,9 @@ private func dueText(from date: Date, to dueDate: Date) -> String {
 }
 
 /// 「今天到期」「3天后到期」；逾期时直接写「逾期2天」。
-private func dueSentence(from date: Date, to dueDate: Date) -> String {
-    let due = dueText(from: date, to: dueDate)
-    return dueDays(from: date, to: dueDate) < 0 ? due : due + "到期"
+private func dueSentence(from date: Date, bill: WidgetBillSnapshot) -> String {
+    let due = dueText(from: date, bill: bill)
+    return dueDays(from: date, to: bill.dueDate) < 0 ? due : due + "到期"
 }
 
 /// 逾期红、3 天内橙，其余白色 70%。
@@ -475,13 +497,13 @@ private func dueColor(from date: Date, to dueDate: Date) -> Color {
 
 private func rowAccessibility(date: Date, bill: WidgetBillSnapshot) -> String {
     let amount: String? = if bill.amountPending {
-        "金额待填"
+        bill.isPastPending(at: date) ? nil : "待填金额"
     } else if let remaining = bill.remainingAmount {
         remaining > 0 ? currency(remaining) : nil
     } else {
         "金额已隐藏"
     }
-    return [bill.name ?? "账单", dueSentence(from: date, to: bill.dueDate), amount]
+    return [bill.name ?? "账单", dueSentence(from: date, bill: bill), amount]
         .compactMap { $0 }
         .joined(separator: "，")
 }

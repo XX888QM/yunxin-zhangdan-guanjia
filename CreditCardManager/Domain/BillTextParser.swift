@@ -9,6 +9,7 @@ struct ParsedBillText: Sendable, Equatable {
     var minimumPayment: Decimal?
     var dueDate: Date?
     var statementDate: Date?
+    var statementMonth: Date?
     /// 账期有冲突或日期无效时，保留识别出的金额供核对，禁止按无日期短信自动填入。
     var hasDateConflict = false
 
@@ -45,11 +46,18 @@ enum BillTextParser {
         let monthHints = statementMonthPatterns.flatMap {
             $0.matches(in: normalized, range: NSRange(normalized.startIndex..., in: normalized))
         }
+        func inferredStatementYear(month: Int) -> Int? {
+            if case let .date(year?, _, _)? = collector.best(.statementDate) { return year }
+            if case let .date(year?, dueMonth, _)? = collector.best(.dueDate) {
+                return year - (month > dueMonth ? 1 : 0)
+            }
+            return nil
+        }
         let parsedMonths = monthHints.compactMap { match -> Date? in
-            guard let y = Range(match.range(at: 1), in: normalized), let year = Int(normalized[y]),
-                  let m = Range(match.range(at: 2), in: normalized), let month = Int(normalized[m]),
-                  (1...12).contains(month) else { return nil }
-            return calendar.date(from: DateComponents(year: year, month: month, day: 1))
+            guard let m = Range(match.range(at: 2), in: normalized), let month = Int(normalized[m]) else { return nil }
+            let year = Range(match.range(at: 1), in: normalized).flatMap { Int(normalized[$0]) }
+            return resolveDate(year: year ?? inferredStatementYear(month: month), month: month, day: 1,
+                               field: .statementDate, now: now, calendar: calendar)
         }
         let months = Set(parsedMonths)
         // 有账单年月时，缺年的还款日要接在这期之后，不能把旧金额推到明年。
@@ -59,9 +67,8 @@ enum BillTextParser {
             if let anchor, year == nil {
                 let rollover = month < calendar.component(.month, from: anchor)
                 resolvedYear = calendar.component(.year, from: anchor) + (rollover ? 1 : 0)
-            } else if field == .statementDate, year == nil,
-                      case let .date(dueYear?, dueMonth, _)? = collector.best(.dueDate) {
-                resolvedYear = dueYear - (month > dueMonth ? 1 : 0)
+            } else if field == .statementDate, year == nil {
+                resolvedYear = inferredStatementYear(month: month)
             }
             guard let result = resolveDate(year: resolvedYear, month: month, day: day, field: field,
                                            now: now, calendar: calendar) else { return nil }
@@ -92,6 +99,7 @@ enum BillTextParser {
             minimumPayment: amount(.minimumPayment),
             dueDate: hasDateConflict ? nil : dueDate,
             statementDate: hasDateConflict ? nil : statementDate,
+            statementMonth: hasDateConflict ? nil : months.first,
             hasDateConflict: hasDateConflict
         )
     }
@@ -174,7 +182,7 @@ enum BillTextParser {
     private static let leadingDate = regex("^" + gapPattern + "(?:" + fullDatePattern + "|" + monthDayPattern + "|" + shortDatePattern + ")")
     private static let anyAmount = regex("(?<![\\d.,])" + amountPattern)
     private static let anyDate = regex("(?<!\\d)(?:" + fullDatePattern + "|" + monthDayPattern + "|" + shortDatePattern + ")")
-    private static let yearMonth = #"(?<!\d)(20\d{2}|2100) ?[年/.\-] ?(\d{1,2})(?!\d) ?月?份?"#
+    private static let yearMonth = #"(?<!\d)(?:(20\d{2}|2100) ?[年/.\-] ?|(?=\d{1,2} ?月))(\d{1,2})(?!\d) ?月?份?"#
     private static let statementMonthPatterns = [
         regex(yearMonth + " ?(?:信用卡)?账单"), regex("账单月份? *[:为]? *" + yearMonth)
     ]

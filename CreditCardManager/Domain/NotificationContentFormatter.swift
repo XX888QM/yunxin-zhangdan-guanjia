@@ -135,6 +135,12 @@ enum NotificationContentFormatter {
         days: Int,
         privacy: NotificationPrivacyMode
     ) -> (String, String) {
+        if amountPending {
+            if privacy == .hideNameAndAmount {
+                return ("账单提醒", "您有一笔账单已过到期日，请核对并填写金额。")
+            }
+            return ("待填写账单金额", "\(billName) 已过到期日，请核对并填写本期金额。")
+        }
         switch privacy {
         case .full:
             let amount = amountPhrase(remaining: remainingAmount, amountPending: amountPending)

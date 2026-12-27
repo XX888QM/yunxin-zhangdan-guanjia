@@ -21,7 +21,9 @@ struct RecurrenceRule: Equatable, Sendable {
     var statementOffset: StatementOffset? = nil
 }
 
-struct RecurrenceOccurrence: Equatable, Sendable {
+typealias StoppedTransition = RecurrenceOccurrence
+
+struct RecurrenceOccurrence: Codable, Equatable, Sendable {
     let index: Int
     let scheduledDate: Date
 }
@@ -295,9 +297,14 @@ enum BillRules {
     static func statementDate(
         forDueDate dueDate: Date,
         statementDay: Int,
+        scheduledDay: Int? = nil,
         calendar: Calendar
     ) -> Date? {
-        let dueDay = calendar.component(.day, from: dueDate)
+        var dueDay = calendar.component(.day, from: dueDate)
+        if let scheduledDay, scheduledDay > dueDay, scheduledDay <= 31,
+           calendar.range(of: .day, in: .month, for: dueDate)?.count == dueDay {
+            dueDay = scheduledDay
+        }
         guard let dueMonthStart = calendar.date(
             from: calendar.dateComponents([.year, .month], from: dueDate)
         ) else {

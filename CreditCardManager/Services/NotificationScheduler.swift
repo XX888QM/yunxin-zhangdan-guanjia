@@ -27,14 +27,23 @@ protocol NotificationCenterClient: Sendable {
     func badgeSetting() async -> UNNotificationSetting
     /// 提醒会不会出现在屏幕上；只用来在「通知」页提示用户去系统设置打开。
     func alertSetting() async -> UNNotificationSetting
-    func deliveredIdentifiers() async -> [String]
+    func deliveredRequests() async -> [UNNotificationRequest]
 }
 
 extension NotificationCenterClient {
     func setBadgeCount(_ count: Int) async {}
     func badgeSetting() async -> UNNotificationSetting { .notSupported }
     func alertSetting() async -> UNNotificationSetting { .notSupported }
-    func deliveredIdentifiers() async -> [String] { [] }
+    func deliveredRequests() async -> [UNNotificationRequest] { [] }
+}
+
+extension Bill {
+    var scheduledDayOfMonth: Int? {
+        guard let plan, plan.recurrenceUnit == .month, plan.statementOffset == nil,
+              occurrenceIndex >= plan.scheduleBaseIndex,
+              Calendar.current.isDate(scheduledDueDate, inSameDayAs: dueDate) else { return nil }
+        return Calendar.current.component(.day, from: plan.startDate)
+    }
 }
 
 struct BillReminderSnapshot: Sendable {
@@ -52,6 +61,7 @@ struct BillReminderSnapshot: Sendable {
     let reminderMinute: Int
     /// 1...31 时为信用卡出账日；缺省则不安排催填。
     let statementDay: Int?
+    let scheduledDay: Int?
     /// 到期事项（无金额）：未标记「已办」前照常提醒，文案不提金额。
     var isReminderItem: Bool = false
     /// 宽限天数 > 0 时，在宽限期最后一天额外提醒一次。
@@ -71,7 +81,8 @@ struct BillReminderSnapshot: Sendable {
         reminderOffsets: [Int] = [7, 3, 1, 0],
         reminderHour: Int = 9,
         reminderMinute: Int = 0,
-        statementDay: Int? = nil
+        statementDay: Int? = nil,
+        scheduledDay: Int? = nil
     ) {
         self.billID = billID
         self.planID = planID
@@ -84,6 +95,7 @@ struct BillReminderSnapshot: Sendable {
         self.reminderHour = reminderHour
         self.reminderMinute = reminderMinute
         self.statementDay = statementDay
+        self.scheduledDay = scheduledDay
     }
 
     init(bill: Bill) {
@@ -96,6 +108,7 @@ struct BillReminderSnapshot: Sendable {
             && bill.payments.isEmpty
         cardName = bill.displayName
         dueDate = bill.dueDate
+        scheduledDay = bill.scheduledDayOfMonth
         remainingAmount = BillRules.remaining(amount: bill.amount, paid: bill.paidAmount)
         amountPending = bill.amountPending
         reminderOffsets = bill.plan?.reminderOffsets ?? [7, 3, 1, 0]
@@ -211,6 +224,17 @@ struct UpcomingBillReminder: Sendable, Equatable {
     let billID: UUID
     let fireDate: Date
     let kind: Kind
+
+    func coversDueDay(of snapshot: BillReminderSnapshot, calendar: Calendar) -> Bool {
+        guard billID == snapshot.billID else { return false }
+        return coversDueDay(at: calendar.date(
+            bySettingHour: snapshot.reminderHour, minute: snapshot.reminderMinute, second: 0, of: snapshot.dueDate
+        ))
+    }
+
+    fileprivate func coversDueDay(at expected: Date?) -> Bool {
+        (kind == .dueToday || kind == .snoozed) && fireDate == expected
+    }
 }
 
 /// 差量比较签名。
@@ -287,8 +311,8 @@ final class SystemNotificationCenterClient: NotificationCenterClient {
         return settings.alertStyle == .none ? .disabled : settings.alertSetting
     }
 
-    func deliveredIdentifiers() async -> [String] {
-        await center.deliveredNotifications().map(\.request.identifier)
+    func deliveredRequests() async -> [UNNotificationRequest] {
+        await center.deliveredNotifications().map(\.request)
     }
 }
 
@@ -373,6 +397,7 @@ final class NotificationScheduler: ObservableObject {
     private var clearGeneration = 0
     private var operationGeneration = 0
     private var pendingCancellations: [UUID: UUID] = [:]
+    private var pendingReceipts: [UUID: UUID] = [:]
     private var lastDueRequests: [UUID: Date] = [:]
     private static let unverifiedKey = "reminder.unverifiedDelivery"
     @Published private(set) var hasUnverifiedDelivery: Bool {
@@ -586,16 +611,25 @@ final class NotificationScheduler: ObservableObject {
     /// 只读：系统里最近要发的账单提醒（含延后 1 小时），按发送时间升序；串行在对账/取消之后，不增删任何请求。
     func upcomingBillReminders(limit: Int) async -> [UpcomingBillReminder] {
         await enqueueMutation { [self] in
-            let reminders = await center.pendingRequests().compactMap { request -> UpcomingBillReminder? in
-                guard let kind = UpcomingBillReminder.Kind(identifier: request.identifier),
-                      let fireDate = fireDate(of: request.trigger) else { return nil }
-                let rawBillID = request.content.userInfo[Self.billIDUserInfoKey] as? String
-                guard let billID = rawBillID.flatMap(UUID.init(uuidString:))
-                        ?? Self.billID(fromIdentifier: request.identifier) else { return nil }
-                return UpcomingBillReminder(billID: billID, fireDate: fireDate, kind: kind)
-            }
+            let reminders = await center.pendingRequests().compactMap { upcomingReminder(for: $0) }
             return Array(reminders.sorted { $0.fireDate < $1.fireDate }.prefix(max(0, limit)))
         }.value
+    }
+
+    private func upcomingReminder(for request: UNNotificationRequest) -> UpcomingBillReminder? {
+        guard var kind = UpcomingBillReminder.Kind(identifier: request.identifier) else { return nil }
+        let rawBillID = request.content.userInfo[Self.billIDUserInfoKey] as? String
+        guard let billID = rawBillID.flatMap(UUID.init(uuidString:))
+                ?? Self.billID(fromIdentifier: request.identifier) else { return nil }
+        if kind == .snoozed {
+            guard request.identifier == Self.snoozeIdentifier(for: billID), let date = fixedFireDate(of: request) else { return nil }
+            return UpcomingBillReminder(billID: billID, fireDate: date, kind: kind)
+        }
+        guard let date = fireDate(of: request.trigger) else { return nil }
+        if kind == .overdue, request.content.categoryIdentifier == Self.fillCategoryIdentifier {
+            kind = .fillAmount
+        }
+        return UpcomingBillReminder(billID: billID, fireDate: date, kind: kind)
     }
 
     /// 本 App 的日历触发器（含 1.0.12 起的延后提醒）都带完整年月日时分，直接换算，不受「现在」影响。
@@ -605,6 +639,14 @@ final class NotificationScheduler: ObservableObject {
         return trigger.dateComponents.year == nil
             ? trigger.nextTriggerDate()
             : calendar.date(from: trigger.dateComponents)
+    }
+
+    private func fixedFireDate(of request: UNNotificationRequest) -> Date? {
+        guard let trigger = request.trigger as? UNCalendarNotificationTrigger, !trigger.repeats else { return nil }
+        let components = trigger.dateComponents
+        guard components.year != nil, components.month != nil, components.day != nil,
+              components.hour != nil, components.minute != nil else { return nil }
+        return fireDate(of: trigger)
     }
 
     func plans(
@@ -727,6 +769,7 @@ final class NotificationScheduler: ObservableObject {
         guard let statementDate = offsetStatement ?? BillRules.statementDate(
             forDueDate: snapshot.dueDate,
             statementDay: statementDay,
+            scheduledDay: snapshot.scheduledDay,
             calendar: calendar
         ) else { return [] }
         var plans: [ReminderPlan] = []
@@ -973,7 +1016,18 @@ final class NotificationScheduler: ObservableObject {
                     }
                 }
             }
+            let snoozes = pending.compactMap { request -> UpcomingBillReminder? in
+                guard request.identifier.hasPrefix(Self.snoozeIdentifierPrefix),
+                      let reminder = upcomingReminder(for: request), reminder.fireDate > current else { return nil }
+                return reminder
+            }
+            for snooze in snoozes where snooze.coversDueDay(at: report.missingDueDays[snooze.billID]) {
+                report.missingDueDays[snooze.billID] = nil
+            }
             let missing = report.missingDueDays.filter { $0.value > current && $0.value < cutoff }
+            for snooze in snoozes where snooze.fireDate < cutoff && missing[snooze.billID] == nil {
+                report.nearTermUncoveredBillIDs.remove(snooze.billID)
+            }
             if missingDueDays != missing { missingDueDays = missing }
             if !report.failedOnlyForAuthorization {
                 report.failures.append(contentsOf: await refreshSnoozes(for: snapshots, pending: pending))
@@ -991,6 +1045,24 @@ final class NotificationScheduler: ObservableObject {
     private func nearTermCutoff(at date: Date) -> Date {
         calendar.date(byAdding: .day, value: NotificationReconcileReport.nearTermDays + 1,
                       to: calendar.startOfDay(for: date)) ?? date
+    }
+
+    private enum DeliveryMatch {
+        case confirmed, absent, uncertain
+    }
+
+    private func deliveryMatch(
+        in delivered: [UNNotificationRequest], identifier: String, at date: Date
+    ) -> DeliveryMatch {
+        var result = DeliveryMatch.absent
+        for request in delivered where request.identifier == identifier {
+            guard let fire = fixedFireDate(of: request) else {
+                result = .uncertain
+                continue
+            }
+            if fire == date { return .confirmed }
+        }
+        return result
     }
 
     private func dueDayOverrides(
@@ -1015,12 +1087,18 @@ final class NotificationScheduler: ObservableObject {
             }
         }
         guard !elapsed.isEmpty else { return (overrides, 0) }
-        let delivered = Set(await center.deliveredIdentifiers())
+        let delivered = await center.deliveredRequests()
         let retry = Date(timeIntervalSinceReferenceDate: now().timeIntervalSinceReferenceDate.rounded(.up) + 1)
         var unverified = 0
         for (id, due) in elapsed {
-            guard pendingCancellations[id] == nil,
-                  !delivered.contains(Self.identifier(for: id, suffix: "day.0")) else { continue }
+            guard pendingCancellations[id] == nil else { continue }
+            switch deliveryMatch(in: delivered, identifier: Self.identifier(for: id, suffix: "day.0"), at: due) {
+            case .confirmed: continue
+            case .uncertain:
+                unverified += 1
+                continue
+            case .absent: break
+            }
             if let prior = lastDueRequests[id], calendar.isDate(prior, inSameDayAs: due), prior <= planningDate {
                 unverified += 1
             } else if calendar.isDate(retry, inSameDayAs: due) {
@@ -1136,13 +1214,17 @@ final class NotificationScheduler: ObservableObject {
         let authorization = await center.authorizationStatus()
         if authorization == .denied || authorization == .notDetermined {
             let pending = await center.pendingRequests()
-            let privacySnoozeIDs = preferences.privacyMode == .full ? [] : pending
-                .filter { $0.identifier.hasPrefix(Self.snoozeIdentifierPrefix) }
+            let idsToRemove = pending
+                .filter {
+                    $0.identifier.hasPrefix(Self.snoozeIdentifierPrefix) &&
+                        !cancellationPending(for: $0.identifier) &&
+                        !Self.meetsPrivacyMode($0, privacy: preferences.privacyMode)
+                }
                 .map(\.identifier)
-            let idsToRemove = privacySnoozeIDs
             if !idsToRemove.isEmpty {
                 center.removePending(ids: idsToRemove)
                 center.removeDelivered(ids: idsToRemove)
+                lostSnooze = true
             }
             guard !snapshots.isEmpty else {
                 return NotificationReconcileReport(removedCount: idsToRemove.count)
@@ -1176,6 +1258,7 @@ final class NotificationScheduler: ObservableObject {
                   BillRules.statementDate(
                     forDueDate: snapshot.dueDate,
                     statementDay: statementDay,
+                    scheduledDay: snapshot.scheduledDay,
                     calendar: calendar
                   ) == nil else { continue }
             planningFailures[snapshot.billID] = "无法计算催填日期"
@@ -1452,8 +1535,8 @@ final class NotificationScheduler: ObservableObject {
                 do {
                     if plan.isDueDay, plan.fireDate <= now() {
                         if let old = existingByID[plan.identifier], fireDate(of: old.trigger) == plan.fireDate { continue }
-                        let delivered = await center.deliveredIdentifiers()
-                        guard !delivered.contains(plan.identifier) else { continue }
+                        let delivered = await center.deliveredRequests()
+                        guard deliveryMatch(in: delivered, identifier: plan.identifier, at: plan.fireDate) == .absent else { continue }
                         let retry = Date(timeIntervalSinceReferenceDate: now().timeIntervalSinceReferenceDate.rounded(.up) + 1)
                         guard calendar.isDate(retry, inSameDayAs: plan.fireDate) else { continue }
                         plan.fireDate = retry
@@ -1522,9 +1605,11 @@ final class NotificationScheduler: ObservableObject {
         }
         // 待发请求可能在两次读取之间正常到点。不要因此撤回其它账单的新提醒。
         let elapsed = unconfirmed.filter { $0.fireDate <= checkedAt }
-        let delivered = elapsed.isEmpty ? Set<String>() : Set(await center.deliveredIdentifiers())
+        let delivered = elapsed.isEmpty ? [] : await center.deliveredRequests()
         let unconfirmedFuture = unconfirmed.filter { $0.fireDate > checkedAt }
-        report.unverifiedDeliveryCount = overrides.unverified + elapsed.count { !delivered.contains($0.identifier) }
+        report.unverifiedDeliveryCount = overrides.unverified + elapsed.count {
+            deliveryMatch(in: delivered, identifier: $0.identifier, at: $0.fireDate) != .confirmed
+        }
         for plan in unconfirmedFuture {
             report.failures.append(NotificationReconcileFailure(
                 billID: plan.billID,
@@ -1635,15 +1720,18 @@ final class NotificationScheduler: ObservableObject {
         }
     }
 
+    private static func meetsPrivacyMode(_ request: UNNotificationRequest, privacy: NotificationPrivacyMode) -> Bool {
+        guard privacy != .full else { return true }
+        guard let value = request.content.userInfo[privacyUserInfoKey] as? String,
+              let previous = NotificationPrivacyMode(rawValue: value) else { return false }
+        return !privacy.hidesMore(than: previous)
+    }
+
     private static func privacySanitized(
         _ request: UNNotificationRequest,
         privacy: NotificationPrivacyMode
     ) -> UNNotificationRequest {
-        guard privacy != .full else { return request }
-        if let value = request.content.userInfo[privacyUserInfoKey] as? String,
-           let previous = NotificationPrivacyMode(rawValue: value), !privacy.hidesMore(than: previous) {
-            return request
-        }
+        if meetsPrivacyMode(request, privacy: privacy) { return request }
         let text = NotificationContentFormatter.snooze(
             sourceTitle: request.content.title, sourceBody: request.content.body, privacy: privacy
         )
@@ -1763,11 +1851,28 @@ final class NotificationScheduler: ObservableObject {
     }
 
     @discardableResult
-    func cancel(billIDs: [UUID]) -> Task<Void, Never> {
+    func cancel(billIDs: [UUID], includingReceipts: Bool = true) -> Task<Void, Never> {
         let bills = Set(billIDs)
+        if includingReceipts {
+            pendingReceipts = pendingReceipts.filter { !bills.contains($0.value) }
+        }
         let token = beginCancellation(bills)
         return enqueueMutation { [self] in
             removeNotifications(for: bills)
+            if includingReceipts, !bills.isEmpty {
+                let pending = await center.pendingRequests()
+                let delivered = await center.deliveredRequests()
+                let receiptIDs = Set((pending + delivered).compactMap { request -> String? in
+                    guard request.identifier.hasPrefix(Self.confirmationIdentifierPrefix),
+                          let rawID = request.content.userInfo[Self.billIDUserInfoKey] as? String,
+                          let id = UUID(uuidString: rawID), bills.contains(id) else { return nil }
+                    return request.identifier
+                })
+                if !receiptIDs.isEmpty {
+                    center.removePending(ids: Array(receiptIDs))
+                    center.removeDelivered(ids: Array(receiptIDs))
+                }
+            }
             finishCancellation(bills, token: token)
             queueRevision &+= 1
         }
@@ -1985,6 +2090,14 @@ final class NotificationScheduler: ObservableObject {
     func performQuickAction(_ action: QuickAction) async {
         guard let quickActionPerformer else { return }
         let generation = clearGeneration
+        let receiptID = UUID()
+        switch action {
+        case .markPaid(let id, _), .markDone(let id, _), .fillAmount(let id, _, _):
+            pendingReceipts[receiptID] = id
+        case .undo(let token):
+            pendingReceipts[receiptID] = BillQuickActions.UndoToken(encoded: token)?.billID
+        }
+        defer { pendingReceipts[receiptID] = nil }
         let result = await quickActionPerformer(action)
         guard generation == clearGeneration else { return }
         let privacy = preferencesProvider().privacyMode
@@ -2000,13 +2113,17 @@ final class NotificationScheduler: ObservableObject {
             content.userInfo[Self.routeUserInfoKey] = Self.routeURL(for: billID).absoluteString
         }
         let request = UNNotificationRequest(
-            identifier: Self.confirmationIdentifierPrefix + UUID().uuidString,
+            identifier: Self.confirmationIdentifierPrefix + receiptID.uuidString,
             content: content,
             trigger: nil
         )
         _ = await enqueueMutation { [self] in
-            guard generation == clearGeneration else { return }
+            guard generation == clearGeneration, result.billID == nil || pendingReceipts[receiptID] == result.billID else { return }
             _ = try? await addIfActive(request, for: nil)
+            if result.billID != nil, pendingReceipts[receiptID] == nil {
+                center.removePending(ids: [request.identifier])
+                center.removeDelivered(ids: [request.identifier])
+            }
         }.value
     }
 
@@ -2025,21 +2142,23 @@ final class NotificationScheduler: ObservableObject {
         let scheduled = await enqueueMutation { [self] in
             let bills = openBillsProvider?()
             let bill = bills?.first { $0.billID == billID }
+            let current = now()
             guard bills == nil || bill != nil,
-                  let nextDay = calendar.date(byAdding: .day, value: 1, to: now()) else { return false }
+                  let nextDay = calendar.date(byAdding: .day, value: 1, to: current) else { return false }
             // 写死完整送达时刻：时间间隔触发器读出来总是「现在 + 1 小时」，隐私重写时重新加入还会从头计时。
             let date = tomorrow
                 ? bill.flatMap {
                     calendar.date(bySettingHour: $0.reminderHour, minute: $0.reminderMinute, second: 0, of: nextDay)
                 } ?? nextDay
-                : now().addingTimeInterval(3_600)
+                : current.addingTimeInterval(3_600)
             let content: UNNotificationContent
             if let bill, let bills {
                 content = snoozeContent(for: bill, at: date, among: bills)
             } else {
+                let canReuseText = openBillsProvider == nil && calendar.isDate(date, inSameDayAs: current)
                 content = snoozeContent(
                     for: billID, from: source,
-                    privacy: tomorrow ? .hideNameAndAmount : preferencesProvider().privacyMode
+                    privacy: canReuseText ? preferencesProvider().privacyMode : .hideNameAndAmount
                 )
             }
             let request = UNNotificationRequest(
@@ -2134,6 +2253,7 @@ final class NotificationScheduler: ObservableObject {
         content.categoryIdentifier = source.categoryIdentifier.isEmpty
             ? Self.notificationCategoryIdentifier : source.categoryIdentifier
         content.userInfo = Self.userInfo(for: billID, revision: source.userInfo[Self.revisionUserInfoKey] as? String)
+        content.userInfo[Self.privacyUserInfoKey] = privacy.rawValue
         return content
     }
 

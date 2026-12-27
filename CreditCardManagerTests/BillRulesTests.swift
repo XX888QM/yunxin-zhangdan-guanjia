@@ -137,6 +137,18 @@ final class BillRulesTests: XCTestCase {
         XCTAssertEqual(calendar.component(.day, from: statement), 10)
     }
 
+    func testStatementDateUsesNominalDayOnlyWhenClampedAtMonthEnd() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        for (year, day) in [(2027, 28), (2028, 29)] {
+            let due = try XCTUnwrap(calendar.date(from: DateComponents(year: year, month: 2, day: day)))
+            let prior = try XCTUnwrap(calendar.date(from: DateComponents(year: year, month: 1, day: 30)))
+            XCTAssertEqual(BillRules.statementDate(forDueDate: due, statementDay: 30, scheduledDay: 31, calendar: calendar), due)
+            XCTAssertEqual(BillRules.statementDate(forDueDate: due, statementDay: 30, scheduledDay: 30, calendar: calendar), prior)
+            XCTAssertEqual(BillRules.statementDate(forDueDate: due.addingTimeInterval(-86400), statementDay: 30, scheduledDay: 31, calendar: calendar), prior)
+        }
+    }
+
     func testFutureDueDaysShareSlotsAcrossFrequenciesBeforeRepeatReminders() {
         let weekly = (0..<5).map { _ in UUID() }
         let monthly = (0..<4).map { _ in UUID() }

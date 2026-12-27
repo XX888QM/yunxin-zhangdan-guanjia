@@ -14,6 +14,7 @@ struct PaymentBackupRecord: Codable {
     var voidedAt: Date?
     var createdAt: Date
     var updatedAt: Date
+    var legacyPaidAtSeconds: TimeInterval? = nil
 }
 
 struct BillBackupRecord: Codable {
@@ -67,6 +68,8 @@ struct PlanBackupRecord: Codable {
     var dueDaysAfterStatement: Int? = nil
     var graceDays: Int? = nil
     var ownerName: String? = nil
+    var stoppedAt: Date? = nil
+    var stoppedTransitions: [StoppedTransition]? = nil
     var bills: [BillBackupRecord]
 }
 
@@ -93,6 +96,7 @@ enum BackupError: LocalizedError {
     case duplicateIdentifier
     case duplicateOccurrenceKey
     case legacyOccurrenceDateConflict
+    case changedPaymentTargets
     case invalidContent
     case missingPaymentLedger(UUID)
     case invalidPaymentRecord(UUID)
@@ -119,6 +123,8 @@ enum BackupError: LocalizedError {
             "备份中有账单的同一期重复，本机数据未更改。"
         case .legacyOccurrenceDateConflict:
             "旧版备份中有与本机同日到期、无法区分的记录，本机数据未更改。"
+        case .changedPaymentTargets:
+            "本机还款记录已变化，请重新选择备份并核对恢复内容。本机数据未更改。"
         case .invalidContent:
             "备份内容已损坏或无效，本机数据未更改。"
         case .missingPaymentLedger:
@@ -142,15 +148,20 @@ enum BackupError: LocalizedError {
 
 @MainActor
 enum BillBackupService {
-    static let currentVersion = 5
+    static let currentVersion = 6
     static let maximumImportBytes = 10 * 1024 * 1024
     static let maximumPlanCount = 2_000
     static let maximumBillCount = 50_000
     static let maximumPaymentCount = 100_000
 
     private static let maximumOccurrenceIndexMagnitude = 10_000_000
-    private static let earliestAllowedDate = Date(timeIntervalSince1970: -2_208_988_800) // 1900-01-01
+    static let earliestAllowedDate = Date(timeIntervalSince1970: -2_208_988_800) // 1900-01-01
     private static let latestAllowedDate = Date(timeIntervalSince1970: 10_413_792_000) // 2300-01-01
+    private static let firstPaymentDay: Date = {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = BeijingTime.zone
+        return calendar.startOfDay(for: earliestAllowedDate)
+    }()
 
     static func readImportData(from url: URL) throws -> Data {
         let file = try FileHandle(forReadingFrom: url)
@@ -167,7 +178,10 @@ enum BillBackupService {
         throw BackupError.backupTooLarge
     }
 
-    static func exportData(modelContext: ModelContext, now: Date, allowEmpty: Bool = true) throws -> Data {
+    static func exportData(
+        modelContext: ModelContext, now: Date, allowEmpty: Bool = true,
+        onLegacyPaymentDates: (() -> Void)? = nil
+    ) throws -> Data {
         let plans = try modelContext.fetch(FetchDescriptor<BillPlan>())
         let bills = try modelContext.fetch(FetchDescriptor<Bill>())
         guard allowEmpty || !plans.isEmpty || !bills.isEmpty else { throw BackupError.emptyAutomaticBackup }
@@ -175,6 +189,7 @@ enum BillBackupService {
             throw BackupError.exportNoteTooLong(billName: tooLong.displayName, dueDate: tooLong.dueDate)
         }
 
+        let billsByPlan = Dictionary(grouping: bills, by: { $0.plan?.id })
         let planRecords = plans.map { plan in
             PlanBackupRecord(
                 id: plan.id,
@@ -204,10 +219,12 @@ enum BillBackupService {
                 dueDaysAfterStatement: plan.dueDaysAfterStatement,
                 graceDays: plan.graceDays,
                 ownerName: plan.ownerName,
-                bills: bills.filter { $0.plan?.id == plan.id }.map(record(for:))
+                stoppedAt: plan.stoppedAt,
+                stoppedTransitions: plan.stoppedTransitions,
+                bills: billsByPlan[plan.id, default: []].map(record(for:))
             )
         }
-        let loose = bills.filter { $0.plan == nil }.map(record(for:))
+        let loose = billsByPlan[nil, default: []].map(record(for:))
 
         let document = BillBackupDocumentModel(
             version: currentVersion,
@@ -223,6 +240,14 @@ enum BillBackupService {
         encoder.outputFormatting = [.sortedKeys]
         let data = try encoder.encode(document)
         guard data.count <= maximumImportBytes else { throw BackupError.backupTooLarge }
+        if let onLegacyPaymentDates {
+            func containsLegacyDate(_ bill: BillBackupRecord) -> Bool {
+                bill.payments?.contains(where: { $0.legacyPaidAtSeconds != nil }) == true
+            }
+            if loose.contains(where: containsLegacyDate) || planRecords.contains(where: { $0.bills.contains(where: containsLegacyDate) }) {
+                onLegacyPaymentDates()
+            }
+        }
         return data
     }
 
@@ -296,16 +321,29 @@ enum BillBackupService {
         var added = 0
         var existing = 0
         var conflictingOccurrences = 0
+        var conflictingPlans = 0
         var outdatedFuture = 0
         var different = 0
         var differentSettings = 0
         var hasUncertainDates = false
+        var hasLegacyPaymentDates = false
+        var restoredPaymentTargets: [UUID: UUID] = [:]
+        var settledPaymentTargets: [Bill] = []
+        var restoredPayments: Int { restoredPaymentTargets.count }
+    }
+
+    private struct PaymentMerge {
+        let local: Bill
+        let incoming: BillBackupRecord
+        let previousUpdate: Date
     }
 
     private struct RestorePreparation {
         let planByID: [UUID: BillPlan]
         let existingIndexFloorByPlan: [UUID: Int]
+        let skippedPlanIDs: Set<UUID>
         let billIDsToRestore: Set<UUID>
+        let paymentMerges: [PaymentMerge]
         let summary: RestoreSummary
     }
 
@@ -328,16 +366,21 @@ enum BillBackupService {
         let existingBillIDs = Set(existingBillByID.keys)
         let existingOccurrenceKeys = Set(existingBills.map(\.occurrenceKey))
         let existingPaymentIDs = Set(try modelContext.fetch(FetchDescriptor<PaymentRecord>()).map(\.id))
-        try validateNoPaymentIDConflicts(
-            in: document,
-            existingBillIDs: existingBillIDs,
-            existingOccurrenceKeys: existingOccurrenceKeys,
-            existingPaymentIDs: existingPaymentIDs
-        )
+        // 各计划已有 V2 账单的最小 occurrenceIndex：导入到已存在计划时，负 index 段从它之下继续。
+        var existingIndexFloorByPlan: [UUID: Int] = [:]
+        var existingByDay: [UUID: [Date: [Bill]]] = [:]
+        for bill in existingBills {
+            guard let planID = bill.plan?.id else { continue }
+            existingIndexFloorByPlan[planID] = min(existingIndexFloorByPlan[planID] ?? 0, bill.occurrenceIndex)
+            let due = calendar.startOfDay(for: bill.dueDate)
+            let scheduled = calendar.startOfDay(for: bill.scheduledDueDate)
+            existingByDay[planID, default: [:]][due, default: []].append(bill)
+            if scheduled != due { existingByDay[planID, default: [:]][scheduled, default: []].append(bill) }
+        }
         try validateLegacyOccurrenceDateConflicts(
             in: document,
             existingPlans: planByID,
-            existingBills: existingBills,
+            existingByDay: existingByDay,
             existingBillIDs: existingBillIDs,
             calendar: calendar
         )
@@ -349,29 +392,100 @@ enum BillBackupService {
             now: now,
             calendar: calendar
         )
-        // 各计划已有 V2 账单的最小 occurrenceIndex：导入到已存在计划时，负 index 段从它之下继续。
-        var existingIndexFloorByPlan: [UUID: Int] = [:]
-        for bill in existingBills {
-            guard let planID = bill.plan?.id else { continue }
-            existingIndexFloorByPlan[planID] = min(existingIndexFloorByPlan[planID] ?? 0, bill.occurrenceIndex)
-        }
         let today = calendar.startOfDay(for: now)
+        let backupDay = calendar.startOfDay(for: document.exportedAt)
+        var transitionIndexes: [UUID: [Date: Int]] = [:]
+        var transitionDates: [UUID: [Int: Date]] = [:]
+        for plan in existingPlans {
+            for transition in plan.stoppedTransitions ?? [] {
+                let date = calendar.startOfDay(for: transition.scheduledDate)
+                transitionIndexes[plan.id, default: [:]][date] = transition.index
+                transitionDates[plan.id, default: [:]][transition.index] = date
+            }
+        }
         var summary = RestoreSummary()
         var billIDsToRestore = Set<UUID>()
+        var skippedPlanIDs = Set<UUID>()
+        var paymentMerges: [PaymentMerge] = []
         func ambiguous(_ date: Date) -> Bool {
             date.timeIntervalSinceReferenceDate > 0 && calendar.component(.hour, from: date) >= 18
                 && date.timeIntervalSince1970.truncatingRemainder(dividingBy: 900) == 0
         }
-        func consider(_ bill: BillBackupRecord, plan: BillPlan?, loose: Bool = false) {
+        func conflictsWithLocalDate(_ bill: BillBackupRecord, plan: BillPlan) -> Bool {
+            func conflicts(on day: Date) -> Bool {
+                if existingByDay[plan.id]?[day] != nil { return true }
+                if let reserved = transitionIndexes[plan.id]?[day] { return reserved != bill.occurrenceIndex }
+                guard let index = bill.occurrenceIndex,
+                      let localIndex = currentPlanOccurrenceIndex(on: day, plan: plan, calendar: calendar, includingStopped: true),
+                      localIndex != index else { return false }
+                return !existingOccurrenceKeys.contains(Bill.occurrenceKey(planID: plan.id, index: localIndex))
+            }
+            let day = calendar.startOfDay(for: bill.dueDate)
+            let scheduled = calendar.startOfDay(for: bill.scheduledDueDate ?? bill.dueDate)
+            if let index = bill.occurrenceIndex, let reserved = transitionDates[plan.id]?[index], reserved != scheduled {
+                return true
+            }
+            if let index = bill.occurrenceIndex, index >= plan.scheduleBaseIndex,
+               index < (plan.occurrenceLimit ?? Int.max),
+               plan.recurrenceUnit != .none || index == plan.scheduleBaseIndex {
+                let rule = plan.recurrenceRule
+                guard let first = RecurrenceCalculator.firstOccurrenceIndex(
+                    rule: rule, onOrAfter: max(rule.startDate, plan.scheduleEffectiveDate), calendar: calendar
+                ), let expected = RecurrenceCalculator.occurrence(
+                    rule: rule, index: first + (index - plan.scheduleBaseIndex), calendar: calendar
+                ), calendar.isDate(expected.scheduledDate, inSameDayAs: scheduled) else { return true }
+            }
+            return conflicts(on: day) || (day != scheduled && conflicts(on: scheduled))
+        }
+        func historyThrough(_ plan: BillPlan) -> Date {
+            guard !plan.isActive else { return today }
+            return plan.stoppedAt.map(calendar.startOfDay(for:)) ?? min(today, backupDay)
+        }
+        func consider(
+            _ bill: BillBackupRecord, plan: BillPlan?, loose: Bool = false, uniqueIncomingDay: Bool = false
+        ) throws {
             if let local = existingBillByID[bill.id] {
                 if isDifferent(bill, from: local, calendar: calendar) { summary.different += 1 } else { summary.existing += 1 }
             } else if bill.occurrenceKey.map(existingOccurrenceKeys.contains) == true {
                 summary.conflictingOccurrences += 1
-            } else if let plan, isOutdatedFuture(bill, plan: plan, today: today, calendar: calendar) {
+            } else if let plan, isOutdatedFuture(bill, plan: plan, today: historyThrough(plan), calendar: calendar) {
                 summary.outdatedFuture += 1
+            } else if let plan, conflictsWithLocalDate(bill, plan: plan) {
+                let day = calendar.startOfDay(for: bill.dueDate)
+                guard uniqueIncomingDay, let matches = existingByDay[plan.id]?[day], matches.count == 1,
+                      let local = matches.first, let index = bill.occurrenceIndex,
+                      index >= 0, local.occurrenceIndex >= 0, index != local.occurrenceIndex,
+                      transitionDates[plan.id]?[index] == nil,
+                      let scheduled = bill.scheduledDueDate,
+                      calendar.isDate(scheduled, inSameDayAs: day),
+                      calendar.isDate(local.scheduledDueDate, inSameDayAs: day),
+                      calendar.isDate(local.dueDate, inSameDayAs: day),
+                      let payments = bill.payments, !payments.isEmpty else {
+                    summary.conflictingOccurrences += 1
+                    return
+                }
+                if !isDifferent(bill, from: local, calendar: calendar),
+                   Set(payments.map(\.id)) == Set(local.payments.map(\.id)) {
+                    summary.existing += 1
+                } else if !document.uncertainDateBillIDs.contains(bill.id), canRestorePayments(
+                    from: bill, to: local, existingPaymentIDs: existingPaymentIDs, today: today, calendar: calendar
+                ) {
+                    paymentMerges.append(PaymentMerge(local: local, incoming: bill, previousUpdate: local.updatedAt))
+                    for payment in payments { summary.restoredPaymentTargets[payment.id] = local.id }
+                    if bill.amount == bill.paidAmount { summary.settledPaymentTargets.append(local) }
+                    summary.added += payments.count
+                } else {
+                    summary.conflictingOccurrences += 1
+                }
             } else {
+                guard (bill.payments ?? []).allSatisfy({ !existingPaymentIDs.contains($0.id) }) else {
+                    throw BackupError.duplicateIdentifier
+                }
                 billIDsToRestore.insert(bill.id)
                 summary.added += 1
+                if bill.payments?.contains(where: { $0.legacyPaidAtSeconds != nil }) == true {
+                    summary.hasLegacyPaymentDates = true
+                }
                 if !summary.hasUncertainDates {
                     summary.hasUncertainDates = document.uncertainDateBillIDs.contains(bill.id)
                         || ((loose || bill.dueDate != bill.scheduledDueDate) && ambiguous(bill.dueDate))
@@ -387,16 +501,50 @@ enum BillBackupService {
                 } else {
                     summary.existing += 1
                 }
+            } else if record.bills.contains(where: {
+                !shouldRestore($0, existingBillIDs: existingBillIDs, existingOccurrenceKeys: existingOccurrenceKeys)
+            }) {
+                skippedPlanIDs.insert(record.id)
+                summary.conflictingPlans += 1
+                continue
             } else {
                 summary.added += 1
             }
-            for bill in record.bills { consider(bill, plan: existing) }
+            var dayCounts: [Date: Int] = [:]
+            if existing != nil, record.bills.contains(where: { $0.paidAmount > 0 }) {
+                for bill in record.bills {
+                    let due = calendar.startOfDay(for: bill.dueDate)
+                    let scheduled = calendar.startOfDay(for: bill.scheduledDueDate ?? bill.dueDate)
+                    dayCounts[due, default: 0] += 1
+                    if scheduled != due { dayCounts[scheduled, default: 0] += 1 }
+                }
+            }
+            for bill in record.bills {
+                try consider(bill, plan: existing, uniqueIncomingDay: dayCounts[calendar.startOfDay(for: bill.dueDate)] == 1)
+            }
         }
-        for bill in document.looseBills { consider(bill, plan: nil, loose: true) }
+        for bill in document.looseBills { try consider(bill, plan: nil, loose: true) }
         return RestorePreparation(
             planByID: planByID, existingIndexFloorByPlan: existingIndexFloorByPlan,
-            billIDsToRestore: billIDsToRestore, summary: summary
+            skippedPlanIDs: skippedPlanIDs, billIDsToRestore: billIDsToRestore, paymentMerges: paymentMerges, summary: summary
         )
+    }
+
+    private static func canRestorePayments(
+        from record: BillBackupRecord, to local: Bill, existingPaymentIDs: Set<UUID>, today: Date, calendar: Calendar
+    ) -> Bool {
+        guard !local.isEdited, !local.isSkipped, !local.amountPending, !local.isReminderItem, local.isOpen,
+              local.paidAmount == 0, local.payments.isEmpty, local.completedAt == nil, local.minimumPayment == nil,
+              !record.isSkipped, !record.amountPending, record.completedAt == nil, record.minimumPayment == nil,
+              record.amount == local.amount, record.paidAmount > 0, record.categoryRaw == local.categoryRaw,
+              record.title == local.title, record.note == local.note,
+              calendar.isDate(record.billingMonth, equalTo: local.billingMonth, toGranularity: .month),
+              let payments = record.payments else { return false }
+        return payments.allSatisfy { payment in
+            guard !existingPaymentIDs.contains(payment.id), payment.sourceRaw == PaymentRecordSource.manual.rawValue,
+                  let date = payment.paidAt else { return false }
+            return calendar.startOfDay(for: date) <= today
+        }
     }
 
     private static func isDifferent(_ record: PlanBackupRecord, from plan: BillPlan, calendar: Calendar) -> Bool {
@@ -405,6 +553,8 @@ enum BillBackupService {
             || record.reminderMinute != plan.reminderMinute
             || Set(offsets + [0]) != Set(plan.reminderOffsets + [0])
             || record.isActive != plan.isActive
+            || record.stoppedAt.map(calendar.startOfDay(for:)) != plan.stoppedAt.map(calendar.startOfDay(for:))
+            || record.stoppedTransitions != plan.stoppedTransitions
             || record.recurrenceUnitRaw != plan.recurrenceUnitRaw
             || record.recurrenceInterval != plan.recurrenceInterval
             || record.occurrenceLimit != plan.occurrenceLimit
@@ -431,7 +581,7 @@ enum BillBackupService {
             || record.categoryRaw != bill.categoryRaw
             || record.note != bill.note
             || record.isSkipped != bill.isSkipped
-            || (record.completedAt == nil) != (bill.completedAt == nil) {
+            || record.completedAt.map(calendar.startOfDay(for:)) != bill.completedAt.map(calendar.startOfDay(for:)) {
             return true
         }
         let incoming = (record.payments ?? []).filter { $0.paidAt != nil || $0.note != nil || $0.voidedAt != nil }
@@ -448,15 +598,20 @@ enum BillBackupService {
     }
 
     static func restoreWithSummary(
-        _ document: BillBackupDocumentModel, modelContext: ModelContext
+        _ document: BillBackupDocumentModel, modelContext: ModelContext,
+        confirmedPaymentTargets: [UUID: UUID]? = nil, save: (() throws -> Void)? = nil
     ) throws -> RestoreSummary {
         let prepared = try prepareRestore(document, modelContext: modelContext)
+        if let confirmedPaymentTargets, confirmedPaymentTargets != prepared.summary.restoredPaymentTargets {
+            throw BackupError.changedPaymentTargets
+        }
         guard prepared.summary.added > 0 else { return prepared.summary }
         // 只有 v1 缺账期身份；v2 已有合法 occurrenceKey，升到 v3 后绝不能被误当 v1 重编。
         let needsLegacyScheduleNormalization = document.version == 1
         let needsPaymentBackfill = document.version < 3
+        var priorTransitions: [UUID: [StoppedTransition]] = [:]
 
-        for record in document.plans {
+        for record in document.plans where !prepared.skippedPlanIDs.contains(record.id) {
             let plan: BillPlan
             let planIsNew: Bool
             if let existing = prepared.planByID[record.id] {
@@ -498,6 +653,16 @@ enum BillBackupService {
                     calendar: .current
                 )
             }
+            if !planIsNew, !imported.isEmpty, let transitions = plan.stoppedTransitions {
+                let importedDates = Dictionary(uniqueKeysWithValues: imported.map {
+                    ($0.occurrenceIndex, Calendar.current.startOfDay(for: $0.scheduledDueDate))
+                })
+                let remaining = transitions.filter { importedDates[$0.index] != Calendar.current.startOfDay(for: $0.scheduledDate) }
+                if remaining.count != transitions.count {
+                    priorTransitions[plan.id] = transitions
+                    plan.stoppedTransitions = remaining.isEmpty ? nil : remaining
+                }
+            }
         }
 
         for billRecord in document.looseBills where prepared.billIDsToRestore.contains(billRecord.id) {
@@ -517,9 +682,34 @@ enum BillBackupService {
         }
 
         do {
-            try modelContext.save()
+            for merge in prepared.paymentMerges {
+                insertPaymentRecords(
+                    from: merge.incoming, for: merge.local, needsBackfill: false,
+                    importedAt: document.exportedAt, modelContext: modelContext
+                )
+                let paid = PaymentRecordCoordinator.activeTotal(for: merge.local)
+                guard paid == merge.incoming.paidAmount else { throw BackupError.paymentLedgerMismatch(merge.local.id) }
+                merge.local.paidAmount = paid
+                merge.local.isEdited = true
+                merge.local.updatedAt = max(Date(), merge.previousUpdate.addingTimeInterval(0.001))
+            }
+            if let save { try save() } else { try modelContext.save() }
         } catch {
             modelContext.rollback()
+            for merge in prepared.paymentMerges {
+                let local = merge.local
+                if local.paidAmount != 0 { local.paidAmount = 0 }
+                if local.isEdited { local.isEdited = false }
+                if local.updatedAt != merge.previousUpdate { local.updatedAt = merge.previousUpdate }
+                if !local.payments.isEmpty {
+                    local.payments.removeAll { prepared.summary.restoredPaymentTargets[$0.id] == local.id }
+                }
+            }
+            for (id, transitions) in priorTransitions {
+                if let plan = prepared.planByID[id], plan.stoppedTransitions != transitions {
+                    plan.stoppedTransitions = transitions
+                }
+            }
             throw error
         }
         return prepared.summary
@@ -603,8 +793,13 @@ enum BillBackupService {
         )
     }
 
+    private static func hasLegacyPaymentDate(_ payment: PaymentRecord) -> Bool {
+        guard payment.sourceRaw == PaymentRecordSource.manual.rawValue, let date = payment.paidAt else { return false }
+        return date >= Date.distantPast && date < firstPaymentDay
+    }
+
     private static func paymentRecord(for payment: PaymentRecord) -> PaymentBackupRecord {
-        PaymentBackupRecord(
+        var record = PaymentBackupRecord(
             id: payment.id,
             amount: payment.amount,
             paidAt: payment.paidAt,
@@ -614,6 +809,14 @@ enum BillBackupService {
             createdAt: payment.createdAt,
             updatedAt: payment.updatedAt
         )
+        if hasLegacyPaymentDate(payment) {
+            record.legacyPaidAtSeconds = payment.paidAt?.timeIntervalSince1970
+            record.paidAt = nil
+            record.sourceRaw = PaymentRecordSource.migratedAggregate.rawValue
+        } else if let date = payment.paidAt, date >= firstPaymentDay, date < earliestAllowedDate {
+            record.paidAt = earliestAllowedDate
+        }
+        return record
     }
 
     private static func makePlan(from record: PlanBackupRecord) -> BillPlan {
@@ -642,7 +845,9 @@ enum BillBackupService {
             occurrenceLimit: record.occurrenceLimit,
             dueDaysAfterStatement: record.dueDaysAfterStatement,
             graceDays: record.graceDays,
-            ownerName: record.ownerName
+            ownerName: record.ownerName,
+            stoppedAt: record.stoppedAt,
+            stoppedTransitions: record.stoppedTransitions
         )
     }
 
@@ -735,6 +940,7 @@ enum BillBackupService {
                     occurrenceKeys: &occurrenceKeys
                 )
             }
+            try validateStoppedSchedule(plan, version: document.version)
         }
         for bill in document.looseBills {
             try registerAndValidate(
@@ -757,10 +963,12 @@ enum BillBackupService {
         var billCount = document.looseBills.count
         var paymentCount = 0
         for plan in document.plans {
-            guard plan.bills.count <= maximumBillCount - billCount else {
+            let transitionCount = plan.stoppedTransitions?.count ?? 0
+            guard transitionCount <= BillPlanCoordinator.maximumNewOccurrencesPerPlan,
+                  plan.bills.count <= maximumBillCount - billCount - transitionCount else {
                 throw BackupError.tooManyRecords
             }
-            billCount += plan.bills.count
+            billCount += plan.bills.count + transitionCount
             for bill in plan.bills {
                 let count = bill.payments?.count ?? 0
                 guard count <= maximumPaymentCount - paymentCount else {
@@ -783,27 +991,20 @@ enum BillBackupService {
     private static func validateLegacyOccurrenceDateConflicts(
         in document: BillBackupDocumentModel,
         existingPlans: [UUID: BillPlan],
-        existingBills: [Bill],
+        existingByDay: [UUID: [Date: [Bill]]],
         existingBillIDs: Set<UUID>,
         calendar: Calendar
     ) throws {
         guard document.version == 1 else { return }
 
-        var existingDatesByPlan: [UUID: Set<Date>] = [:]
-        for bill in existingBills {
-            guard let planID = bill.plan?.id else { continue }
-            existingDatesByPlan[planID, default: []].insert(calendar.startOfDay(for: bill.dueDate))
-            existingDatesByPlan[planID, default: []].insert(calendar.startOfDay(for: bill.scheduledDueDate))
-        }
-
         for record in document.plans {
             guard let plan = existingPlans[record.id] else { continue }
-            var occupiedDates = existingDatesByPlan[record.id] ?? []
+            var occupiedDates = Set(existingByDay[record.id, default: [:]].keys)
             for bill in record.bills where !existingBillIDs.contains(bill.id) {
                 let day = calendar.startOfDay(for: bill.dueDate)
                 // 一次性计划尚无账期时，导入其唯一旧账期不会再生成第二笔。
                 if occupiedDates.contains(day)
-                    || (plan.recurrenceUnit != .none && isCurrentPlanOccurrence(on: day, plan: plan, calendar: calendar)) {
+                    || (plan.recurrenceUnit != .none && currentPlanOccurrenceIndex(on: day, plan: plan, calendar: calendar) != nil) {
                     throw BackupError.legacyOccurrenceDateConflict
                 }
                 occupiedDates.insert(day)
@@ -825,22 +1026,20 @@ enum BillBackupService {
             guard !plan.isActive || plan.occurrenceLimit != nil,
                   let next = RecurrenceCalculator.nextOccurrence(rule: plan.recurrenceRule, onOrAfter: day, calendar: calendar),
                   calendar.isDate(next, inSameDayAs: day) else { return false }
-            return !isCurrentPlanOccurrence(on: day, plan: plan, calendar: calendar)
+            return currentPlanOccurrenceIndex(on: day, plan: plan, calendar: calendar) == nil
         }
         guard index >= 0 else { return false }
         let pending = plan.amountMode == .perOccurrence && plan.category != .reminder
         return bill.categoryRaw != plan.categoryRaw || bill.amountPending != pending
             || bill.amount != (plan.fixedAmount ?? 0)
-            || !isCurrentPlanOccurrence(on: day, plan: plan, calendar: calendar, matchingIndex: index)
+            || currentPlanOccurrenceIndex(on: day, plan: plan, calendar: calendar) != index
     }
 
-    private static func isCurrentPlanOccurrence(
-        on day: Date,
-        plan: BillPlan,
-        calendar: Calendar,
-        matchingIndex: Int? = nil
-    ) -> Bool {
-        guard plan.isActive else { return false }
+    static func currentPlanOccurrenceIndex(
+        on date: Date, plan: BillPlan, calendar: Calendar, includingStopped: Bool = false
+    ) -> Int? {
+        guard plan.isActive || includingStopped else { return nil }
+        let day = calendar.startOfDay(for: date)
         let effectiveDate = max(plan.startDate, plan.scheduleEffectiveDate)
         let effectiveDay = calendar.startOfDay(for: effectiveDate)
         guard day >= effectiveDay,
@@ -860,11 +1059,11 @@ enum BillBackupService {
                 calendar: calendar
               ),
               calendar.isDate(occurrence.scheduledDate, inSameDayAs: day) else {
-            return false
+            return nil
         }
         let occurrenceIndex = plan.scheduleBaseIndex + sourceIndex - firstSourceIndex
-        guard occurrenceIndex >= 0, matchingIndex == nil || matchingIndex == occurrenceIndex else { return false }
-        return plan.occurrenceLimit.map { occurrenceIndex < $0 } ?? true
+        guard occurrenceIndex >= 0, occurrenceIndex < (plan.occurrenceLimit ?? Int.max) else { return nil }
+        return occurrenceIndex
     }
 
     private static func validateGenerationBudget(
@@ -1067,6 +1266,31 @@ enum BillBackupService {
         }
     }
 
+    private static func validateStoppedSchedule(_ record: PlanBackupRecord, version: Int) throws {
+        guard record.stoppedAt != nil || record.stoppedTransitions != nil else { return }
+        guard version >= 6, !record.isActive, let stoppedAt = record.stoppedAt, isAllowedDate(stoppedAt),
+              let base = record.scheduleBaseIndex else { throw BackupError.invalidContent }
+        guard let transitions = record.stoppedTransitions, !transitions.isEmpty else { return }
+        guard record.recurrenceUnitRaw != RecurrenceUnit.none.rawValue,
+              let effectiveDate = record.scheduleEffectiveDate else { throw BackupError.invalidContent }
+        let calendar = Calendar.current
+        let stoppedDay = calendar.startOfDay(for: stoppedAt)
+        let firstDay = calendar.startOfDay(for: effectiveDate)
+        var indexes = Set(record.bills.compactMap(\.occurrenceIndex))
+        var dates = Set<Date>()
+        for bill in record.bills {
+            dates.insert(calendar.startOfDay(for: bill.dueDate))
+            dates.insert(calendar.startOfDay(for: bill.scheduledDueDate ?? bill.dueDate))
+        }
+        for transition in transitions {
+            guard transition.index >= 0, transition.index < base,
+                  transition.index < (record.occurrenceLimit ?? Int.max), isAllowedDate(transition.scheduledDate),
+                  indexes.insert(transition.index).inserted else { throw BackupError.invalidContent }
+            let day = calendar.startOfDay(for: transition.scheduledDate)
+            guard day > stoppedDay, day < firstDay, dates.insert(day).inserted else { throw BackupError.invalidContent }
+        }
+    }
+
     private static func validateSensitiveFields(
         _ record: PlanBackupRecord,
         category: BillCategory
@@ -1096,6 +1320,12 @@ enum BillBackupService {
         for payment in record.payments ?? [] {
             guard paymentIDs.insert(payment.id).inserted else {
                 throw BackupError.duplicateIdentifier
+            }
+            if let seconds = payment.legacyPaidAtSeconds {
+                guard version >= 6, payment.sourceRaw == PaymentRecordSource.migratedAggregate.rawValue,
+                      seconds >= Date.distantPast.timeIntervalSince1970, seconds < firstPaymentDay.timeIntervalSince1970 else {
+                    throw BackupError.invalidPaymentRecord(payment.id)
+                }
             }
         }
     }
@@ -1210,46 +1440,6 @@ enum BillBackupService {
         }
     }
 
-    private static func validateNoPaymentIDConflicts(
-        in document: BillBackupDocumentModel,
-        existingBillIDs: Set<UUID>,
-        existingOccurrenceKeys: Set<String>,
-        existingPaymentIDs: Set<UUID>
-    ) throws {
-        guard document.version >= 3 else { return }
-        for plan in document.plans {
-            try validateNoPaymentIDConflicts(
-                in: plan.bills,
-                existingBillIDs: existingBillIDs,
-                existingOccurrenceKeys: existingOccurrenceKeys,
-                existingPaymentIDs: existingPaymentIDs
-            )
-        }
-        try validateNoPaymentIDConflicts(
-            in: document.looseBills,
-            existingBillIDs: existingBillIDs,
-            existingOccurrenceKeys: existingOccurrenceKeys,
-            existingPaymentIDs: existingPaymentIDs
-        )
-    }
-
-    private static func validateNoPaymentIDConflicts(
-        in bills: [BillBackupRecord],
-        existingBillIDs: Set<UUID>,
-        existingOccurrenceKeys: Set<String>,
-        existingPaymentIDs: Set<UUID>
-    ) throws {
-        for bill in bills {
-            if existingBillIDs.contains(bill.id)
-                || bill.occurrenceKey.map(existingOccurrenceKeys.contains) == true {
-                continue
-            }
-            guard (bill.payments ?? []).allSatisfy({ !existingPaymentIDs.contains($0.id) }) else {
-                throw BackupError.duplicateIdentifier
-            }
-        }
-    }
-
     private static func validateOptionalText(_ value: String?, maxLength: Int) throws {
         guard let value else { return }
         guard !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -1280,7 +1470,7 @@ enum BillBackupService {
         isAllowedAmount(amount) && amount > 0
     }
 
-    private static func isAllowedDate(_ date: Date) -> Bool {
+    static func isAllowedDate(_ date: Date) -> Bool {
         date.timeIntervalSinceReferenceDate.isFinite
             && date >= earliestAllowedDate
             && date <= latestAllowedDate

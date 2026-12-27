@@ -410,6 +410,14 @@ final class PaymentRecordTests: XCTestCase {
         XCTAssertEqual(payment.source, .migratedAggregate)
         XCTAssertNil(payment.paidAt)
         XCTAssertEqual(payment.bill?.id, billID)
+        let coordinator = PaymentRecordCoordinator(modelContext: target.mainContext)
+        XCTAssertThrowsError(try coordinator.update(payment, amount: 100, paidAt: exportedAt)) { error in
+            XCTAssertEqual(error as? PaymentRecordError, .invalidPaymentDate)
+        }
+        XCTAssertNil(payment.paidAt)
+        XCTAssertEqual(bill.paidAmount, 250)
+        try coordinator.update(payment, amount: 200, paidAt: nil)
+        XCTAssertEqual(bill.paidAmount, 200)
     }
 
     @MainActor
@@ -1155,7 +1163,7 @@ final class PaymentRecordTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: directory) }
         let url = directory.appendingPathComponent("payment.store")
         func openStore() throws -> ModelContainer {
-            try ModelContainer(for: Schema(versionedSchema: AppSchemaV5.self), configurations: [ModelConfiguration(url: url)])
+            try ModelContainer(for: Schema(versionedSchema: AppSchemaV6.self), configurations: [ModelConfiguration(url: url)])
         }
         let center = PaymentNotificationCenter()
         center.failAdds = true
@@ -1230,7 +1238,7 @@ final class PaymentRecordTests: XCTestCase {
     @MainActor
     private func makeContainer() throws -> ModelContainer {
         try ModelContainer(
-            for: Schema(versionedSchema: AppSchemaV5.self),
+            for: Schema(versionedSchema: AppSchemaV6.self),
             configurations: [ModelConfiguration(isStoredInMemoryOnly: true)]
         )
     }
@@ -1274,4 +1282,209 @@ private final class PaymentNotificationCenter: NotificationCenterClient {
     func removeDelivered(ids: [String]) {}
     func removeAllPending() { pending.removeAll() }
     func removeAllDelivered() {}
+}
+
+extension PaymentRecordTests {
+    @MainActor
+    func testEditingActivePaymentRepairsOnlyItsConflictingSkipAfterSuccessfulSave() async throws {
+        let container = try makeContainer()
+        let context = container.mainContext
+        let today = Calendar.current.startOfDay(for: Date())
+        let bill = Bill(billingMonth: today, amount: 100, dueDate: today, title: "房租", card: nil)
+        let other = Bill(billingMonth: today, amount: 200, dueDate: today, title: "车贷", card: nil)
+        context.insert(bill)
+        context.insert(other)
+        try context.save()
+        let center = PaymentNotificationCenter()
+        let scheduler = NotificationScheduler(center: center, now: { today })
+        let coordinator = PaymentRecordCoordinator(modelContext: context, now: { today })
+        let record = try coordinator.add(to: bill, amount: 100, paidAt: today)
+        let voided = try coordinator.add(to: other, amount: 200, paidAt: today)
+        try coordinator.void(voided)
+        try await BillOccurrenceSkipping.skip(other, modelContext: context, notificationScheduler: scheduler)
+        bill.isSkipped = true
+        try context.save()
+
+        XCTAssertThrowsError(try coordinator.update(record, amount: 40, paidAt: today, save: {
+            XCTAssertFalse(bill.isSkipped)
+            XCTAssertEqual(bill.paidAmount, 40)
+            throw PaymentTestError.saveFailed
+        })) { error in
+            XCTAssertEqual(error as? PaymentTestError, .saveFailed)
+        }
+        XCTAssertTrue(bill.isSkipped)
+        XCTAssertEqual(bill.paidAmount, 100)
+        XCTAssertEqual(record.amount, 100)
+
+        _ = try await coordinator.updateAndReconcile(record, amount: 40, paidAt: today, notificationScheduler: scheduler)
+        XCTAssertFalse(bill.isSkipped)
+        XCTAssertTrue(bill.isOpen)
+        XCTAssertEqual(bill.paidAmount, 40)
+        XCTAssertTrue(center.pending.contains { $0.identifier == NotificationScheduler.identifier(for: bill.id, suffix: "day.0") })
+        XCTAssertTrue(other.isSkipped)
+        XCTAssertFalse(other.isOpen)
+        XCTAssertTrue(voided.isVoided)
+        XCTAssertFalse(center.pending.contains { NotificationScheduler.billID(fromIdentifier: $0.identifier) == other.id })
+    }
+
+    @MainActor
+    func testVoidingLastPaymentFromSkippedV5BillRestoresRemindersAndRollsBackOnFailure() async throws {
+        let source = try makeContainer()
+        let today = Calendar.current.startOfDay(for: Date())
+        let bill = Bill(billingMonth: today, amount: 100, dueDate: today, title: "房租", card: nil)
+        source.mainContext.insert(bill)
+        try source.mainContext.save()
+        try PaymentRecordCoordinator(modelContext: source.mainContext).add(to: bill, amount: 100, paidAt: today)
+        let data = try BillBackupService.exportData(modelContext: source.mainContext, now: today)
+        var document = try BillBackupService.decode(data, systemTimeZone: BeijingTime.zone)
+        var legacy = try XCTUnwrap(document.looseBills.first)
+        legacy.isSkipped = true
+        document.version = 5
+        document.looseBills = [legacy]
+        let target = try makeContainer()
+        let context = target.mainContext
+        XCTAssertEqual(try BillBackupService.restore(document, modelContext: context), 1)
+        let restored = try XCTUnwrap(try context.fetch(FetchDescriptor<Bill>()).first)
+        let record = try XCTUnwrap(restored.payments.first)
+        let coordinator = PaymentRecordCoordinator(modelContext: context, now: { today })
+        XCTAssertTrue(restored.isSkipped)
+        XCTAssertThrowsError(try coordinator.void(record, save: {
+            XCTAssertFalse(restored.isSkipped)
+            XCTAssertEqual(restored.paidAmount, 0)
+            throw PaymentTestError.saveFailed
+        })) { error in
+            XCTAssertEqual(error as? PaymentTestError, .saveFailed)
+        }
+        XCTAssertTrue(restored.isSkipped)
+        XCTAssertFalse(record.isVoided)
+        XCTAssertEqual(restored.paidAmount, 100)
+
+        let center = PaymentNotificationCenter()
+        let scheduler = NotificationScheduler(center: center, now: { today })
+        _ = try await coordinator.voidAndReconcile(record, notificationScheduler: scheduler)
+        let identifier = NotificationScheduler.identifier(for: restored.id, suffix: "day.0")
+        XCTAssertEqual(center.pending.filter { $0.identifier == identifier }.count, 1)
+        let fresh = ModelContext(target)
+        let reopened = try XCTUnwrap(try fresh.fetch(FetchDescriptor<Bill>()).first)
+        XCTAssertFalse(reopened.isSkipped)
+        XCTAssertTrue(reopened.isOpen)
+        XCTAssertEqual(reopened.paidAmount, 0)
+        XCTAssertEqual(reopened.payments.first?.isVoided, true)
+    }
+
+    @MainActor
+    func testSkipAfterNotificationPaymentIsRejectedAndUndoRestoresDueReminder() async throws {
+        let container = try makeContainer()
+        let context = container.mainContext
+        let center = PaymentNotificationCenter()
+        let today = Calendar.current.startOfDay(for: Date())
+        let scheduler = NotificationScheduler(center: center, now: { today })
+        let actions = BillQuickActions(modelContext: context, notificationScheduler: scheduler, now: { today })
+        let plan = BillPlan(
+            title: "房租", kind: .life, category: .rent, amountMode: .fixed, fixedAmount: 100,
+            startDate: today, recurrenceUnit: .month, recurrenceInterval: 1,
+            reminderOffsets: [0], reminderHour: 9, reminderMinute: 0
+        )
+        context.insert(plan)
+        try BillPlanCoordinator(modelContext: context, now: { today }).installNewPlan(plan, asOf: today)
+        let bill = try XCTUnwrap(plan.bills.first { $0.occurrenceIndex == 0 })
+        let identifier = NotificationScheduler.identifier(for: bill.id, suffix: "day.0")
+        _ = await NotificationCoordinator(modelContext: context, scheduler: scheduler).reconcile()
+        XCTAssertTrue(center.pending.contains { $0.identifier == identifier })
+        let result = await NotificationQuickActionPerformer.perform(.markPaid(
+            billID: bill.id, revision: NotificationQuickActionPerformer.revision(for: bill.updatedAt)
+        ), actions: actions)
+        let token = try XCTUnwrap(result.undoToken)
+        XCTAssertEqual(bill.paidAmount, 100)
+        XCTAssertFalse(center.pending.contains { $0.identifier == identifier })
+        do {
+            try await BillOccurrenceSkipping.skip(bill, modelContext: context, notificationScheduler: scheduler)
+            XCTFail("已还清的账单不能再跳过")
+        } catch BillOccurrenceSkipping.SkipError.alreadyHandled {}
+        XCTAssertFalse(bill.isSkipped)
+        XCTAssertEqual(bill.paidAmount, 100)
+        _ = await NotificationQuickActionPerformer.perform(.undo(token: token), actions: actions)
+        XCTAssertEqual(bill.paidAmount, 0)
+        XCTAssertTrue(bill.isOpen)
+        XCTAssertEqual(center.pending.filter { $0.identifier == identifier }.count, 1)
+    }
+
+    @MainActor
+    func testPaymentDateIsValidatedAtLocalMidnightBeforeSavingOrEditing() throws {
+        let container = try makeContainer()
+        let context = container.mainContext
+        let due = Date()
+        let bill = Bill(billingMonth: due, amount: 100, dueDate: due, title: "房租", card: nil)
+        context.insert(bill)
+        try context.save()
+        var beijing = calendar
+        beijing.timeZone = BeijingTime.zone
+        let earliest = try XCTUnwrap(beijing.date(from: DateComponents(year: 1900, month: 1, day: 2)))
+        let utcBoundary = date(1900, 1, 1)
+        XCTAssertEqual(PaymentRecordCoordinator.earliestPaymentDay(calendar: beijing), earliest)
+        XCTAssertEqual(PaymentRecordCoordinator.earliestPaymentDay(calendar: calendar), utcBoundary)
+        let coordinator = PaymentRecordCoordinator(modelContext: context, calendar: beijing)
+        for invalid in [date(1899, 12, 31), utcBoundary, Date(timeIntervalSince1970: .nan)] {
+            XCTAssertThrowsError(try coordinator.add(to: bill, amount: 10, paidAt: invalid)) { error in
+                XCTAssertEqual(error as? PaymentRecordError, .invalidPaymentDate)
+            }
+        }
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<PaymentRecord>()), 0)
+        XCTAssertEqual(bill.paidAmount, 0)
+        XCTAssertFalse(bill.isEdited)
+        let record = try coordinator.add(to: bill, amount: 10, paidAt: earliest)
+        let savedAt = record.updatedAt
+        XCTAssertThrowsError(try coordinator.update(record, amount: 50, paidAt: utcBoundary)) { error in
+            XCTAssertEqual(error as? PaymentRecordError, .invalidPaymentDate)
+        }
+        XCTAssertEqual(record.paidAt, earliest)
+        XCTAssertEqual(record.updatedAt, savedAt)
+        XCTAssertEqual(record.amount, 10)
+        XCTAssertEqual(bill.paidAmount, 10)
+        let utc = PaymentRecordCoordinator(modelContext: context, calendar: calendar)
+        let other = try utc.add(to: bill, amount: 20, paidAt: utcBoundary)
+        XCTAssertEqual(other.paidAt, utcBoundary)
+        let backup = try BillBackupService.exportData(modelContext: context, now: due)
+        XCTAssertNoThrow(try BillBackupService.decode(backup, systemTimeZone: BeijingTime.zone))
+        try coordinator.void(record)
+        XCTAssertNoThrow(try BillBackupService.exportData(modelContext: context, now: due))
+    }
+
+    @MainActor
+    func testLedgerFetchFailureCancelsOnlySettledBillRemindersAndPreservesUndoReceipt() async throws {
+        let container = try makeContainer()
+        let context = container.mainContext
+        let today = Date()
+        let bill = Bill(billingMonth: today, amount: 100, dueDate: today, title: "房租", card: nil)
+        let other = Bill(billingMonth: today, amount: 200, dueDate: today, title: "车贷", card: nil)
+        context.insert(bill)
+        context.insert(other)
+        try context.save()
+        let center = PaymentNotificationCenter()
+        let scheduler = NotificationScheduler(center: center)
+        let coordinator = PaymentRecordCoordinator(modelContext: context)
+        let due = NotificationScheduler.identifier(for: bill.id, suffix: "day.0")
+        let snooze = NotificationScheduler.snoozeIdentifier(for: bill.id)
+        let receipt = NotificationScheduler.confirmationIdentifierPrefix + UUID().uuidString
+        let otherDue = NotificationScheduler.identifier(for: other.id, suffix: "day.0")
+        let identifiers = [due, snooze, receipt, otherDue]
+        for id in identifiers {
+            let content = UNMutableNotificationContent()
+            content.userInfo = [NotificationScheduler.billIDUserInfoKey: (id == otherDue ? other : bill).id.uuidString]
+            try await center.add(UNNotificationRequest(identifier: id, content: content, trigger: nil))
+        }
+        let failure = NotificationReconcileReport(failures: [
+            NotificationReconcileFailure(billID: nil, identifier: nil, stage: .fetch, message: "读取账单失败")
+        ])
+        let record = try coordinator.add(to: bill, amount: 50, paidAt: today)
+        let partial = await coordinator.reconcileAfterSave(for: bill, notificationScheduler: scheduler) { _ in failure }
+        XCTAssertEqual(partial.notificationReport, failure)
+        XCTAssertEqual(center.pending.map(\.identifier), identifiers)
+        try coordinator.update(record, amount: 100, paidAt: today)
+        let paid = await coordinator.reconcileAfterSave(for: bill, notificationScheduler: scheduler) { _ in failure }
+        XCTAssertEqual(paid.notificationReport, failure)
+        XCTAssertEqual(center.pending.map(\.identifier), [receipt, otherDue])
+        XCTAssertEqual(bill.paidAmount, 100)
+        XCTAssertFalse(record.isVoided)
+    }
 }

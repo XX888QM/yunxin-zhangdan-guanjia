@@ -9,7 +9,9 @@ extension BillPlan {
     /// 修改设置会抬高生效序号，但已有账期仍保留序号。用首笔真实账期限制偏移，不能用改过的日期倒推。
     var installmentCountingBase: Int {
         guard scheduleBaseIndex > 0, recurrenceUnit != .none else { return 0 }
-        guard let first = bills.lazy.map(\.occurrenceIndex).filter({ $0 >= 0 }).min() else {
+        let firstBill = bills.lazy.map(\.occurrenceIndex).filter { $0 >= 0 }.min()
+        let firstTransition = stoppedTransitions?.map(\.index).min()
+        guard let first = [firstBill, firstTransition].compactMap({ $0 }).min() else {
             return bills.isEmpty ? scheduleBaseIndex : 0
         }
         return min(first, scheduleBaseIndex)
@@ -519,6 +521,10 @@ struct BillPlanDetailView: View {
                     message = "\(done)，部分提醒更新失败。请稍后重新打开应用。"
                 }
             }
+        } catch ScheduleIntegrityError.conflictingSchedule {
+            message = "各期日期重叠或顺序异常，账单未变更。请核对本期和下一期的日期，修改还款日后再操作。"
+        } catch let error as ScheduleIntegrityError {
+            message = error.localizedDescription
         } catch {
             message = failed
         }

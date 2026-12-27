@@ -577,7 +577,8 @@ struct BillPlanFormView: View {
             reminderOffsets: Array(reminderOffsetsForSave),
             reminderHour: components.hour ?? ReminderDefaults.hour,
             reminderMinute: components.minute ?? ReminderDefaults.minute,
-            statementDay: kind == .creditCard && statementDay > 0 ? statementDay : nil
+            statementDay: kind == .creditCard && statementDay > 0 ? statementDay : nil,
+            scheduledDay: usesDueDayPicker && !exactStartDate ? dueDay : nil
         )
         snapshot.isReminderItem = category == .reminder
         snapshot.graceDays = 0 // 1.0.12 起不再提供宽限期提醒，预览要和实际排程一致。
@@ -1221,6 +1222,7 @@ struct BillPlanFormView: View {
             else { return nil }
             if schedule.kept.contains(limit - 1) {
                 return plan.bills.first { $0.occurrenceIndex == limit - 1 }?.scheduledDueDate
+                    ?? plan.stoppedTransitions?.first { $0.index == limit - 1 }?.scheduledDate
             }
             base = schedule.base
             effectiveDate = schedule.effectiveDate
@@ -1250,9 +1252,11 @@ struct BillPlanFormView: View {
         let calendar = Calendar.current
         let today = calendar.startOfDay(for: Date())
         let cleanFuture = plan.bills.filter { BillPlanCoordinator.isCleanFutureOccurrence($0, today: today, calendar: calendar) }
+        let stopped = (plan.stoppedTransitions ?? []).filter { $0.scheduledDate >= today }
         return (
-            recalculated: cleanFuture.count,
+            recalculated: cleanFuture.count + stopped.count,
             noLongerGenerated: cleanFuture.filter { $0.occurrenceIndex >= newLimit }.count
+                + stopped.filter { $0.index >= newLimit }.count
         )
     }
 

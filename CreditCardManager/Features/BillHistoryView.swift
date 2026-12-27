@@ -747,7 +747,7 @@ struct OccurrenceReminderStatus {
         }
         if expected <= now {
             due = .passed
-        } else if pending.contains(where: { $0.kind == .dueToday && $0.fireDate == expected }) {
+        } else if pending.contains(where: { $0.coversDueDay(of: snapshot, calendar: calendar) }) {
             due = .scheduled(expected)
         } else {
             due = .missing
@@ -835,7 +835,7 @@ struct OccurrenceReminderRow: View {
                 .foregroundStyle(AppStyle.ink)
             switch status.due {
             case .scheduled(let date):
-                if next.kind == .dueToday && next.fireDate == date {
+                if next.fireDate == date && (next.kind == .dueToday || next.kind == .snoozed) {
                     Text("到期当天提醒已安排").foregroundStyle(AppStyle.secondary)
                 } else {
                     Text("\(next.kind.title) · 到期当天 \(hourMinute(date)) 另有提醒")
@@ -1351,6 +1351,8 @@ struct BillOccurrenceDetailView: View {
                 } else {
                     toast = UndoToastItem(message: result, undo: nil)
                 }
+            } catch let error as BillOccurrenceSkipping.SkipError {
+                message = error.localizedDescription
             } catch {
                 message = "保存失败，请稍后重试。"
             }
@@ -1478,10 +1480,14 @@ private struct PaymentRecordEditSheet: View {
                         DatePicker(
                             "还款日期",
                             selection: $paidAt,
-                            in: ...Calendar.current.startOfDay(for: Date()),
+                            in: PaymentRecordCoordinator.earliestPaymentDay()...Calendar.current.startOfDay(for: Date()),
                             displayedComponents: .date
                         )
                         .accessibilityIdentifier("payment.edit.date")
+                        if paidAt < PaymentRecordCoordinator.earliestPaymentDay() {
+                            Text("原还款日期超出支持范围，请重新选择实际还款日期。")
+                                .foregroundStyle(AppStatusColor.overdue)
+                        }
                     } else {
                         LabeledContent("还款日期", value: "旧版未记录")
                     }

@@ -10,6 +10,18 @@ struct NotificationCoordinator {
         WidgetSnapshotStore.refresh(bills: bills, preferences: preferences)
     }
 
+    func reconcile(
+        afterSaving bill: Bill?,
+        using run: @MainActor (NotificationCoordinator) async -> NotificationReconcileReport = { await $0.reconcile() }
+    ) async -> NotificationReconcileReport {
+        let report = await run(self)
+        if report.failures.contains(where: { $0.stage == .fetch }),
+           let bill, bill.modelContext === modelContext, !bill.isDeleted, !Self.needsReminder(bill) {
+            await scheduler.cancel(billIDs: [bill.id], includingReceipts: false).value
+        }
+        return report
+    }
+
     func reconcile() async -> NotificationReconcileReport {
         do {
             let allBills = try modelContext.fetch(FetchDescriptor<Bill>())
@@ -158,6 +170,8 @@ private struct PlanFieldSnapshot {
     let reminderHour: Int
     let reminderMinute: Int
     let isActive: Bool
+    let stoppedAt: Date?
+    let stoppedTransitions: [StoppedTransition]?
     let note: String?
     let bankCardNumber: String?
     let payeeName: String?
@@ -185,6 +199,8 @@ private struct PlanFieldSnapshot {
         reminderHour = plan.reminderHour
         reminderMinute = plan.reminderMinute
         isActive = plan.isActive
+        stoppedAt = plan.stoppedAt
+        stoppedTransitions = plan.stoppedTransitions
         note = plan.note
         bankCardNumber = plan.bankCardNumber
         payeeName = plan.payeeName
@@ -215,6 +231,8 @@ private struct PlanFieldSnapshot {
         plan.reminderHour = reminderHour
         plan.reminderMinute = reminderMinute
         plan.isActive = isActive
+        plan.stoppedAt = stoppedAt
+        plan.stoppedTransitions = stoppedTransitions
         plan.note = note
         plan.bankCardNumber = bankCardNumber
         plan.payeeName = payeeName
@@ -499,6 +517,18 @@ struct BillPlanCoordinator {
 
         let snapshot = PlanFieldSnapshot(plan, bills: planBills)
         let removedIDs = Set(cleanFuture.map(\.id))
+        if plan.isActive {
+            let transitions = cleanFuture.filter {
+                $0.occurrenceIndex < plan.scheduleBaseIndex && $0.occurrenceIndex < (plan.occurrenceLimit ?? .max)
+            }.map {
+                StoppedTransition(index: $0.occurrenceIndex, scheduledDate: calendar.startOfDay(for: $0.scheduledDueDate))
+            }.sorted { $0.index < $1.index }
+            if !transitions.isEmpty {
+                try validateTransitions(transitions, for: plan, against: planBills.filter { !removedIDs.contains($0.id) })
+            }
+            plan.stoppedAt = date
+            plan.stoppedTransitions = transitions.isEmpty ? nil : transitions
+        }
         plan.isActive = false
         cleanFuture.forEach(modelContext.delete)
         do {
@@ -525,16 +555,41 @@ struct BillPlanCoordinator {
         guard let schedule = Self.resumeSchedule(
             for: plan, rule: plan.recurrenceRule, limit: plan.occurrenceLimit, today: today, calendar: calendar
         ) else { return [] }
+        let transitions = (plan.stoppedTransitions ?? []).filter { schedule.kept.contains($0.index) }
+        try validateTransitions(transitions, for: plan, against: bills, before: schedule.effectiveDate)
         let snapshot = PlanFieldSnapshot(plan, bills: bills)
         plan.isActive = true
+        plan.stoppedAt = nil
+        plan.stoppedTransitions = nil
         do {
-            let removed = try applySchedule(schedule, to: plan, bills: bills, today: today)
+            let removed = try applySchedule(schedule, to: plan, bills: bills, today: today, restoring: transitions)
             if let save { try save() } else { try modelContext.save() }
             return removed
         } catch {
             modelContext.rollback()
             snapshot.restore(to: plan, context: modelContext)
             throw error
+        }
+    }
+
+    private func validateTransitions(
+        _ transitions: [StoppedTransition], for plan: BillPlan, against bills: [Bill], before firstRegularDay: Date? = nil
+    ) throws {
+        guard !transitions.isEmpty else { return }
+        guard transitions.count <= Self.maximumNewOccurrencesPerPlan else {
+            throw ScheduleIntegrityError.generationLimitExceeded(planID: plan.id)
+        }
+        let firstDay = calendar.startOfDay(for: firstRegularDay ?? plan.scheduleEffectiveDate)
+        var indexes = Set(bills.map(\.occurrenceIndex))
+        var occupiedDays = Set(bills.flatMap {
+            [calendar.startOfDay(for: $0.scheduledDueDate), calendar.startOfDay(for: $0.dueDate)]
+        })
+        for transition in transitions {
+            let day = calendar.startOfDay(for: transition.scheduledDate)
+            guard day < firstDay,
+                  indexes.insert(transition.index).inserted, occupiedDays.insert(day).inserted else {
+                throw ScheduleIntegrityError.conflictingSchedule
+            }
         }
     }
 
@@ -574,7 +629,11 @@ struct BillPlanCoordinator {
                let days = calendar.range(of: .day, in: .month, for: date),
                calendar.component(.day, from: date) == min(offset.statementDay, days.count) { return date }
             guard let day = rule.statementOffset?.statementDay ?? otherDay else { return due }
-            return BillRules.statementDate(forDueDate: due, statementDay: day, calendar: calendar) ?? due
+            return BillRules.statementDate(
+                forDueDate: due, statementDay: day,
+                scheduledDay: rule.statementOffset == nil ? calendar.component(.day, from: rule.startDate) : nil,
+                calendar: calendar
+            ) ?? due
         }
 
         func compare(_ due: Date, to old: Date) -> ComparisonResult {
@@ -646,7 +705,7 @@ struct BillPlanCoordinator {
     ) -> (base: Int, start: Date) {
         let segment = (base: plan.scheduleBaseIndex, start: plan.scheduleEffectiveDate)
         let isChanged = rule != previousRule
-        if plan.bills.isEmpty, segment.base == 0 || (isChanged && rule.startDate >= today) {
+        if plan.bills.isEmpty, segment.base == 0 || (isChanged && rule.startDate >= today && plan.stoppedTransitions == nil) {
             return (segment.base, rule.startDate)
         }
         let isByDate = rule.unit == .month || rule.unit == .year
@@ -697,8 +756,12 @@ struct BillPlanCoordinator {
         guard let next = nextStoppedPeriod(for: plan, rule: rule, segment: segment, today: today, calendar: calendar)
         else { return nil }
         let existing = Set(plan.bills.map(\.occurrenceIndex))
-        if let limit, next.number >= limit || (next.number..<limit).allSatisfy(existing.contains) { return nil }
-        return (next.number, next.date, [])
+        let kept = Set((plan.stoppedTransitions ?? []).filter {
+            $0.index >= 0 && $0.index < segment.base && $0.index < (limit ?? .max)
+                && !existing.contains($0.index) && calendar.startOfDay(for: $0.scheduledDate) >= today
+        }.map(\.index))
+        if kept.isEmpty, let limit, next.number >= limit || (next.number..<limit).allSatisfy(existing.contains) { return nil }
+        return (next.number, next.date, kept)
     }
 
     static func isCleanFutureOccurrence(_ bill: Bill, today: Date, calendar: Calendar) -> Bool {
@@ -722,14 +785,25 @@ struct BillPlanCoordinator {
                        min(firstFuture ?? plan.scheduleBaseIndex, plan.scheduleBaseIndex))
         guard rule.unit != .none else { return (base, rule.startDate, []) }
         let previousRule = previousRule ?? plan.recurrenceRule
+        if previousRule == rule, let firstFuture, firstFuture < plan.scheduleBaseIndex {
+            let kept = bills.filter {
+                $0.occurrenceIndex < plan.scheduleBaseIndex && $0.occurrenceIndex < (plan.occurrenceLimit ?? .max)
+                    && isCleanFutureOccurrence($0, today: today, calendar: calendar)
+            }
+            return (plan.scheduleBaseIndex, plan.scheduleEffectiveDate, Set(kept.map(\.occurrenceIndex)))
+        }
         // 规则不变时沿用上段的序号映射。即使缩期删除了后续实体，再延长也必须接上原来的周期。
         let continues = previousRule == rule && base >= plan.scheduleBaseIndex
-        if !continues, let matcher = StatementMatcher(rule: rule, previous: previousRule, calendar: calendar) {
-            return try movedStatementSchedule(for: plan, matcher: matcher, base: base, today: today, calendar: calendar)
-        }
         if !continues, rule.unit == previousRule.unit, rule.unit == .month || rule.unit == .year {
-            let schedule = try movedDaySchedule(for: plan, rule: rule, base: base, today: today, calendar: calendar)
-            if rule.unit == .month, rule.interval == previousRule.interval, bills.contains(where: { bill in
+            let matcher = StatementMatcher(rule: rule, previous: previousRule, calendar: calendar)
+            let schedule = try matcher.map {
+                try movedStatementSchedule(for: plan, matcher: $0, base: base, today: today, calendar: calendar)
+            } ?? movedDaySchedule(for: plan, rule: rule, base: base, today: today, calendar: calendar)
+            if bills.contains(where: {
+                schedule.kept.contains($0.occurrenceIndex)
+                    && calendar.startOfDay(for: max($0.scheduledDueDate, $0.dueDate)) >= schedule.effectiveDate
+            }) { throw ScheduleIntegrityError.conflictingSchedule }
+            if matcher == nil, rule.unit == .month, rule.interval == previousRule.interval, bills.contains(where: { bill in
                 guard bill.occurrenceIndex >= schedule.base, !isCleanFutureOccurrence(bill, today: today, calendar: calendar),
                       let month = calendar.date(
                         byAdding: .month, value: (bill.occurrenceIndex - schedule.base) * rule.interval,
@@ -922,6 +996,14 @@ struct BillPlanCoordinator {
             (plan.scheduleBaseIndex, plan.scheduleEffectiveDate) = Self.stoppedSegment(
                 for: plan, rule: rule, previousRule: previousRule, today: today, calendar: calendar
             )
+            if let transitions = plan.stoppedTransitions {
+                let remaining = transitions.filter {
+                    rule.unit == previousRule.unit && $0.index < plan.scheduleBaseIndex
+                        && $0.index < (plan.occurrenceLimit ?? .max)
+                }
+                try validateTransitions(remaining, for: plan, against: bills)
+                plan.stoppedTransitions = remaining.isEmpty ? nil : remaining
+            }
             return []
         }
         let schedule = try Self.replacementSchedule(
@@ -931,7 +1013,8 @@ struct BillPlanCoordinator {
     }
 
     private func applySchedule(
-        _ schedule: (base: Int, effectiveDate: Date, kept: Set<Int>), to plan: BillPlan, bills: [Bill], today: Date
+        _ schedule: (base: Int, effectiveDate: Date, kept: Set<Int>), to plan: BillPlan, bills: [Bill], today: Date,
+        restoring transitions: [StoppedTransition] = []
     ) throws -> Set<UUID> {
         let rule = plan.recurrenceRule
         let clean = bills.filter { Self.isCleanFutureOccurrence($0, today: today, calendar: calendar) }
@@ -942,7 +1025,7 @@ struct BillPlanCoordinator {
             planID: plan.id, rule: rule, scheduleEffectiveDate: schedule.effectiveDate,
             scheduleBaseIndex: schedule.base, occurrenceLimit: plan.occurrenceLimit,
             existingOccurrenceIndexes: occupied, today: today, calendar: calendar,
-            maximumMissingCount: Self.maximumNewOccurrencesPerPlan
+            maximumMissingCount: Self.maximumNewOccurrencesPerPlan - transitions.count
         )
         if projection == nil, rule.unit != .none, schedule.base < (plan.occurrenceLimit ?? Int.max) {
             throw ScheduleIntegrityError.generationLimitExceeded(planID: plan.id)
@@ -959,7 +1042,7 @@ struct BillPlanCoordinator {
         if let projection, rule.unit != .none {
             let limit = plan.occurrenceLimit ?? Int.max
             // 旧备份合入已有计划的负序号账期独立保留。新规则即使在前瞻范围之外也不能再生成同日账期。
-            for bill in retained where bill.occurrenceIndex < 0 {
+            for bill in retained where bill.occurrenceIndex < 0 || bill.dueDate != bill.scheduledDueDate {
                 for day in Set([bill.scheduledDueDate, bill.dueDate].map { calendar.startOfDay(for: $0) }) {
                     guard let source = RecurrenceCalculator.firstOccurrenceIndex(
                         rule: rule, onOrAfter: day, calendar: calendar
@@ -1013,6 +1096,9 @@ struct BillPlanCoordinator {
             bill.note = plan.note
             bill.card = plan.card
             retained.append(bill)
+        }
+        for transition in transitions {
+            modelContext.insert(Bill.makeOccurrence(plan: plan, occurrence: transition, calendar: calendar, now: now()))
         }
         if let projection {
             _ = try ensureOccurrences(for: plan, existing: retained, today: today, projection: projection)
@@ -1263,6 +1349,7 @@ enum NotificationLifecycle {
     /// 单期改完金额后：账期补齐失败也照样对账通知（否则「请填金额」的催填还留在待发队列里），
     /// 返回给弹层显示的提示；nil = 都好了，或者只是通知没开（首页已有提示），可以直接关掉弹层。
     static func reconcileAfterBillSave(
+        bill: Bill,
         modelContext: ModelContext,
         scheduler: NotificationScheduler
     ) async -> String? {
@@ -1275,7 +1362,7 @@ enum NotificationLifecycle {
             )
             planFailed = true
         }
-        let report = await NotificationCoordinator(modelContext: modelContext, scheduler: scheduler).reconcile()
+        let report = await NotificationCoordinator(modelContext: modelContext, scheduler: scheduler).reconcile(afterSaving: bill)
         if planFailed { return "已保存，但以后各期未能更新，请重新打开应用后重试。" }
         if scheduler.shouldPresentCapacityWarning(for: report) { return "已保存，但\(report.capacityDescription)" }
         if report.isSuccessful || report.failedOnlyForAuthorization { return nil }
@@ -1373,6 +1460,12 @@ enum BillDeletion {
 
 @MainActor
 enum BillOccurrenceSkipping {
+    enum SkipError: LocalizedError, Equatable {
+        case alreadyHandled
+
+        var errorDescription: String? { "本期账单已变更，请核对最新记录后再操作。" }
+    }
+
     @discardableResult
     static func skip(
         _ bill: Bill,
@@ -1412,6 +1505,12 @@ enum BillOccurrenceSkipping {
         notificationScheduler: NotificationScheduler,
         save: (() throws -> Void)?
     ) async throws -> NotificationReconcileReport {
+        guard bill.modelContext != nil, !bill.isDeleted, bill.isSkipped != isSkipped else {
+            throw SkipError.alreadyHandled
+        }
+        if isSkipped && (!bill.isOpen || bill.paidAmount > 0 || bill.completedAt != nil || bill.payments.contains(where: { !$0.isVoided })) {
+            throw SkipError.alreadyHandled
+        }
         let billID = bill.id
         let snapshot = BillOccurrenceSkipSnapshot(bill)
         bill.isSkipped = isSkipped

@@ -7,6 +7,7 @@ enum PaymentRecordError: Error, Equatable, LocalizedError {
     case amountPending
     case skippedBill
     case missingPaymentDate
+    case invalidPaymentDate
     case futurePaymentDate
     case missingBill
     case alreadyVoided
@@ -24,6 +25,8 @@ enum PaymentRecordError: Error, Equatable, LocalizedError {
             "本期已跳过，恢复后才能记录"
         case .missingPaymentDate:
             "请选择日期"
+        case .invalidPaymentDate:
+            "还款日期超出可选范围，请重新选择"
         case .futurePaymentDate:
             "日期不能晚于今天"
         case .missingBill:
@@ -59,6 +62,13 @@ struct PaymentRecordCoordinator {
     var calendar: Calendar = .current
     var now: () -> Date = Date.init
 
+    static func earliestPaymentDay(calendar: Calendar = .current) -> Date {
+        let lowerBound = BillBackupService.earliestAllowedDate
+        let start = calendar.startOfDay(for: lowerBound)
+        guard start < lowerBound else { return start }
+        return calendar.dateInterval(of: .day, for: lowerBound)?.end ?? lowerBound.addingTimeInterval(86_400)
+    }
+
     static func activeTotal(for bill: Bill) -> Decimal {
         bill.payments.reduce(into: Decimal.zero) { total, record in
             if !record.isVoided { total += record.amount }
@@ -76,7 +86,7 @@ struct PaymentRecordCoordinator {
         try validateBillForNewPayment(bill)
         try validateLedger(for: bill)
         try validatePositiveAmount(amount)
-        try validatePaymentDate(paidAt)
+        let paymentDay = try validatedPaymentDay(paidAt)
         guard amount <= BillRules.remaining(amount: bill.amount, paid: bill.paidAmount) else {
             throw PaymentRecordError.exceedsRemaining
         }
@@ -86,7 +96,7 @@ struct PaymentRecordCoordinator {
         let billSnapshot = BillPaymentSnapshot(bill)
         let record = PaymentRecord(
             amount: amount,
-            paidAt: calendar.startOfDay(for: paidAt),
+            paidAt: paymentDay,
             note: cleanNote,
             source: .manual,
             createdAt: timestamp,
@@ -125,7 +135,10 @@ struct PaymentRecordCoordinator {
         if record.source == .manual, paidAt == nil {
             throw PaymentRecordError.missingPaymentDate
         }
-        if let paidAt { try validatePaymentDate(paidAt) }
+        if record.source == .migratedAggregate, paidAt != nil {
+            throw PaymentRecordError.invalidPaymentDate
+        }
+        let paymentDay = try paidAt.map { try validatedPaymentDay($0) }
 
         let newPaidAmount = bill.paidAmount - record.amount + amount
         guard newPaidAmount <= bill.amount else { throw PaymentRecordError.exceedsRemaining }
@@ -135,8 +148,9 @@ struct PaymentRecordCoordinator {
         let cleanNote = try normalizedNote(note)
         let billSnapshot = BillPaymentSnapshot(bill)
         let recordSnapshot = PaymentRecordSnapshot(record)
+        if bill.isSkipped, bill.paidAmount > 0 { bill.isSkipped = false }
         record.amount = amount
-        record.paidAt = paidAt.map { calendar.startOfDay(for: $0) }
+        record.paidAt = paymentDay
         record.note = cleanNote
         record.updatedAt = timestamp
         bill.paidAmount = newPaidAmount
@@ -167,6 +181,7 @@ struct PaymentRecordCoordinator {
         let timestamp = voidedAt ?? now()
         let billSnapshot = BillPaymentSnapshot(bill)
         let recordSnapshot = PaymentRecordSnapshot(record)
+        if bill.isSkipped, bill.paidAmount > 0 { bill.isSkipped = false }
         record.voidedAt = timestamp
         record.updatedAt = timestamp
         bill.paidAmount -= record.amount
@@ -185,7 +200,9 @@ struct PaymentRecordCoordinator {
     }
 
     func reconcileAfterSave(
-        notificationScheduler: NotificationScheduler
+        for bill: Bill?,
+        notificationScheduler: NotificationScheduler,
+        reconcileNotifications: @MainActor (NotificationCoordinator) async -> NotificationReconcileReport = { await $0.reconcile() }
     ) async -> PaymentRecordPostSaveReport {
         var scheduleErrorMessage: String?
         do {
@@ -197,10 +214,11 @@ struct PaymentRecordCoordinator {
         } catch {
             scheduleErrorMessage = error.localizedDescription
         }
-        let notificationReport = await NotificationCoordinator(
+        let coordinator = NotificationCoordinator(
             modelContext: modelContext,
             scheduler: notificationScheduler
-        ).reconcile()
+        )
+        let notificationReport = await coordinator.reconcile(afterSaving: bill, using: reconcileNotifications)
         return PaymentRecordPostSaveReport(
             scheduleErrorMessage: scheduleErrorMessage,
             notificationReport: notificationReport
@@ -216,7 +234,7 @@ struct PaymentRecordCoordinator {
         save: (() throws -> Void)? = nil
     ) async throws -> PaymentRecordMutationResult {
         let record = try add(to: bill, amount: amount, paidAt: paidAt, note: note, save: save)
-        let report = await reconcileAfterSave(notificationScheduler: notificationScheduler)
+        let report = await reconcileAfterSave(for: bill, notificationScheduler: notificationScheduler)
         return PaymentRecordMutationResult(record: record, postSaveReport: report)
     }
 
@@ -229,7 +247,7 @@ struct PaymentRecordCoordinator {
         save: (() throws -> Void)? = nil
     ) async throws -> PaymentRecordMutationResult {
         let record = try update(record, amount: amount, paidAt: paidAt, note: note, save: save)
-        let report = await reconcileAfterSave(notificationScheduler: notificationScheduler)
+        let report = await reconcileAfterSave(for: record.bill, notificationScheduler: notificationScheduler)
         return PaymentRecordMutationResult(record: record, postSaveReport: report)
     }
 
@@ -240,7 +258,7 @@ struct PaymentRecordCoordinator {
         save: (() throws -> Void)? = nil
     ) async throws -> PaymentRecordMutationResult {
         let record = try void(record, at: voidedAt, save: save)
-        let report = await reconcileAfterSave(notificationScheduler: notificationScheduler)
+        let report = await reconcileAfterSave(for: record.bill, notificationScheduler: notificationScheduler)
         return PaymentRecordMutationResult(record: record, postSaveReport: report)
     }
 
@@ -262,10 +280,14 @@ struct PaymentRecordCoordinator {
         }
     }
 
-    private func validatePaymentDate(_ date: Date) throws {
-        guard calendar.startOfDay(for: date) <= calendar.startOfDay(for: now()) else {
+    private func validatedPaymentDay(_ date: Date) throws -> Date {
+        guard date.timeIntervalSinceReferenceDate.isFinite else { throw PaymentRecordError.invalidPaymentDate }
+        let day = calendar.startOfDay(for: date)
+        guard day <= calendar.startOfDay(for: now()) else {
             throw PaymentRecordError.futurePaymentDate
         }
+        guard BillBackupService.isAllowedDate(day) else { throw PaymentRecordError.invalidPaymentDate }
+        return day
     }
 
     private func normalizedNote(_ note: String?) throws -> String? {
@@ -281,17 +303,20 @@ struct PaymentRecordCoordinator {
 private struct BillPaymentSnapshot {
     let paidAmount: Decimal
     let isEdited: Bool
+    let isSkipped: Bool
     let updatedAt: Date
 
     init(_ bill: Bill) {
         paidAmount = bill.paidAmount
         isEdited = bill.isEdited
+        isSkipped = bill.isSkipped
         updatedAt = bill.updatedAt
     }
 
     func restore(to bill: Bill) {
         bill.paidAmount = paidAmount
         bill.isEdited = isEdited
+        bill.isSkipped = isSkipped
         bill.updatedAt = updatedAt
     }
 }

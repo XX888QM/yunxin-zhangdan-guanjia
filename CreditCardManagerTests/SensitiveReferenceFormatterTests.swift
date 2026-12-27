@@ -226,7 +226,7 @@ final class SensitiveReferenceFormatterTests: XCTestCase {
     @MainActor
     func testNotificationContentDoesNotContainSensitiveReference() throws {
         let container = try ModelContainer(
-            for: Schema(versionedSchema: AppSchemaV5.self),
+            for: Schema(versionedSchema: AppSchemaV6.self),
             configurations: [ModelConfiguration(isStoredInMemoryOnly: true)]
         )
         let context = container.mainContext

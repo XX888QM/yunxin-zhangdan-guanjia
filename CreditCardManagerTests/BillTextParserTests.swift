@@ -568,6 +568,35 @@ final class BillTextParserTests: XCTestCase {
         XCTAssertNil(parse("2026年1月账单，2026年11月账单，还款日11月20日").dueDate)
     }
 
+    func testStatementMonthWithoutDayDoesNotInventAStatementDate() {
+        for text in ["2026年11月账单", "账单月份：2026-11", "11月份账单", "账单月份：11月"] {
+            let parsed = parse(text + "，最低还款30元")
+            XCTAssertEqual(parsed.statementMonth, date(2026, 11, 1), text)
+            XCTAssertNil(parsed.statementDate, text)
+            XCTAssertNil(parsed.dueDate, text)
+        }
+        XCTAssertEqual(parse("12月账单，还款日2027年1月5日").statementMonth, date(2026, 12, 1))
+    }
+
+    func testOldStatementDateOrMonthWithoutDueDatePreservesBothAmounts() {
+        let today = date(2026, 12, 22)
+        let selected = date(2026, 12, 25)
+        for text in [
+            "账单日2026年1月5日，本期应还300元，最低还款30元",
+            "2026年1月账单，本期应还300元，最低还款30元",
+            "1月账单，本期应还300元，最低还款30元",
+            "账单月份：2027年1月，最低还款30元",
+            "账单日2026年12月26日，本期应还300元"
+        ] {
+            let parsed = parse(text, now: today)
+            var amount = "100", minimum = "10"
+            XCTAssertNotNil(parsed.fillAmountFields(
+                for: selected, category: .creditCard, amount: &amount, minimum: &minimum, calendar: calendar
+            ), text)
+            XCTAssertEqual([amount, minimum], ["100", "10"], text)
+        }
+    }
+
     func testUnrelatedTextIsEmpty() {
         XCTAssertTrue(parse("今天天气不错，记得买菜。").isEmpty)
         XCTAssertTrue(parse("").isEmpty)

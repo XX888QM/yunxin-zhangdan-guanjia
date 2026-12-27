@@ -349,6 +349,473 @@ final class PersistenceTests: XCTestCase {
     }
 
     @MainActor
+    private func makeBackupContainer() throws -> ModelContainer {
+        try ModelContainer(
+            for: CreditCard.self, Bill.self, BillPlan.self, PaymentRecord.self,
+            configurations: ModelConfiguration(isStoredInMemoryOnly: true)
+        )
+    }
+
+    @MainActor
+    func testMergeKeepsLocalPaymentsAndRestoresHistoryOnAnotherDay() throws {
+        let container = try makeBackupContainer()
+        let context = container.mainContext
+        let today = Calendar.current.startOfDay(for: Date())
+        let plan = BillPlan(
+            title: "房租", kind: .life, category: .rent, amountMode: .fixed,
+            fixedAmount: 100, startDate: today, recurrenceUnit: .month, recurrenceInterval: 1, occurrenceLimit: 2
+        )
+        context.insert(plan)
+        let coordinator = BillPlanCoordinator(modelContext: context)
+        try coordinator.installNewPlan(plan, asOf: today)
+        let local = try XCTUnwrap(plan.bills.first { $0.occurrenceIndex == 0 })
+        let payment = try PaymentRecordCoordinator(modelContext: context).add(to: local, amount: 30, paidAt: today)
+        var document = try BillBackupService.decode(BillBackupService.exportData(modelContext: context, now: today))
+        var incoming = try XCTUnwrap(document.plans[0].bills.first { $0.id == local.id })
+        incoming.id = UUID()
+        incoming.occurrenceIndex = 2
+        incoming.occurrenceKey = Bill.occurrenceKey(planID: plan.id, index: 2)
+        incoming.payments?[0].id = UUID()
+        var historical = incoming
+        historical.id = UUID()
+        historical.occurrenceIndex = -1
+        historical.occurrenceKey = Bill.occurrenceKey(planID: plan.id, index: -1)
+        historical.payments?[0].id = UUID()
+        historical.dueDate = today.addingTimeInterval(-7 * 86400)
+        historical.scheduledDueDate = historical.dueDate
+        document.plans[0].bills = [incoming, historical]
+
+        let preview = try BillBackupService.preflight(document, modelContext: context)
+        XCTAssertEqual(preview, .init(added: 1, existing: 1, conflictingOccurrences: 1))
+        XCTAssertTrue(BackupSettingsView.restorePreview(document, summary: preview).contains("不合并备份中的还款记录"))
+        XCTAssertFalse(context.hasChanges)
+        XCTAssertEqual(try BillBackupService.restoreWithSummary(document, modelContext: context), preview)
+        try coordinator.reconcile()
+        XCTAssertEqual(plan.bills.filter { $0.dueDate == today }.map(\.id), [local.id])
+        XCTAssertEqual(local.payments.map(\.id), [payment.id])
+        XCTAssertEqual(local.amount - local.paidAmount, 70)
+        XCTAssertEqual(plan.bills.first { $0.id == historical.id }?.paidAmount, 30)
+        XCTAssertEqual(try BillBackupService.restore(document, modelContext: context), 0)
+    }
+
+    @MainActor
+    func testCrossIndexPaymentMergeIsAtomicIdempotentAndDoesNotReverseLocalVoids() throws {
+        let container = try makeBackupContainer()
+        let context = container.mainContext
+        let today = Calendar.current.startOfDay(for: Date())
+        let plan = BillPlan(
+            title: "房租", kind: .life, category: .rent, amountMode: .fixed, fixedAmount: 100,
+            startDate: today, recurrenceUnit: .month, recurrenceInterval: 2, occurrenceLimit: 2
+        )
+        context.insert(plan)
+        let coordinator = BillPlanCoordinator(modelContext: context)
+        try coordinator.installNewPlan(plan, asOf: today)
+        let local = try XCTUnwrap(plan.bills.first { $0.occurrenceIndex == 1 })
+        let updated = local.updatedAt
+        var document = try BillBackupService.decode(BillBackupService.exportData(modelContext: context, now: today))
+        var incoming = try XCTUnwrap(document.plans[0].bills.first { $0.id == local.id })
+        let paymentID = UUID()
+        incoming.id = UUID()
+        incoming.occurrenceIndex = 2
+        incoming.occurrenceKey = Bill.occurrenceKey(planID: plan.id, index: 2)
+        incoming.paidAmount = 30
+        incoming.isEdited = true
+        incoming.payments = [PaymentBackupRecord(
+            id: paymentID, amount: 30, paidAt: today, note: "首笔", sourceRaw: PaymentRecordSource.manual.rawValue,
+            createdAt: today, updatedAt: today
+        )]
+        document.plans[0].recurrenceInterval = 1
+        document.plans[0].occurrenceLimit = 3
+        document.plans[0].bills = [incoming]
+        let preview = try BillBackupService.preflight(document, modelContext: context)
+        XCTAssertEqual(preview.restoredPaymentTargets, [paymentID: local.id])
+        XCTAssertTrue(BackupSettingsView.restorePreview(document, summary: preview).contains("补入 1 条还款记录"))
+        XCTAssertFalse(context.hasChanges)
+        XCTAssertThrowsError(try BillBackupService.restoreWithSummary(
+            document, modelContext: context, confirmedPaymentTargets: [:]
+        ))
+        XCTAssertThrowsError(try BillBackupService.restoreWithSummary(document, modelContext: context, save: {
+            throw PersistenceTestError.saveFailed
+        })) { error in
+            XCTAssertEqual(error as? PersistenceTestError, .saveFailed)
+        }
+        XCTAssertEqual(local.updatedAt, updated)
+        XCTAssertFalse(local.isEdited)
+        XCTAssertTrue(local.payments.isEmpty)
+        XCTAssertEqual(local.paidAmount, 0)
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<PaymentRecord>()), 0)
+        XCTAssertEqual(try BillBackupService.restoreWithSummary(
+            document, modelContext: context, confirmedPaymentTargets: preview.restoredPaymentTargets
+        ), preview)
+        try coordinator.reconcile()
+        XCTAssertEqual(local.amount - local.paidAmount, 70)
+        XCTAssertEqual(local.occurrenceIndex, 1)
+        XCTAssertGreaterThan(local.updatedAt, updated)
+        XCTAssertTrue(local.isEdited)
+        XCTAssertEqual(local.payments.map(\.id), [paymentID])
+        XCTAssertEqual(try BillBackupService.restore(document, modelContext: context), 0)
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<Bill>()), 2)
+        let restored = try XCTUnwrap(local.payments.first)
+        try PaymentRecordCoordinator(modelContext: context).void(restored)
+        let afterVoid = try BillBackupService.restoreWithSummary(document, modelContext: context)
+        XCTAssertEqual(afterVoid.added, 0)
+        XCTAssertEqual(afterVoid.conflictingOccurrences, 1)
+        XCTAssertTrue(restored.isVoided)
+        XCTAssertEqual(local.paidAmount, 0)
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<PaymentRecord>()), 1)
+    }
+
+    @MainActor
+    func testFullyPaidMergeCancelsOnlyStillSettledTargetsIfReminderRefreshFails() async throws {
+        let container = try makeBackupContainer()
+        let context = container.mainContext
+        let today = Calendar.current.startOfDay(for: Date())
+        let plan = BillPlan(
+            title: "房租", kind: .life, category: .rent, amountMode: .fixed, fixedAmount: 100,
+            startDate: today, recurrenceUnit: .month, recurrenceInterval: 2, occurrenceLimit: 2
+        )
+        context.insert(plan)
+        try BillPlanCoordinator(modelContext: context).installNewPlan(plan, asOf: today)
+        let local = try XCTUnwrap(plan.bills.first { $0.occurrenceIndex == 1 })
+        let other = try XCTUnwrap(plan.bills.first { $0.occurrenceIndex == 0 })
+        var document = try BillBackupService.decode(BillBackupService.exportData(modelContext: context, now: today))
+        var incoming = try XCTUnwrap(document.plans[0].bills.first { $0.id == local.id })
+        incoming.id = UUID()
+        incoming.occurrenceIndex = 2
+        incoming.occurrenceKey = Bill.occurrenceKey(planID: plan.id, index: 2)
+        incoming.paidAmount = 100
+        incoming.isEdited = true
+        incoming.payments = [PaymentBackupRecord(
+            id: UUID(), amount: 100, paidAt: today, sourceRaw: PaymentRecordSource.manual.rawValue,
+            createdAt: today, updatedAt: today
+        )]
+        document.plans[0].bills = [incoming]
+        let summary = try BillBackupService.restoreWithSummary(document, modelContext: context)
+        XCTAssertEqual(summary.settledPaymentTargets.map(\.id), [local.id])
+        for undo in [false, true] {
+            let center = OrderedNotificationCenterClient(pendingBillIDs: [local.id, other.id])
+            let notifications = NotificationCoordinator(modelContext: context, scheduler: NotificationScheduler(center: center))
+            if undo {
+                try PaymentRecordCoordinator(modelContext: context).void(XCTUnwrap(local.payments.first))
+            }
+            _ = await BackupSettingsView.finishRestore(summary, coordinator: notifications) { _ in
+                var failed = NotificationReconcileReport()
+                failed.failures.append(NotificationReconcileFailure(billID: nil, identifier: nil, stage: .fetch, message: "读取失败"))
+                return failed
+            }
+            XCTAssertTrue(center.pending.contains { $0.identifier.contains(other.id.uuidString) })
+            XCTAssertEqual(center.pending.contains { $0.identifier.contains(local.id.uuidString) }, undo)
+        }
+    }
+
+    @MainActor
+    func testStoppedOrdinaryPeriodCannotBeReplacedByDifferentPaidDayWithSameIndex() throws {
+        let local = try makeBackupContainer()
+        let remote = try makeBackupContainer()
+        let calendar = Calendar.current
+        let stop = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 12, day: 12)))
+        let first = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 12, day: 25)))
+        let changed = try XCTUnwrap(calendar.date(byAdding: .day, value: 1, to: first))
+        let second = try XCTUnwrap(calendar.date(byAdding: .month, value: 1, to: first))
+        let plan = BillPlan(
+            title: "房贷", kind: .life, category: .mortgage, amountMode: .fixed, fixedAmount: 100,
+            startDate: first, recurrenceUnit: .month, recurrenceInterval: 1, occurrenceLimit: 2
+        )
+        let context = local.mainContext
+        context.insert(plan)
+        let coordinator = BillPlanCoordinator(modelContext: context, now: { stop })
+        try coordinator.installNewPlan(plan, asOf: stop)
+        let common = try BillBackupService.decode(BillBackupService.exportData(modelContext: context, now: stop))
+        try BillBackupService.restore(common, modelContext: remote.mainContext)
+        XCTAssertEqual(try coordinator.stopPlan(plan, asOf: stop).count, 2)
+        XCTAssertNil(plan.stoppedTransitions)
+
+        let copy = try XCTUnwrap(try remote.mainContext.fetch(FetchDescriptor<BillPlan>()).first)
+        let other = BillPlanCoordinator(modelContext: remote.mainContext, now: { stop })
+        try other.replaceFutureInstances(for: copy, from: stop) { $0.startDate = changed }
+        let paid = try XCTUnwrap(copy.bills.first { $0.occurrenceIndex == 0 })
+        XCTAssertEqual(paid.scheduledDueDate, changed)
+        try PaymentRecordCoordinator(modelContext: remote.mainContext, now: { stop }).add(to: paid, amount: 100, paidAt: stop)
+        let backup = try BillBackupService.decode(BillBackupService.exportData(modelContext: remote.mainContext, now: stop))
+        let preview = try BillBackupService.preflight(backup, modelContext: context)
+        XCTAssertEqual(preview.conflictingOccurrences, 1)
+        XCTAssertEqual(preview.added, 0)
+        XCTAssertEqual(try BillBackupService.restoreWithSummary(backup, modelContext: context), preview)
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<Bill>()), 0)
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<PaymentRecord>()), 0)
+        _ = try coordinator.resumePlan(plan, asOf: stop)
+        try coordinator.reconcile()
+        let restored = try BillBackupService.decode(BillBackupService.exportData(modelContext: context, now: stop))
+        XCTAssertEqual(restored.plans[0].bills.map(\.dueDate).sorted(), [first, second])
+        XCTAssertTrue(restored.plans[0].bills.allSatisfy { $0.paidAmount == 0 })
+    }
+
+    @MainActor
+    func testMergeProtectsUnmaterializedIndexButPreservesMatchingPaymentAndEarlierHistory() throws {
+        let container = try makeBackupContainer()
+        let context = container.mainContext
+        let calendar = Calendar.current
+        let start = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 12, day: 25)))
+        let effective = try XCTUnwrap(calendar.date(byAdding: .month, value: 1, to: start))
+        let expected = try XCTUnwrap(calendar.date(byAdding: .month, value: 12, to: effective))
+        let plan = BillPlan(
+            title: "房租", kind: .life, category: .rent, amountMode: .fixed, fixedAmount: 100,
+            startDate: start, recurrenceUnit: .month, recurrenceInterval: 1,
+            scheduleEffectiveDate: effective, scheduleBaseIndex: 5, occurrenceLimit: 18
+        )
+        context.insert(plan)
+        try BillPlanCoordinator(modelContext: context, now: { start }).installNewPlan(plan, asOf: start)
+        XCTAssertFalse(plan.bills.contains { $0.occurrenceIndex == 17 })
+        var backup = try BillBackupService.decode(BillBackupService.exportData(modelContext: context, now: start))
+        let sample = try XCTUnwrap(backup.plans[0].bills.first)
+        func paidPeriod(_ index: Int, _ due: Date) -> BillBackupRecord {
+            var period = sample
+            period.id = UUID()
+            period.occurrenceIndex = index
+            period.occurrenceKey = Bill.occurrenceKey(planID: plan.id, index: index)
+            period.scheduledDueDate = due
+            period.dueDate = due
+            period.billingMonth = due
+            period.paidAmount = 30
+            period.isEdited = true
+            period.payments = [PaymentBackupRecord(
+                id: UUID(), amount: 30, paidAt: start, sourceRaw: PaymentRecordSource.manual.rawValue,
+                createdAt: start, updatedAt: start
+            )]
+            return period
+        }
+        let old = paidPeriod(4, start.addingTimeInterval(-86400))
+        backup.plans[0].bills = [old, paidPeriod(17, expected.addingTimeInterval(86400))]
+        let result = try BillBackupService.restoreWithSummary(backup, modelContext: context)
+        XCTAssertEqual(result.conflictingOccurrences, 1)
+        XCTAssertEqual(result.added, 1)
+        XCTAssertTrue(plan.bills.contains { $0.id == old.id && $0.paidAmount == 30 })
+        XCTAssertFalse(plan.bills.contains { $0.occurrenceIndex == 17 })
+        let matching = paidPeriod(17, expected)
+        backup.plans[0].bills = [matching]
+        XCTAssertEqual(try BillBackupService.restore(backup, modelContext: context), 1)
+        try BillPlanCoordinator(modelContext: context, now: { effective }).reconcile()
+        XCTAssertEqual(plan.bills.filter { $0.occurrenceIndex == 17 }.map(\.id), [matching.id])
+        XCTAssertEqual(plan.bills.first { $0.id == matching.id }?.paidAmount, 30)
+    }
+
+    @MainActor
+    func testStoppedPlanReservesBothIndexAndDateDuringMergeAndResume() throws {
+        let source = try makeBackupContainer()
+        let target = try makeBackupContainer()
+        let calendar = Calendar.current
+        let stop = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 12, day: 10)))
+        let kept = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 12, day: 28)))
+        let next = try XCTUnwrap(calendar.date(from: DateComponents(year: 2027, month: 1, day: 10)))
+        let transition = StoppedTransition(index: 0, scheduledDate: kept)
+        let local = BillPlan(
+            title: "车贷", kind: .life, category: .carLoan, amountMode: .fixed, fixedAmount: 100,
+            startDate: stop, recurrenceUnit: .month, recurrenceInterval: 1, isActive: false,
+            scheduleEffectiveDate: next, scheduleBaseIndex: 1, occurrenceLimit: 2,
+            stoppedAt: stop, stoppedTransitions: [transition]
+        )
+        let context = target.mainContext
+        context.insert(local)
+        try context.save()
+        let plan = BillPlan(
+            id: local.id, title: local.title, kind: .life, category: local.category, amountMode: .fixed, fixedAmount: 100,
+            startDate: next, recurrenceUnit: .month, recurrenceInterval: 1, occurrenceLimit: 1
+        )
+        source.mainContext.insert(plan)
+        try BillPlanCoordinator(modelContext: source.mainContext, now: { stop }).installNewPlan(plan, asOf: stop)
+        let other = try XCTUnwrap(plan.bills.first)
+        try PaymentRecordCoordinator(modelContext: source.mainContext, now: { stop }).add(to: other, amount: 30, paidAt: stop)
+        var backup = try BillBackupService.decode(BillBackupService.exportData(modelContext: source.mainContext, now: stop))
+        let conflict = BillBackupService.RestoreSummary(conflictingOccurrences: 1, differentSettings: 1)
+        XCTAssertEqual(try BillBackupService.restoreWithSummary(backup, modelContext: context), conflict)
+        backup.plans[0].bills[0].occurrenceIndex = 3
+        backup.plans[0].bills[0].occurrenceKey = Bill.occurrenceKey(planID: local.id, index: 3)
+        XCTAssertEqual(try BillBackupService.restoreWithSummary(backup, modelContext: context), conflict)
+        backup.plans[0].bills[0].dueDate = next.addingTimeInterval(86400)
+        backup.plans[0].bills[0].scheduledDueDate = next.addingTimeInterval(86400)
+        backup.plans[0].bills[0].occurrenceIndex = 0
+        backup.plans[0].bills[0].occurrenceKey = Bill.occurrenceKey(planID: local.id, index: 0)
+        XCTAssertEqual(try BillBackupService.restoreWithSummary(backup, modelContext: context), conflict)
+        XCTAssertEqual(local.stoppedTransitions, [transition])
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<PaymentRecord>()), 0)
+        let coordinator = BillPlanCoordinator(modelContext: context, now: { stop })
+        _ = try coordinator.resumePlan(local, asOf: stop)
+        try coordinator.reconcile()
+        let exported = try BillBackupService.decode(BillBackupService.exportData(modelContext: context, now: stop))
+        XCTAssertEqual(exported.plans[0].bills.map(\.dueDate).sorted(), [kept, next])
+        XCTAssertNil(exported.plans[0].stoppedTransitions)
+    }
+
+    @MainActor
+    func testDetachedPaymentBlocksOnlyItsOriginalPlanDuringMixedRestore() throws {
+        let source = try makeBackupContainer()
+        let target = try makeBackupContainer()
+        let today = Calendar.current.startOfDay(for: Date())
+        let plan = BillPlan(
+            title: "房租", kind: .life, category: .rent, amountMode: .fixed,
+            fixedAmount: 100, startDate: today, recurrenceUnit: .month, recurrenceInterval: 1, occurrenceLimit: 2
+        )
+        source.mainContext.insert(plan)
+        try BillPlanCoordinator(modelContext: source.mainContext).installNewPlan(plan, asOf: today)
+        let unrelated = Bill(billingMonth: today, amount: 25, dueDate: today, title: "水费", card: nil)
+        source.mainContext.insert(unrelated)
+        try source.mainContext.save()
+        let document = try BillBackupService.decode(BillBackupService.exportData(modelContext: source.mainContext, now: today))
+        let context = target.mainContext
+        let id = try XCTUnwrap(plan.bills.first { $0.occurrenceIndex == 0 }?.id)
+        let local = Bill(id: id, billingMonth: today, amount: 100, dueDate: today, title: plan.title, card: nil)
+        context.insert(local)
+        let payment = try PaymentRecordCoordinator(modelContext: context).add(to: local, amount: 100, paidAt: today)
+        let preview = try BillBackupService.preflight(document, modelContext: context)
+        XCTAssertEqual(preview, .init(added: 1, conflictingPlans: 1))
+        XCTAssertTrue(BackupSettingsView.restorePreview(document, summary: preview).contains("为避免重复记账"))
+        XCTAssertEqual(try BillBackupService.restoreWithSummary(document, modelContext: context), preview)
+        try BillPlanCoordinator(modelContext: context).reconcile()
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<BillPlan>()), 0)
+        XCTAssertEqual(Set(try context.fetch(FetchDescriptor<Bill>()).map(\.id)), [id, unrelated.id])
+        XCTAssertEqual(local.payments.map(\.id), [payment.id])
+        XCTAssertNil(local.plan)
+        XCTAssertFalse(local.isOpen)
+        XCTAssertEqual(try BillBackupService.restore(document, modelContext: context), 0)
+    }
+
+    @MainActor
+    func testStoppedPlanKeepsOlderDebtAndPaymentsButSkipsLaterUnprocessedDays() throws {
+        let source = try makeBackupContainer()
+        let target = try makeBackupContainer()
+        let today = Calendar.current.startOfDay(for: Date())
+        let first = today.addingTimeInterval(-3 * 86400)
+        let stoppedAt = today.addingTimeInterval(-2 * 86400)
+        let plan = BillPlan(
+            title: "租金", kind: .life, category: .rent, amountMode: .fixed,
+            fixedAmount: 100, startDate: first, recurrenceUnit: .day, recurrenceInterval: 1, occurrenceLimit: 4
+        )
+        source.mainContext.insert(plan)
+        try BillPlanCoordinator(modelContext: source.mainContext).installNewPlan(plan, asOf: today)
+        let paid = try XCTUnwrap(plan.bills.first { $0.occurrenceIndex == 3 })
+        try PaymentRecordCoordinator(modelContext: source.mainContext).add(to: paid, amount: 40, paidAt: today)
+        var document = try BillBackupService.decode(BillBackupService.exportData(modelContext: source.mainContext, now: today))
+        let context = target.mainContext
+        let local = BillPlan(
+            id: plan.id, title: plan.title, kind: .life, category: .rent, amountMode: .fixed, fixedAmount: 100,
+            startDate: first, recurrenceUnit: .day, recurrenceInterval: 1, isActive: false, occurrenceLimit: 4,
+            stoppedAt: stoppedAt
+        )
+        context.insert(local)
+        try context.save()
+        let preview = try BillBackupService.preflight(document, modelContext: context)
+        XCTAssertEqual(preview, .init(added: 3, outdatedFuture: 1, differentSettings: 1))
+        local.stoppedAt = nil
+        try context.save()
+        document.version = 5
+        document.exportedAt = stoppedAt
+        XCTAssertEqual(try BillBackupService.restoreWithSummary(document, modelContext: context), preview)
+        XCTAssertEqual(local.bills.map(\.occurrenceIndex).sorted(), [0, 1, 3])
+        XCTAssertEqual(local.bills.first { $0.id == paid.id }?.paidAmount, 40)
+        XCTAssertFalse(local.isActive)
+    }
+
+    @MainActor
+    func testStoppedScheduleBackupRejectsDuplicateOrInvalidReservationsBeforeWriting() throws {
+        let source = try makeBackupContainer()
+        let target = try makeBackupContainer()
+        let today = Calendar.current.startOfDay(for: Date())
+        let due = today.addingTimeInterval(86400)
+        let later = today.addingTimeInterval(2 * 86400)
+        let first = StoppedTransition(index: 0, scheduledDate: due)
+        let plan = BillPlan(
+            title: "租金", kind: .life, category: .rent, amountMode: .fixed, fixedAmount: 100, startDate: later,
+            recurrenceUnit: .month, recurrenceInterval: 1, isActive: false, scheduleBaseIndex: 2, occurrenceLimit: 4,
+            stoppedAt: today, stoppedTransitions: [first]
+        )
+        source.mainContext.insert(plan)
+        try source.mainContext.save()
+        let valid = try BillBackupService.decode(BillBackupService.exportData(modelContext: source.mainContext, now: today))
+        let context = target.mainContext
+        let changes: [(inout PlanBackupRecord) -> Void] = [
+            { $0.isActive = true },
+            { $0.stoppedAt = nil },
+            { $0.stoppedAt = due },
+            { $0.stoppedTransitions = [StoppedTransition(index: 0, scheduledDate: later)] },
+            { $0.recurrenceUnitRaw = RecurrenceUnit.none.rawValue; $0.occurrenceLimit = nil },
+            { $0.stoppedTransitions = [first, StoppedTransition(index: 0, scheduledDate: later)] },
+            { $0.stoppedTransitions = [first, StoppedTransition(index: 1, scheduledDate: due.addingTimeInterval(60))] },
+            { $0.stoppedTransitions = [StoppedTransition(index: 2, scheduledDate: later)] },
+            { $0.stoppedTransitions = [StoppedTransition(index: -1, scheduledDate: due)] }
+        ]
+        for change in changes {
+            var bad = valid
+            change(&bad.plans[0])
+            XCTAssertThrowsError(try BillBackupService.restore(bad, modelContext: context))
+            XCTAssertFalse(context.hasChanges)
+        }
+        var old = valid
+        old.version = 5
+        XCTAssertThrowsError(try BillBackupService.restore(old, modelContext: context))
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<BillPlan>()), 0)
+        XCTAssertEqual(try BillBackupService.restore(valid, modelContext: context), 1)
+        let restored = try XCTUnwrap(try context.fetch(FetchDescriptor<BillPlan>()).first)
+        XCTAssertEqual(restored.stoppedAt, today)
+        XCTAssertEqual(restored.stoppedTransitions, [first])
+    }
+
+    @MainActor
+    func testLegacyPaymentDateExportPreservesLedgerAndLeavesOriginalUntouched() throws {
+        let source = try makeBackupContainer()
+        let target = try makeBackupContainer()
+        let context = source.mainContext
+        let today = Calendar.current.startOfDay(for: Date())
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = BeijingTime.zone
+        let old = try XCTUnwrap(calendar.date(from: DateComponents(year: 1899, month: 12, day: 31)))
+        let boundary = try XCTUnwrap(calendar.date(from: DateComponents(year: 1900, month: 1, day: 1)))
+        let bill = Bill(billingMonth: today, amount: 100, paidAmount: 10, dueDate: today, title: "房租", card: nil)
+        let first = PaymentRecord(amount: 10, paidAt: boundary, bill: bill)
+        context.insert(bill)
+        context.insert(first)
+        try context.save()
+        var warned = false
+        let normal = try BillBackupService.decode(BackupExport.data(modelContext: context, now: today) { warned = true })
+        XCTAssertFalse(warned)
+        let normalDate = try XCTUnwrap(normal.looseBills[0].payments?.first?.paidAt)
+        XCTAssertTrue(calendar.isDate(normalDate, inSameDayAs: boundary))
+        let active = PaymentRecord(amount: 20, paidAt: old, note: "首笔", bill: bill)
+        let voided = PaymentRecord(amount: 30, paidAt: old, voidedAt: today, bill: bill)
+        bill.paidAmount = 30
+        context.insert(active)
+        context.insert(voided)
+        try context.save()
+        let backup = try BillBackupService.decode(BackupExport.data(modelContext: context, now: today) { warned = true })
+        XCTAssertTrue(warned)
+        XCTAssertEqual(active.paidAt, old)
+        XCTAssertEqual(active.source, .manual)
+        XCTAssertEqual(voided.paidAt, old)
+        XCTAssertFalse(context.hasChanges)
+        let index = try XCTUnwrap(backup.looseBills[0].payments?.firstIndex { $0.id == active.id })
+        XCTAssertEqual(backup.looseBills[0].payments?[index].legacyPaidAtSeconds, old.timeIntervalSince1970)
+        var invalid = backup
+        invalid.looseBills[0].payments?[index].sourceRaw = PaymentRecordSource.manual.rawValue
+        invalid.looseBills[0].payments?[index].paidAt = old
+        invalid.looseBills[0].payments?[index].legacyPaidAtSeconds = nil
+        XCTAssertThrowsError(try BillBackupService.restore(invalid, modelContext: target.mainContext))
+        XCTAssertFalse(target.mainContext.hasChanges)
+        let preview = try BillBackupService.preflight(backup, modelContext: target.mainContext)
+        XCTAssertTrue(BackupSettingsView.restorePreview(backup, summary: preview).contains("历史累计还款"))
+        XCTAssertEqual(try BillBackupService.restoreWithSummary(backup, modelContext: target.mainContext), preview)
+        let restored = try XCTUnwrap(try target.mainContext.fetch(FetchDescriptor<Bill>()).first)
+        XCTAssertEqual(restored.paidAmount, 30)
+        XCTAssertEqual(restored.payments.count, 3)
+        XCTAssertTrue(restored.payments.first { $0.id == voided.id }?.isVoided == true)
+        let payment = try XCTUnwrap(restored.payments.first { $0.id == active.id })
+        XCTAssertNil(payment.paidAt)
+        XCTAssertEqual(payment.source, .migratedAggregate)
+        XCTAssertEqual(payment.note, "首笔")
+        try PaymentRecordCoordinator(modelContext: target.mainContext).void(payment)
+        XCTAssertEqual(restored.paidAmount, 10)
+        XCTAssertNoThrow(try BillBackupService.exportData(modelContext: target.mainContext, now: today))
+    }
+
+    @MainActor
     func testMergeRechecksLocalLimitRuleAndOccurrenceIdentityAfterPreview() throws {
         let container = try ModelContainer(
             for: CreditCard.self, Bill.self, BillPlan.self, PaymentRecord.self,
@@ -577,7 +1044,7 @@ final class PersistenceTests: XCTestCase {
 
         do {
             let container = try ModelContainer(
-            for: Schema(versionedSchema: AppSchemaV5.self),
+            for: Schema(versionedSchema: AppSchemaV6.self),
                 configurations: [ModelConfiguration(url: storeURL)]
             )
             let context = container.mainContext
@@ -599,7 +1066,7 @@ final class PersistenceTests: XCTestCase {
         }
 
         let container = try ModelContainer(
-            for: Schema(versionedSchema: AppSchemaV5.self),
+            for: Schema(versionedSchema: AppSchemaV6.self),
             configurations: [ModelConfiguration(url: storeURL)]
         )
         let context = container.mainContext
@@ -644,7 +1111,7 @@ final class PersistenceTests: XCTestCase {
         // 回滚后的内存对象也必须干净，后续正常保存不能把失败编辑写回磁盘。
         try context.save()
         let reopened = try ModelContainer(
-            for: Schema(versionedSchema: AppSchemaV5.self),
+            for: Schema(versionedSchema: AppSchemaV6.self),
             configurations: [ModelConfiguration(url: storeURL)]
         )
         let rc = reopened.mainContext
@@ -719,7 +1186,7 @@ final class PersistenceTests: XCTestCase {
         )
 
         let container = try ModelContainer(
-            for: Schema(versionedSchema: AppSchemaV5.self),
+            for: Schema(versionedSchema: AppSchemaV6.self),
             configurations: [ModelConfiguration(url: storeURL)]
         )
         let context = container.mainContext
@@ -750,7 +1217,7 @@ final class PersistenceTests: XCTestCase {
         XCTAssertEqual(Set(afterReconcile.map(\.occurrenceKey)).count, afterReconcile.count, "occurrenceKey 全局唯一")
 
         let reopened = try ModelContainer(
-                for: Schema(versionedSchema: AppSchemaV5.self),
+                for: Schema(versionedSchema: AppSchemaV6.self),
             configurations: [ModelConfiguration(url: storeURL)]
         )
         let reopenedBills = try reopened.mainContext.fetch(FetchDescriptor<Bill>())
@@ -2099,7 +2566,7 @@ final class PersistenceTests: XCTestCase {
     @MainActor
     private func openStore(_ url: URL) throws -> ModelContainer {
         try ModelContainer(
-            for: Schema(versionedSchema: AppSchemaV5.self), migrationPlan: AppSchemaMigrationPlan.self,
+            for: Schema(versionedSchema: AppSchemaV6.self), migrationPlan: AppSchemaMigrationPlan.self,
             configurations: [ModelConfiguration(url: url)]
         )
     }

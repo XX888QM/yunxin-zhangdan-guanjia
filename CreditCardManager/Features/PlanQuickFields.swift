@@ -113,6 +113,7 @@ extension ParsedBillText {
     /// 单期补填或修改时，先核对当前选中的还款日，再同时更新可见字段。
     func fillAmountFields(
         for selectedDate: Date, category: BillCategory,
+        statementDay: Int? = nil, dueDaysAfterStatement: Int? = nil, scheduledDay: Int? = nil,
         amount: inout String, minimum: inout String, calendar: Calendar = .current
     ) -> String? {
         if hasDateConflict {
@@ -121,9 +122,37 @@ extension ParsedBillText {
         if let dueDate, !calendar.isDate(dueDate, inSameDayAs: selectedDate) {
             return "识别到的日期与本期到期日不一致，未更改原有内容。请核对后再填写。"
         }
+        if !matchesStatement(
+            for: selectedDate, statementDay: statementDay, dueDaysAfterStatement: dueDaysAfterStatement,
+            scheduledDay: scheduledDay, calendar: calendar
+        ) {
+            return "识别到的账单日期与本期不一致，未更改原有内容。请核对后再填写。"
+        }
         if let statementAmount { amount = NSDecimalNumber(decimal: statementAmount).stringValue }
         if category == .creditCard, let minimumPayment { minimum = NSDecimalNumber(decimal: minimumPayment).stringValue }
         return nil
+    }
+
+    private func matchesStatement(
+        for selectedDate: Date, statementDay: Int?, dueDaysAfterStatement: Int?, scheduledDay: Int?, calendar: Calendar
+    ) -> Bool {
+        guard let statement = statementDate ?? statementMonth else { return true }
+        let due = calendar.startOfDay(for: selectedDate)
+        let precision: Calendar.Component = statementDate == nil ? .month : .day
+        let expected: Date?
+        if let days = dueDaysAfterStatement, PlanRepaymentRules.dueDaysAfterStatementRange.contains(days) {
+            expected = calendar.date(byAdding: .day, value: -days, to: due)
+        } else if let statementDay, DayOfMonth.all.contains(statementDay) {
+            expected = BillRules.statementDate(
+                forDueDate: due, statementDay: statementDay, scheduledDay: scheduledDay, calendar: calendar
+            )
+        } else {
+            if dueDate != nil { return true }
+            guard let earliest = calendar.date(byAdding: .month, value: -1, to: due) else { return false }
+            return statement <= due && calendar.compare(statement, to: earliest, toGranularity: precision) != .orderedAscending
+        }
+        guard let expected else { return false }
+        return calendar.isDate(statement, equalTo: expected, toGranularity: precision)
     }
 }
 

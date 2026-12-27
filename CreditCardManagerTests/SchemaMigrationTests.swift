@@ -221,11 +221,11 @@ final class SchemaMigrationTests: XCTestCase {
         }
 
         let migrated = try ModelContainer(
-            for: Schema(versionedSchema: AppSchemaV5.self),
+            for: Schema(versionedSchema: AppSchemaV6.self),
             migrationPlan: AppSchemaMigrationPlan.self,
             configurations: [ModelConfiguration(url: storeURL)]
         )
-        XCTAssertEqual(migrated.schema.version, AppSchemaV5.versionIdentifier)
+        XCTAssertEqual(migrated.schema.version, AppSchemaV6.versionIdentifier)
         let context = migrated.mainContext
         let cards = try context.fetch(FetchDescriptor<CreditCard>())
         let plans = try context.fetch(FetchDescriptor<BillPlan>())
@@ -343,7 +343,7 @@ final class SchemaMigrationTests: XCTestCase {
                 try container.mainContext.save()
             }
             let migrated = try ModelContainer(
-                for: Schema(versionedSchema: AppSchemaV5.self), migrationPlan: AppSchemaMigrationPlan.self,
+                for: Schema(versionedSchema: AppSchemaV6.self), migrationPlan: AppSchemaMigrationPlan.self,
                 configurations: [ModelConfiguration(url: storeURL)]
             )
             let data: Data
@@ -370,26 +370,27 @@ final class SchemaMigrationTests: XCTestCase {
         }
     }
 
-    func testCurrentSchemaVersionIsFiveZeroZero() {
+    func testCurrentSchemaVersionIsSixZeroZero() {
         XCTAssertEqual(AppSchemaV3.versionIdentifier, Schema.Version(3, 0, 0))
         XCTAssertEqual(AppSchemaV4.versionIdentifier, Schema.Version(4, 0, 0))
         XCTAssertEqual(AppSchemaV5.versionIdentifier, Schema.Version(5, 0, 0))
-        XCTAssertEqual(Schema(versionedSchema: AppSchemaV5.self).version, Schema.Version(5, 0, 0))
+        XCTAssertEqual(AppSchemaV6.versionIdentifier, Schema.Version(6, 0, 0))
+        XCTAssertEqual(Schema(versionedSchema: AppSchemaV6.self).version, Schema.Version(6, 0, 0))
     }
 
     @MainActor
-    func testFreshStoreOpensAtSchemaVersionFiveZeroZero() throws {
+    func testFreshStoreOpensAtSchemaVersionSixZeroZero() throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         let storeURL = directory.appendingPathComponent("CreditCardManager.store")
         let container = try ModelContainer(
-            for: Schema(versionedSchema: AppSchemaV5.self),
+            for: Schema(versionedSchema: AppSchemaV6.self),
             migrationPlan: AppSchemaMigrationPlan.self,
             configurations: [ModelConfiguration(url: storeURL)]
         )
-        XCTAssertEqual(container.schema.version, Schema.Version(5, 0, 0))
+        XCTAssertEqual(container.schema.version, Schema.Version(6, 0, 0))
         XCTAssertEqual(try container.mainContext.fetchCount(FetchDescriptor<Bill>()), 0)
         XCTAssertEqual(try container.mainContext.fetchCount(FetchDescriptor<PaymentRecord>()), 0)
     }
@@ -458,11 +459,11 @@ final class SchemaMigrationTests: XCTestCase {
         }
 
         let migrated = try ModelContainer(
-            for: Schema(versionedSchema: AppSchemaV5.self),
+            for: Schema(versionedSchema: AppSchemaV6.self),
             migrationPlan: AppSchemaMigrationPlan.self,
             configurations: [ModelConfiguration(url: storeURL)]
         )
-        XCTAssertEqual(migrated.schema.version, AppSchemaV5.versionIdentifier)
+        XCTAssertEqual(migrated.schema.version, AppSchemaV6.versionIdentifier)
         let context = migrated.mainContext
 
         // 迁移直后：两条历史账单被保留、日期不变、拿到互不冲突的顺序 index。
@@ -511,7 +512,7 @@ final class SchemaMigrationTests: XCTestCase {
 
         // 重新打开 Store，结果保持。
         let reopened = try ModelContainer(
-            for: Schema(versionedSchema: AppSchemaV5.self),
+            for: Schema(versionedSchema: AppSchemaV6.self),
             migrationPlan: AppSchemaMigrationPlan.self,
             configurations: [ModelConfiguration(url: storeURL)]
         )
@@ -565,7 +566,7 @@ final class SchemaMigrationTests: XCTestCase {
         var migratedPaymentID: UUID?
         do {
             let migrated = try ModelContainer(
-                for: Schema(versionedSchema: AppSchemaV5.self),
+                for: Schema(versionedSchema: AppSchemaV6.self),
                 migrationPlan: AppSchemaMigrationPlan.self,
                 configurations: [ModelConfiguration(url: storeURL)]
             )
@@ -584,7 +585,7 @@ final class SchemaMigrationTests: XCTestCase {
         }
 
         let reopened = try ModelContainer(
-            for: Schema(versionedSchema: AppSchemaV5.self),
+            for: Schema(versionedSchema: AppSchemaV6.self),
             migrationPlan: AppSchemaMigrationPlan.self,
             configurations: [ModelConfiguration(url: storeURL)]
         )
@@ -630,11 +631,11 @@ final class SchemaMigrationTests: XCTestCase {
         }
 
         let migrated = try ModelContainer(
-            for: Schema(versionedSchema: AppSchemaV5.self),
+            for: Schema(versionedSchema: AppSchemaV6.self),
             migrationPlan: AppSchemaMigrationPlan.self,
             configurations: [ModelConfiguration(url: storeURL)]
         )
-        XCTAssertEqual(migrated.schema.version, AppSchemaV5.versionIdentifier)
+        XCTAssertEqual(migrated.schema.version, AppSchemaV6.versionIdentifier)
         let context = migrated.mainContext
         let plan = try XCTUnwrap(try context.fetch(FetchDescriptor<BillPlan>()).first)
         XCTAssertEqual(plan.id, planID)
@@ -678,11 +679,11 @@ final class SchemaMigrationTests: XCTestCase {
         }
 
         let migrated = try ModelContainer(
-            for: Schema(versionedSchema: AppSchemaV5.self),
+            for: Schema(versionedSchema: AppSchemaV6.self),
             migrationPlan: AppSchemaMigrationPlan.self,
             configurations: [ModelConfiguration(url: storeURL)]
         )
-        XCTAssertEqual(migrated.schema.version, AppSchemaV5.versionIdentifier)
+        XCTAssertEqual(migrated.schema.version, AppSchemaV6.versionIdentifier)
         let context = migrated.mainContext
         let plan = try XCTUnwrap(try context.fetch(FetchDescriptor<BillPlan>()).first)
         XCTAssertEqual(plan.id, planID)
@@ -695,6 +696,89 @@ final class SchemaMigrationTests: XCTestCase {
         XCTAssertEqual(bill.amount, 3_200)
         XCTAssertNil(bill.minimumPayment)
         XCTAssertNil(bill.completedAt)
+    }
+
+    @MainActor
+    func testV5DiskMigrationKeepsPaymentHistoryAndPersistsStoppedScheduleAcrossReopens() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("CreditCardManager.store")
+        let planID = UUID(), billID = UUID(), paymentID = UUID()
+        let key = AppSchemaV5.Bill.occurrenceKey(planID: planID, index: 0)
+        let stoppedAt = date(2026, 12, 20)
+        let transitions = [
+            StoppedTransition(index: 1, scheduledDate: date(2026, 12, 28)),
+            StoppedTransition(index: 2, scheduledDate: date(2027, 1, 28))
+        ]
+        try autoreleasepool {
+            let old = try ModelContainer(
+                for: Schema(versionedSchema: AppSchemaV5.self), configurations: [ModelConfiguration(url: url)]
+            )
+            let card = AppSchemaV5.CreditCard(bankName: "银行", nickname: "日常", statementDay: 20, dueDay: 10)
+            let plan = AppSchemaV5.BillPlan(
+                id: planID, title: "日常", kind: .creditCard, category: .creditCard,
+                amountMode: .perOccurrence, fixedAmount: nil, startDate: date(2027, 2, 10),
+                recurrenceUnit: .month, recurrenceInterval: 1, isActive: false, card: card,
+                scheduleBaseIndex: 3, occurrenceLimit: 12, dueDaysAfterStatement: 21
+            )
+            let bill = AppSchemaV5.Bill(
+                id: billID, billingMonth: date(2026, 11, 1), amount: 100, paidAmount: 30,
+                dueDate: date(2026, 11, 28), occurrenceIndex: 0, occurrenceKey: key,
+                plan: plan, card: card, minimumPayment: 10
+            )
+            old.mainContext.insert(card)
+            old.mainContext.insert(plan)
+            old.mainContext.insert(bill)
+            old.mainContext.insert(AppSchemaV5.PaymentRecord(
+                id: paymentID, amount: 30, paidAt: date(2026, 11, 25), bill: bill
+            ))
+            try old.mainContext.save()
+        }
+        func open() throws -> ModelContainer {
+            try ModelContainer(
+                for: Schema(versionedSchema: AppSchemaV6.self), migrationPlan: AppSchemaMigrationPlan.self,
+                configurations: [ModelConfiguration(url: url)]
+            )
+        }
+        try autoreleasepool {
+            let migrated = try open()
+            let plan = try XCTUnwrap(migrated.mainContext.fetch(FetchDescriptor<BillPlan>()).first)
+            XCTAssertFalse(plan.isActive)
+            XCTAssertNil(plan.stoppedAt)
+            XCTAssertNil(plan.stoppedTransitions)
+            XCTAssertEqual(plan.id, planID)
+            XCTAssertEqual(plan.scheduleBaseIndex, 3)
+            XCTAssertEqual(plan.occurrenceLimit, 12)
+            XCTAssertEqual(plan.dueDaysAfterStatement, 21)
+            let bill = try XCTUnwrap(plan.bills.first)
+            XCTAssertEqual(bill.id, billID)
+            XCTAssertEqual(bill.occurrenceKey, key)
+            XCTAssertEqual(bill.minimumPayment, 10)
+            XCTAssertEqual(bill.paidAmount, 30)
+            XCTAssertEqual(bill.payments.map(\.id), [paymentID])
+            XCTAssertEqual(bill.card?.statementDay, 20)
+            XCTAssertEqual(bill.card?.id, plan.card?.id)
+            plan.stoppedAt = stoppedAt
+            plan.stoppedTransitions = transitions
+            try migrated.mainContext.save()
+        }
+        try autoreleasepool {
+            let reopened = try open()
+            let plan = try XCTUnwrap(reopened.mainContext.fetch(FetchDescriptor<BillPlan>()).first)
+            XCTAssertEqual(plan.stoppedAt, stoppedAt)
+            XCTAssertEqual(plan.stoppedTransitions, transitions)
+            plan.stoppedAt = nil
+            plan.stoppedTransitions = nil
+            plan.isActive = true
+            try reopened.mainContext.save()
+        }
+        let final = try open()
+        let plan = try XCTUnwrap(final.mainContext.fetch(FetchDescriptor<BillPlan>()).first)
+        XCTAssertTrue(plan.isActive)
+        XCTAssertNil(plan.stoppedAt)
+        XCTAssertNil(plan.stoppedTransitions)
+        XCTAssertEqual(plan.bills.first?.payments.map(\.id), [paymentID])
     }
 
     func testDataStoreFailureClassificationDistinguishesKnownFailures() {

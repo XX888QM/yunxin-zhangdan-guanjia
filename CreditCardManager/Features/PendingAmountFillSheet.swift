@@ -92,7 +92,11 @@ struct PendingAmountFillSheet: View {
                 }
                 BillTextRecognitionSection { parsed in
                     errorMessage = parsed.fillAmountFields(
-                        for: bill.dueDate, category: bill.category, amount: &amountText, minimum: &minimumText
+                        for: bill.dueDate, category: bill.category,
+                        statementDay: bill.plan?.card?.statementDay ?? bill.card?.statementDay,
+                        dueDaysAfterStatement: bill.plan?.statementOffset?.days,
+                        scheduledDay: bill.scheduledDayOfMonth,
+                        amount: &amountText, minimum: &minimumText
                     )
                 }
                 if scrollsActions {
@@ -199,6 +203,7 @@ struct PendingAmountFillSheet: View {
             isSaving = true
             Task {
                 let warning = await NotificationLifecycle.reconcileAfterBillSave(
+                    bill: bill,
                     modelContext: modelContext,
                     scheduler: notificationScheduler
                 )

@@ -11,6 +11,12 @@ struct BillQuickActions {
         /// 带上「已办」的时间：之后又重新标记已办时，旧通知上的撤销不能撤掉新的。
         case completion(billID: UUID, at: TimeInterval)
 
+        var billID: UUID {
+            switch self {
+            case let .payment(id, _, _), let .completion(id, _): id
+            }
+        }
+
         var encoded: String {
             switch self {
             case let .payment(billID, paymentID, revision): "payment:\(billID.uuidString):\(paymentID.uuidString):\(revision)"
@@ -169,7 +175,7 @@ struct BillQuickActions {
         let paidAmount = bill.paidAmount
         let completedAt = bill.completedAt
         let report = await PaymentRecordCoordinator(modelContext: modelContext, now: now)
-            .reconcileAfterSave(notificationScheduler: notificationScheduler)
+            .reconcileAfterSave(for: bill, notificationScheduler: notificationScheduler)
         // 等待通知中心时可能已改账或清空，先重新查库，再读取仍有效的对象。
         let changed = Outcome(message: "记录已变更，请核对", undo: nil, report: report, recordChanged: true)
         guard let current = self.bill(id: id), current === bill, current.updatedAt == savedAt,
@@ -249,7 +255,7 @@ enum NotificationQuickActionPerformer {
                     throw BillQuickActions.QuickActionError.staleAction
                 }
                 outcome = try await actions.undo(undo)
-                billID = nil
+                billID = undo.billID
             }
             let undoHint = outcome.undo == nil ? "" : "。如需撤销，请长按此通知并选择「撤销」"
             if let report = outcome.report {

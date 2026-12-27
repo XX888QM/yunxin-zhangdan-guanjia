@@ -18,7 +18,7 @@ final class StyleAndHelperTests: XCTestCase {
     @MainActor
     func testRecentPaymentsIncludePartialAndCrossMonthPaymentsInActualPaymentOrder() throws {
         let store = try ModelContainer(
-            for: Schema(versionedSchema: AppSchemaV5.self),
+            for: Schema(versionedSchema: AppSchemaV6.self),
             configurations: [ModelConfiguration(isStoredInMemoryOnly: true)]
         )
         let context = store.mainContext
@@ -189,6 +189,9 @@ final class StyleAndHelperTests: XCTestCase {
         XCTAssertEqual(current.next, early)
         XCTAssertFalse(current.overdueRemindersOff)
         XCTAssertEqual(status(at: morning.addingTimeInterval(-1), queue: [retained]).due, .missing)
+        let sameTime = UpcomingBillReminder(billID: id, fireDate: morning, kind: .snoozed)
+        XCTAssertEqual(status(at: morning.addingTimeInterval(-1), queue: [sameTime]).due, .scheduled(morning))
+        XCTAssertEqual(status(at: morning.addingTimeInterval(-1), queue: [early]).due, .missing)
         XCTAssertEqual(status(at: morning, queue: [retained]).due, .scheduled(evening))
         XCTAssertEqual(status(at: evening, queue: [retained]).due, .passed)
         let unrelated = [

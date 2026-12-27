@@ -10,6 +10,10 @@ struct WidgetBillSnapshot: Codable, Equatable, Identifiable {
     let dueDate: Date
     let remainingAmount: Decimal?
     let amountPending: Bool
+
+    func isPastPending(at date: Date, calendar: Calendar = .current) -> Bool {
+        amountPending && dueDate < calendar.startOfDay(for: date)
+    }
 }
 
 struct WidgetSnapshot: Codable, Equatable {
@@ -23,9 +27,19 @@ struct WidgetSnapshot: Codable, Equatable {
     var omittedOverdueAmount: Decimal? = nil
     /// 因候选上限没写入的未来账单里最早的还款日；落在展示窗口内时合计不显示，避免少算。
     var omittedUpcomingFrom: Date? = nil
+    var omittedPastPendingCount: Int? = nil
+    var omittedUpcomingByDay: [DailySummary]? = nil
+
+    struct DailySummary: Codable, Equatable {
+        let day: Date
+        let count: Int
+        let pendingCount: Int
+        let remainingAmount: Decimal?
+    }
 
     static let empty = WidgetSnapshot(bills: [], showsAmounts: false)
     static let staleDays = 3
+    static let pastBillLimit = 16
 
     func display(
         at date: Date,
@@ -34,6 +48,18 @@ struct WidgetSnapshot: Codable, Equatable {
         let today = calendar.startOfDay(for: date)
         guard let deadline = calendar.date(byAdding: .day, value: 7, to: today) else {
             return .empty
+        }
+        let isStale = generatedAt.map {
+            (calendar.dateComponents([.day], from: calendar.startOfDay(for: $0), to: today).day ?? 0)
+                >= Self.staleDays
+        } ?? false
+        let missingSummary = omittedUpcomingByDay == nil
+            && (omittedUpcomingFrom.map { calendar.startOfDay(for: $0) <= deadline } ?? false)
+        let generatedDay = calendar.startOfDay(for: generatedAt ?? date)
+        let missingPastPendingCount = omittedPastPendingCount == nil
+            && bills.filter { $0.dueDate < generatedDay }.count >= Self.pastBillLimit
+        if isStale || missingSummary || missingPastPendingCount {
+            return WidgetDisplaySnapshot(bills: [], sevenDayTotal: nil, sevenDayCount: 0, isStale: true)
         }
         // 逾期账单不能从小组件上消失，否则用户会以为已经没有要还的。
         let overdue = bills.filter { calendar.startOfDay(for: $0.dueDate) < today }
@@ -44,27 +70,28 @@ struct WidgetSnapshot: Codable, Equatable {
         // 合计包含逾期：只有逾期时不能显示「待还 ¥0」。
         let counted = overdue + visible
         let omittedCount = omittedOverdueCount ?? 0
+        let pastPendingCount = omittedPastPendingCount ?? 0
+        let summaries = (omittedUpcomingByDay ?? []).filter { $0.day <= deadline }
+        let extraUpcoming = summaries.filter { $0.day >= today }.reduce(0) { $0 + $1.count }
+        let extraPast = summaries.filter { $0.day < today }
         let total = counted.reduce(Decimal.zero) {
             $0 + ($1.remainingAmount ?? 0)
-        } + (omittedOverdueAmount ?? 0)
-        let omittedUpcomingInWindow = omittedUpcomingFrom.map { calendar.startOfDay(for: $0) <= deadline } ?? false
-        let omittedAmountKnown = (omittedCount == 0 || omittedOverdueAmount != nil) && !omittedUpcomingInWindow
+        } + (omittedOverdueAmount ?? 0) + summaries.reduce(Decimal.zero) { $0 + ($1.remainingAmount ?? 0) }
+        let totalKnown = showsAmounts && pastPendingCount == 0
+            && (omittedCount == 0 || omittedOverdueAmount != nil)
+            && summaries.allSatisfy { $0.pendingCount == 0 && $0.remainingAmount != nil }
+            && counted.allSatisfy { !$0.amountPending && $0.remainingAmount != nil }
         // 与 App 一致：没填金额的账单算「待补金额」，不算逾期。
-        let overdueCount = overdue.filter { !$0.amountPending }.count + (omittedOverdueCount ?? 0)
-        let isStale = generatedAt.map {
-            (calendar.dateComponents([.day], from: calendar.startOfDay(for: $0), to: today).day ?? 0)
-                >= Self.staleDays
-        } ?? false
+        let overdueCount = overdue.filter { !$0.amountPending }.count + omittedCount
+            + extraPast.reduce(0) { $0 + $1.count - $1.pendingCount }
         return WidgetDisplaySnapshot(
             bills: Array(counted.prefix(3)),
-            sevenDayTotal: showsAmounts && omittedAmountKnown && !counted.contains(where: \.amountPending) ? total : nil,
-            sevenDayCount: visible.count,
+            sevenDayTotal: totalKnown ? total : nil,
+            sevenDayCount: visible.count + extraUpcoming,
             overdueCount: overdueCount,
-            isStale: isStale,
-            totalCount: counted.count + (omittedOverdueCount ?? 0),
+            totalCount: counted.count + omittedCount + pastPendingCount + extraUpcoming + extraPast.reduce(0) { $0 + $1.count },
             // 看全部计入的账单，不能只看展示的前 3 笔。
-            hasOnlyReminderItems: !counted.isEmpty
-                && counted.allSatisfy { !$0.amountPending && $0.remainingAmount == 0 }
+            hasOnlyReminderItems: !counted.isEmpty && totalKnown && total == 0
         )
     }
 }
@@ -81,6 +108,13 @@ struct WidgetDisplaySnapshot: Equatable {
     var hasOnlyReminderItems: Bool = false
 
     var isEmpty: Bool { bills.isEmpty && overdueCount == 0 }
+    var pastPendingCount: Int { max(0, totalCount - sevenDayCount - overdueCount) }
+
+    var statusTitle: String {
+        if overdueCount > 0 { return "已逾期 \(overdueCount) 笔" }
+        if pastPendingCount > 0 { return "待填金额 \(pastPendingCount) 笔" }
+        return "未来 7 天"
+    }
 
     static let empty = WidgetDisplaySnapshot(bills: [], sevenDayTotal: nil, sevenDayCount: 0)
 }
@@ -118,7 +152,7 @@ enum WidgetSnapshotStore {
         }
         // 逾期账单（最多 16 笔，最近逾期的优先）+ 未来 35 天候选（最多 32 笔）。
         let allOverdue = open.filter { calendar.startOfDay(for: $0.dueDate) < today }
-        let overdue = allOverdue.sorted { $0.dueDate > $1.dueDate }.prefix(16).reversed()
+        let overdue = allOverdue.sorted { $0.dueDate > $1.dueDate }.prefix(WidgetSnapshot.pastBillLimit).reversed()
         let shownOverdueIDs = Set(overdue.map(\.id))
         let omittedOverdueBills = allOverdue.filter { !$0.amountPending && !shownOverdueIDs.contains($0.id) }
         let omittedOverdue = omittedOverdueBills.count
@@ -127,14 +161,24 @@ enum WidgetSnapshotStore {
             return due >= today && due <= candidateDeadline
         }.sorted { $0.dueDate < $1.dueDate }
         // 近 8 天（今天展示的 7 天窗口加一天余量）全部写入，不受 32 笔上限；之后的再补到 32 笔。
-        let nearDeadline = calendar.date(byAdding: .day, value: 8, to: today) ?? today
-        let near = allUpcoming.filter { calendar.startOfDay(for: $0.dueDate) <= nearDeadline }
-        let upcoming = near + allUpcoming.dropFirst(near.count).prefix(max(0, 32 - near.count))
-        let omittedUpcomingFrom = allUpcoming.dropFirst(upcoming.count).first?.dueDate
+        let upcoming = allUpcoming.prefix(32)
+        let omittedUpcoming = allUpcoming.dropFirst(upcoming.count)
         let visible = Array(overdue) + Array(upcoming)
 
         let amountVisible = preferences.privacyMode == .full
         let nameVisible = preferences.privacyMode != .hideNameAndAmount
+        let summaries = Dictionary(grouping: omittedUpcoming) { calendar.startOfDay(for: $0.dueDate) }
+            .map { day, rows in
+                let pendingCount = rows.filter(\.amountPending).count
+                return WidgetSnapshot.DailySummary(
+                    day: day,
+                    count: rows.count,
+                    pendingCount: pendingCount,
+                    remainingAmount: amountVisible && pendingCount == 0
+                        ? rows.reduce(Decimal.zero) { $0 + BillRules.remaining(amount: $1.amount, paid: $1.paidAmount) }
+                        : nil
+                )
+            }.sorted { $0.day < $1.day }
         let candidates = visible.map {
             WidgetBillSnapshot(
                 id: $0.id,
@@ -153,7 +197,9 @@ enum WidgetSnapshotStore {
             omittedOverdueAmount: preferences.privacyMode == .full
                 ? omittedOverdueBills.reduce(Decimal.zero) { $0 + BillRules.remaining(amount: $1.amount, paid: $1.paidAmount) }
                 : nil,
-            omittedUpcomingFrom: omittedUpcomingFrom
+            omittedUpcomingFrom: omittedUpcoming.first?.dueDate,
+            omittedPastPendingCount: allOverdue.count - overdue.count - omittedOverdue,
+            omittedUpcomingByDay: summaries
         )
     }
 

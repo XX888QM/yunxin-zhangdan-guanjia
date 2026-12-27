@@ -383,6 +383,73 @@ final class PlanFormPrefillTests: XCTestCase {
         }
     }
 
+    func testStatementOnlyRecognitionChecksTheSelectedCardsBillingCycle() {
+        let cases: [(due: Date, day: Int, offset: Int?, scheduledDay: Int?, text: String, matches: Bool)] = [
+            (date(2027, 1, 5), 25, nil, nil, "账单日2026年12月25日", true),
+            (date(2027, 1, 5), 25, nil, nil, "2026年12月账单", true),
+            (date(2027, 1, 5), 25, nil, nil, "2027年1月账单", false),
+            (date(2027, 1, 5), 25, nil, nil, "账单日2026年12月24日", false),
+            (date(2026, 12, 25), 5, nil, nil, "11月账单", false),
+            (date(2026, 11, 30), 30, nil, 31, "2026年11月账单", true),
+            (date(2026, 11, 30), 30, nil, 31, "2026年10月账单", false),
+            (date(2027, 3, 1), 31, 60, nil, "账单日2026年12月31日", true),
+            (date(2027, 3, 1), 31, 60, nil, "2026年12月账单", true),
+            (date(2027, 3, 1), 31, 60, nil, "2027年1月账单", false)
+        ]
+        for item in cases {
+            let parsed = BillTextParser.parse(
+                item.text + "，本期应还300元，最低还款30元", now: item.due, calendar: calendar
+            )
+            var amount = "100", minimum = "10"
+            let error = parsed.fillAmountFields(
+                for: item.due, category: .creditCard, statementDay: item.day, dueDaysAfterStatement: item.offset,
+                scheduledDay: item.scheduledDay, amount: &amount, minimum: &minimum, calendar: calendar
+            )
+            XCTAssertEqual(error == nil, item.matches, item.text)
+            XCTAssertEqual([amount, minimum], item.matches ? ["300", "30"] : ["100", "10"], item.text)
+        }
+    }
+
+    func testMatchingDueDateStillRequiresConsistentStatementForKnownRule() {
+        let selected = date(2026, 12, 25)
+        let cases: [(day: Int?, offset: Int?, statement: String, matches: Bool)] = [
+            (5, nil, "2026年11月账单", false),
+            (5, nil, "2026年12月账单", true),
+            (5, nil, "账单日2026年12月4日", false),
+            (5, nil, "账单日2026年12月5日", true),
+            (5, 50, "2026年11月账单", true),
+            (5, 50, "2026年12月账单", false),
+            (5, 50, "账单日2026年11月5日", true),
+            (5, 50, "账单日2026年11月6日", false),
+            (nil, nil, "账单日2026年11月5日", true)
+        ]
+        for item in cases {
+            let text = item.statement + "，最后还款日2026年12月25日，本期应还300元，最低还款30元"
+            let parsed = BillTextParser.parse(text, now: selected, calendar: calendar)
+            XCTAssertEqual(parsed.dueDate, selected, text)
+            var amount = "100", minimum = "10"
+            let error = parsed.fillAmountFields(
+                for: selected, category: .creditCard, statementDay: item.day, dueDaysAfterStatement: item.offset,
+                amount: &amount, minimum: &minimum, calendar: calendar
+            )
+            XCTAssertEqual(error == nil, item.matches, text)
+            XCTAssertEqual([amount, minimum], item.matches ? ["300", "30"] : ["100", "10"], text)
+        }
+    }
+
+    func testStatementMonthWithoutDueDateDoesNotPrefillNewPlan() {
+        let today = date(2026, 12, 25)
+        let parsed = BillTextParser.parse("12月账单，本期应还300元，最低还款30元", now: today, calendar: calendar)
+        let result = CardPrefill.forNewPlan(
+            from: parsed, currentTitle: "", currentAmount: "", usesStatementOffset: false,
+            firstDueDate: nil, today: today, calendar: calendar
+        )
+        XCTAssertNil(result.fields.amountText)
+        XCTAssertNil(result.fields.statementDay)
+        XCTAssertTrue(result.fields.skippedAmount)
+        XCTAssertNotNil(result.note)
+    }
+
     func testRecognitionPreservesFieldsWhenSelectedPeriodConflicts() {
         let selected = date(2026, 12, 25, hour: 17)
         var amount = "500"

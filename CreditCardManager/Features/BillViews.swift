@@ -152,6 +152,7 @@ struct BillFormView: View {
     private let notificationScheduler: NotificationScheduler
 
     @State private var selectedCardID: UUID?
+    @State private var draftVersion: BillDraftVersion?
     @State private var billingMonth: Date
     @State private var amountText: String
     @State private var dueDate: Date
@@ -168,6 +169,7 @@ struct BillFormView: View {
         self.bill = bill
         self.notificationScheduler = notificationScheduler
         _selectedCardID = State(initialValue: bill?.card?.id)
+        _draftVersion = State(initialValue: bill.map(BillDraftVersion.init))
         let sourceMonth = bill?.billingMonth ?? Date()
         let calendar = Calendar.current
         _billingMonth = State(initialValue: calendar.date(
@@ -338,6 +340,10 @@ struct BillFormView: View {
         guard !isSaving else { return }
         errorMessage = nil
         notificationWarning = nil
+        if let bill, draftVersion?.isCurrent(bill) != true {
+            errorMessage = BillDraftVersion.staleMessage
+            return
+        }
         let card = cards.first(where: { $0.id == selectedCardID })
         guard let edited = BillInputRules.editedAmount(amountText, for: bill) else {
             errorMessage = "请输入大于 0 的账单金额，最多保留两位小数"
@@ -365,6 +371,7 @@ struct BillFormView: View {
                     bill.updatedAt = Date()
                     bill.amountPending = edited.pending
                 }
+                draftVersion = BillDraftVersion(bill)
             } else {
                 modelContext.insert(Bill(
                     billingMonth: value.billingMonth,
@@ -380,7 +387,7 @@ struct BillFormView: View {
                 let reminderReport = await NotificationCoordinator(
                     modelContext: modelContext,
                     scheduler: notificationScheduler
-                ).reconcile()
+                ).reconcile(afterSaving: bill)
                 isSaving = false
                 if notificationScheduler.shouldPresentCapacityWarning(for: reminderReport) {
                     dismissAfterWarning = true
@@ -464,7 +471,7 @@ struct RepaymentSheet: View {
                 DatePicker(
                     "还款日期",
                     selection: $paidAt,
-                    in: ...Calendar.current.startOfDay(for: Date()),
+                    in: PaymentRecordCoordinator.earliestPaymentDay()...Calendar.current.startOfDay(for: Date()),
                     displayedComponents: .date
                 )
                 .accessibilityIdentifier("bill.repayment.date")
@@ -760,7 +767,11 @@ struct BillAmountEditSheet: View {
                 if !bill.isReminderItem {
                     BillTextRecognitionSection { parsed in
                         errorMessage = parsed.fillAmountFields(
-                            for: dueDate, category: bill.category, amount: &amountText, minimum: &minimumText
+                            for: dueDate, category: bill.category,
+                            statementDay: bill.plan?.card?.statementDay ?? bill.card?.statementDay,
+                            dueDaysAfterStatement: bill.plan?.statementOffset?.days,
+                            scheduledDay: Calendar.current.isDate(dueDate, inSameDayAs: bill.dueDate) ? bill.scheduledDayOfMonth : nil,
+                            amount: &amountText, minimum: &minimumText
                         )
                     }
                 }
@@ -855,12 +866,15 @@ struct BillAmountEditSheet: View {
             Task {
                 defer { isSaving = false }
                 let warning = await NotificationLifecycle.reconcileAfterBillSave(
+                    bill: bill,
                     modelContext: modelContext,
                     scheduler: notificationScheduler
                 )
                 guard let warning else { return dismiss() }
                 errorMessage = warning
             }
+        } catch let error as ScheduleIntegrityError {
+            errorMessage = error.localizedDescription
         } catch let error as ValidationError {
             errorMessage = error.billMessage
         } catch let error as SensitiveReferenceError {

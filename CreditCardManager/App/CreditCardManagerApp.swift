@@ -187,7 +187,7 @@ struct CreditCardManagerApp: App {
                 throw CocoaError(.fileReadUnknown)
             }
             return try ModelContainer(
-                for: Schema(versionedSchema: AppSchemaV5.self),
+                for: Schema(versionedSchema: AppSchemaV6.self),
                 migrationPlan: AppSchemaMigrationPlan.self,
                 configurations: [configuration]
             )

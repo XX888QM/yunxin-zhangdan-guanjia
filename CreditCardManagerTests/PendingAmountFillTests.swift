@@ -5,6 +5,36 @@ import XCTest
 
 @MainActor
 final class PendingAmountFillTests: XCTestCase {
+    func testLegacyEditCannotOverwriteANotificationOrLeaveAReminderAfterSettlement() async throws {
+        let (container, bills) = try makePlan(category: .creditCard, amounts: [nil])
+        let context = container.mainContext
+        let bill = bills[0]
+        bill.plan = nil
+        bill.occurrenceKey = Bill.legacyOccurrenceKey(id: bill.id)
+        try context.save()
+        let version = BillDraftVersion(bill)
+        let center = UITestNotificationCenterClient(status: .authorized)
+        let scheduler = NotificationScheduler(center: center)
+        _ = await NotificationQuickActionPerformer.perform(
+            .fillAmount(billID: bill.id, text: "100", revision: NotificationQuickActionPerformer.revision(for: bill.updatedAt)),
+            actions: BillQuickActions(modelContext: context, notificationScheduler: scheduler)
+        )
+        XCTAssertFalse(version.isCurrent(bill))
+        XCTAssertEqual(bill.amount, 100)
+        try PaymentRecordCoordinator(modelContext: context).add(to: bill, amount: 70, paidAt: Date())
+        let identifier = NotificationScheduler.identifier(for: bill.id, suffix: "day.0")
+        try await center.add(UNNotificationRequest(identifier: identifier, content: UNMutableNotificationContent(), trigger: nil))
+        try BillEditTransaction.perform(bill: bill, modelContext: context) { bill.amount = 70 }
+        let failure = NotificationReconcileReport(failures: [
+            NotificationReconcileFailure(billID: nil, identifier: nil, stage: .fetch, message: "读取失败")
+        ])
+        let coordinator = NotificationCoordinator(modelContext: context, scheduler: scheduler)
+        let report = await coordinator.reconcile(afterSaving: bill) { _ in failure }
+        let pending = await center.pendingRequests()
+        XCTAssertEqual(report, failure)
+        XCTAssertFalse(pending.contains { $0.identifier == identifier })
+    }
+
     func testDraftCannotOverwriteAmountFilledByNotification() async throws {
         let (container, bills) = try makePlan(category: .creditCard, amounts: [nil])
         let bill = bills[0]
